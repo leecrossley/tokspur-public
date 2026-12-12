@@ -2126,7 +2126,11 @@ where
                     opts.output_packet = 64;
                 }
                 if opts.output_packet == 64 && opts.first_output_packet.is_none() {
-                    opts.first_output_packet = Some(8);
+                    // Start streaming Qwen4 immediately. Keep the larger packet
+                    // for subsequent rounds and honour an explicit first packet.
+                    let stream_first =
+                        model == layout::ModelProfile::Qwen4 && opts.drafter == "dflash2";
+                    opts.first_output_packet = Some(if stream_first { 1 } else { 8 });
                 }
             }
             if opts.drafter == "dflash2" && opts.dflash2_defer_context.is_none() {
@@ -5218,6 +5222,23 @@ mod tests {
             qwen4_speed_opts.dflash2_vocab_gather.as_deref(),
             Some("qwen4-98k")
         );
+        assert_eq!(qwen4_speed_opts.first_output_packet, Some(1));
+        assert_eq!(qwen4_speed_opts.output_packet, 64);
+        for (extra, expected) in [
+            (
+                vec!["--speed-preset", "--first-output-packet", "7"],
+                Some(7),
+            ),
+            (vec!["--speed-preset", "--output-packet", "8"], None),
+            (vec!["--drafter", "dflash2"], Some(8)),
+            (vec!["--drafter", "mtp"], Some(8)),
+        ] {
+            let args = ["--model", "qwen4", "serve"].into_iter().chain(extra);
+            let Command::Serve(opts) = parse_args(args).unwrap().command else {
+                panic!("expected Serve");
+            };
+            assert_eq!(opts.first_output_packet, expected);
+        }
         assert_eq!(qwen4_speed_opts.shared_prefix_cache, Some(true));
         let qwen4_speed_flags = serve::build_carrier_flags_with_metal4(
             &qwen4_speed_opts,
@@ -5232,6 +5253,7 @@ mod tests {
                 .any(|w| w == ["--native-dflash2-vocab-gather", "qwen4-98k"])
         );
         for (flag, value) in [
+            ("--native-mtp-first-output-packet", "1"),
             ("--native-prefill-input512", "on"),
             ("--native-known-token-capacity", "512"),
             ("--native-prefill-dense", "nax"),
