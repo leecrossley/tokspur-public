@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
@@ -43,6 +44,56 @@ template<class RecentPrefixes>
     const size_t target = (lcp_boundary / boundary_tokens) * boundary_tokens;
     if (target <= abs_pos || abs_pos + chunk_count <= target) return chunk_count;
     return target - abs_pos;
+}
+
+// A short prompt can occupy a spare slot, but may only evict another short
+// prompt. Keep the bytes inside the ordinary shared cache budget.
+struct ShortPromptAdmission {
+    bool admit = false;
+    std::optional<size_t> victim;
+};
+
+template<class Anchors>
+[[nodiscard]] inline ShortPromptAdmission short_prompt_admission(const Anchors& anchors, size_t boundary,
+        size_t capacity, uint64_t occupied, uint64_t budget, uint64_t short_budget, uint64_t needed) {
+    constexpr size_t short_slots = 4;
+    if (needed > budget || needed > short_budget || occupied > budget) return {};
+    uint64_t used = 0;
+    size_t count = 0;
+    std::optional<size_t> oldest;
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        if (anchors[i].tokens.size() >= boundary) continue;
+        if (anchors[i].ram_bytes() > occupied - used) return {};
+        used += anchors[i].ram_bytes();
+        ++count;
+        if (!oldest || anchors[i].last_access_tick < anchors[*oldest].last_access_tick) oldest = i;
+    }
+    if (count < short_slots && anchors.size() < capacity && occupied <= budget - needed &&
+        used <= short_budget - needed) return {true, {}};
+    if (!oldest) return {};
+    const uint64_t freed = anchors[*oldest].ram_bytes();
+    if (occupied - freed > budget - needed || used - freed > short_budget - needed) return {};
+    return {true, oldest};
+}
+
+// Learn a recurring stem from an earlier prompt. Avoid a second prefill
+// dispatch for short greetings or a single unmatched token at the end.
+template<class Anchors>
+[[nodiscard]] inline size_t short_prompt_split(const Anchors& anchors, std::span<const uint32_t> prompt,
+                                              size_t boundary) noexcept {
+    constexpr size_t min_prefix = 128, alignment = 32, min_tail = 8;
+    if (prompt.size() < min_prefix + min_tail || prompt.size() >= boundary) return 0;
+    size_t best = 0;
+    for (const auto& old : anchors) {
+        if (old.tokens.size() >= boundary || old.tokens.size() < min_prefix) continue;
+        const size_t limit = std::min(old.tokens.size(), prompt.size());
+        size_t same = 0;
+        while (same < limit && old.tokens[same] == prompt[same]) ++same;
+        if (same == prompt.size()) return 0;
+        best = std::max(best, same);
+    }
+    best = std::min(best, prompt.size() - min_tail) / alignment * alignment;
+    return best >= min_prefix ? best : 0;
 }
 
 // A failed rollback is fatal: the target must not continue from an uncertain target/drafter pair.

@@ -175,12 +175,53 @@ void sub2k_nax_slice_clamping_and_exact_lcp() {
     check(shared_prefix_best_lcp(recent, p3, 512, 2048) == 0, "sub-512 prefix should not qualify for shared-prefix capture");
     check(clamp_chunk_to_shared_prefix_boundary(1484, 0, 0, 512) == 1484, "sub-512 prefix altered NAX slice");
 }
+struct TestAnchor {
+    std::vector<uint32_t> tokens;
+    uint64_t last_access_tick, bytes;
+    uint64_t ram_bytes() const { return bytes; }
+};
+
+void short_prompts() {
+    using Tokens = std::vector<uint32_t>;
+    std::vector<TestAnchor> anchors;
+    const auto admit = [&](uint64_t bytes, uint64_t available, uint64_t limit, uint64_t need) {
+        return short_prompt_admission(anchors, 512, 6, bytes, available, limit, need);
+    };
+    check(!admit(0, 60, 5, 6).admit, "small byte cap ignored");
+    check(!admit(0, 5, 10, 6).admit, "shared byte cap ignored");
+    check(admit(0, 6, 6, 6).admit, "exact fit rejected");
+    anchors.push_back({Tokens(512, 4), 1, 40});
+    check(!admit(40, 45, 20, 6).admit, "short entry displaced a long prefix");
+    check(!admit(40, 60, 20, 6).victim, "spare slot caused eviction");
+    for (auto tick : {6u, 7u, 2u, 3u}) anchors.push_back({Tokens(300, 7), tick, 4});
+    check(admit(56, 90, 50, 4).victim == 3, "fifth entry did not pick oldest short prefix");
+    check(admit(56, 56, 16, 4).victim == 3, "LRU space was not reclaimed");
+    check(!admit(56, 56, 16, 5).admit, "over-budget replacement admitted");
+    check(!admit(56, 90, 16, 5).admit, "short budget ignored on replacement");
+    check(!admit(1, 90, 16, 4).admit, "inconsistent occupancy admitted");
+    Tokens next(300, 7);
+    check(short_prompt_split(anchors, next, 512) == 0, "exact retry split");
+    next[167] = 1;
+    check(short_prompt_split(anchors, next, 512) == 160, "shared stem not aligned");
+    next[127] = 1;
+    check(short_prompt_split(anchors, next, 512) == 0, "common greeting forced a split");
+    next.assign(136, 7);
+    next.back() = 3;
+    check(short_prompt_split(anchors, next, 512) == 128, "eight-token tail missed");
+    next.erase(next.begin());
+    check(short_prompt_split(anchors, next, 512) == 0, "small tail forced a split");
+    next.assign(512, 7);
+    check(short_prompt_split(anchors, next, 512) == 0, "long prompt split by short policy");
+    next.assign(200, 4); next.back() = 1;
+    check(short_prompt_split(anchors, next, 512) == 0, "long anchor trained short split");
+}
+
 }
 
 int main() {
     try {
         for (bool empty : {false, true}) for (bool fail_stack : {false, true}) for (Fault fault : {Fault::refuse, Fault::exception}) failed_restore(empty, fail_stack, fault);
-        rollback_failures(); refusal_and_success(); split_candidate_lcp(); sub2k_nax_slice_clamping_and_exact_lcp();
+        rollback_failures(); refusal_and_success(); split_candidate_lcp(); sub2k_nax_slice_clamping_and_exact_lcp(); short_prompts();
         std::cout << "Shared-prefix production transaction checks=" << checks << "; fault-injected checkpoint interfaces, no GPU state qualification\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

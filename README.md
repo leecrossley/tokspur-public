@@ -44,6 +44,10 @@ tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache
 
 tokspur reads the 3 Q4_K files directly. DFlash2 suggests up to 7 tokens at a time and Qwen4 checks them together. By default the drafter uses its full vocabulary. For English and code, try `tokspur --model qwen4 serve --speed-preset` to use the smaller 98K draft vocabulary.
 
+With the speed preset, tokspur sends the first token as soon as it can. To use the previous setting, add `--first-output-packet 8`.
+
+If you repeat a short request at temperature zero, Qwen4 with DFlash2 can reuse the prompt and generate a fresh answer. It can also reuse the start of a prompt when you ask different questions about the same text. The shared cache keeps up to four short entries in memory. Use `--no-shared-prefix-cache` to turn it off.
+
 <details>
 <summary>Japanese prompts and other languages</summary>
 

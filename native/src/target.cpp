@@ -7467,12 +7467,19 @@ int target_cli(int argc, char** argv) {
         const uint32_t pfx = stack.position();
         const bool sqrt_or_boundary = pfx <= 2048 ? (pfx % SharedPrefixCacheState::boundary_tokens == 0) :
             is_sqrt_checkpoint_milestone(pfx, SharedPrefixCacheState::boundary_tokens, 2048);
-        if (!pfx || pfx < SharedPrefixCacheState::boundary_tokens || pfx > shared_prefix_cache.max_prefix_tokens ||
+        const bool short_prompt = pfx < SharedPrefixCacheState::boundary_tokens;
+        if (!pfx || (short_prompt && !allow_exact_boundary) || pfx > shared_prefix_cache.max_prefix_tokens ||
             (!allow_exact_boundary && !sqrt_or_boundary) || prefix_tokens.size() != pfx) {
             return false;
         }
         const auto kp = gpu.kernel_policy();
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        if (short_prompt && dflash2 && dflash2->deferred_context()) {
+            const auto started = Clock::now();
+            const auto flush = dflash2->flush_context();
+            mtp_prime_gpu_ms += flush.gpu_ms;
+            mtp_prime_wall_ms += milliseconds(started);
+        }
         if (dflash2 && dflash2->context_len() != pfx) return false;
 #endif
         const uint8_t cm = current_chunk_mode_byte();
@@ -7506,6 +7513,17 @@ int target_cli(int argc, char** argv) {
         if (needed_ram > shared_prefix_cache.max_ram_bytes) return false;
         const auto mem_check = memory();
         if (!cache_allocation_admitted(mem_check, needed_ram)) return false;
+        if (short_prompt) {
+            if (mem_check.free_file < checked_add(needed_ram, park_file_reserve)) return false;
+            const auto plan = short_prompt_admission(shared_prefix_cache.anchors, SharedPrefixCacheState::boundary_tokens,
+                SharedPrefixCacheState::max_anchors, shared_prefix_cache.occupied_bytes, shared_prefix_cache.max_ram_bytes,
+                parked_lane_budget_bytes, needed_ram);
+            if (!plan.admit) return false;
+            if (plan.victim) {
+                shared_prefix_cache.occupied_bytes -= shared_prefix_cache.anchors[*plan.victim].ram_bytes();
+                shared_prefix_cache.anchors.erase(shared_prefix_cache.anchors.begin() + ptrdiff_t(*plan.victim));
+            }
+        }
         while ((shared_prefix_cache.occupied_bytes + needed_ram > shared_prefix_cache.max_ram_bytes ||
                 shared_prefix_cache.anchors.size() >= SharedPrefixCacheState::max_anchors) &&
                !shared_prefix_cache.anchors.empty()) {
@@ -8593,6 +8611,17 @@ int target_cli(int argc, char** argv) {
             if (!lane_restored && !ssd_restored_this_request) {
                 try_ram_parked_restore();
             }
+            // Only admit a complete, fresh greedy Qwen4 prompt. A reset uses
+            // the new request's sampler. Never restore these entries for sampling.
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            const bool short_prompt = shared_prefix_cache_enabled && parked_lane_budget_bytes && geometry.fused_projections &&
+                dflash2 && job.reset && job.known_prefill && job.prefill_final && !job.generate &&
+                !job.branch && !job.lookup && !broker && !lane_restored && !ssd_restored_this_request &&
+                job.lane_prompt.empty() && !job.tokens.empty() && job.tokens.size() < SharedPrefixCacheState::boundary_tokens &&
+                job.sampling.policy.temperature == 0.0;
+#else
+            constexpr bool short_prompt = false;
+#endif
             if (shared_prefix_cache_enabled && !ssd_restored_this_request && !job.branch && !broker && !lane_restored &&
                 !job.tokens.empty() && shared_prefix_cache.active_valid &&
                 shared_prefix_cache.active_tokens.size() == stack.position()) {
@@ -8609,6 +8638,8 @@ int target_cli(int argc, char** argv) {
                 for (auto& anchor : shared_prefix_cache.anchors) {
                     const size_t alen = anchor.tokens.size();
                     if (alen <= before_pos || alen > candidate_history.size()) continue;
+                    if (alen < SharedPrefixCacheState::boundary_tokens &&
+                        (!short_prompt || (alen < candidate_history.size() && candidate_history.size() - alen == 1))) continue;
                     const bool overshoot_packet = alen > before_pos + job.tokens.size();
                     if (!overshoot_packet && alen < before_pos + job.tokens.size() && !job.known_prefill) continue;
                     if (!overshoot_packet && alen == before_pos + job.tokens.size() &&
@@ -8706,6 +8737,8 @@ int target_cli(int argc, char** argv) {
                     prefill_shared_lcp = shared_prefix_best_lcp(shared_prefix_cache.recent_prefixes, shared_prefix_cache.active_tokens,
                         SharedPrefixCacheState::boundary_tokens, shared_prefix_cache.max_prefix_tokens, std::span(job.tokens).subspan(input_at));
                 }
+                const size_t short_split = short_prompt && !input_at && shared_prefix_cache.active_valid
+                    ? short_prompt_split(shared_prefix_cache.anchors, job.tokens, SharedPrefixCacheState::boundary_tokens) : 0;
                 const auto chunk_count_at = [&](size_t offset) -> size_t {
                     if (offset >= job.tokens.size()) return 0;
                     const size_t abs_pos = base_pos_at_input + (offset - input_at);
@@ -8719,6 +8752,7 @@ int target_cli(int argc, char** argv) {
                             n = std::min<size_t>(n, 2048 - (abs_pos % 2048));
                         }
                     }
+                    if (abs_pos < short_split) n = std::min(n, short_split - abs_pos);
                     const size_t clamped = clamp_chunk_to_shared_prefix_boundary(
                         n, abs_pos, prefill_shared_lcp, SharedPrefixCacheState::boundary_tokens);
                     const bool clamped_for_shared_prefix =
@@ -8869,7 +8903,7 @@ int target_cli(int argc, char** argv) {
                         const size_t append_n = std::min(count, room);
                         shared_prefix_cache.active_tokens.insert(shared_prefix_cache.active_tokens.end(),
                             job.tokens.begin() + at, job.tokens.begin() + at + append_n);
-                        if (stack.position() >= SharedPrefixCacheState::boundary_tokens &&
+                        if ((short_prompt || stack.position() >= SharedPrefixCacheState::boundary_tokens) &&
                             stack.position() <= shared_prefix_cache.max_prefix_tokens &&
                             shared_prefix_cache.active_tokens.size() == stack.position()) {
                             const uint32_t pfx = stack.position();
@@ -8878,9 +8912,11 @@ int target_cli(int argc, char** argv) {
                             // Recent prefixes stay fixed within a packet unless pressure reclamation clears active_valid.
                             const bool aligned_boundary = on_schedule && pfx <= prefill_shared_lcp;
                             const bool exact_packet_end = (at + count == job.tokens.size()) && chunk_emit_logits && pfx <= prefill_shared_lcp;
-                            if (aligned_boundary || exact_packet_end) {
+                            const bool short_boundary = short_prompt && (pfx == short_split ||
+                                (at + count == job.tokens.size() && chunk_emit_logits && retained.matches(pfx)));
+                            if (aligned_boundary || exact_packet_end || short_boundary) {
                                 const auto cap_started = Clock::now();
-                                if (capture_shared_prefix(shared_prefix_cache.active_tokens, exact_packet_end)) {
+                                if (capture_shared_prefix(shared_prefix_cache.active_tokens, exact_packet_end || short_boundary)) {
                                     capture_ms += milliseconds(cap_started);
                                 }
                             }
