@@ -7,7 +7,7 @@
 
 Connect your editor or coding agent to Qwen4 or Flash-Next. Check a contract against your own policies and see the wording behind each finding. tokspur processes your code and documents on your Mac, with no charge per token.
 
-On a 128 GB M5 Max, Qwen4 generated text **8.1× as fast** with DFlash2 as without it. All 484 output tokens matched across 11 tests. We used tokspur 0.7.0 and the 98K draft vocabulary. [How we measured it](https://tokspur.com/results/#qwen4-native)
+Qwen4-35B-A3B generated **169.77 tokens/s** on a 128 GB M5 Max with tokspur. That was the [fastest run for this model on Anubis](https://devpadapp.com/leaderboard.html#q=qwen4-35b-a3b) on 12th December 2026.
 
 [Get started](https://tokspur.com/get-started/) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [See the benchmarks](#how-fast-is-it)
 
@@ -139,11 +139,13 @@ Resuming uses the saved inputs and rubric. Add `--document` or `--clauses` for a
 
 ## How fast is it?
 
+[Anubis](https://devpadapp.com/leaderboard.html#q=qwen4-35b-a3b) ranked our run first among 15 Qwen4-35B-A3B entries on 12th December 2026. We used tokspur 0.10.2, Q4_K weights and DFlash2 for the Python palindrome task. Our 5 runs averaged **171.65 tokens/s**, including thinking tokens. We submitted the fifth run. Other entries used different prompts and model precision. [Try the same test](COMMUNITY.md#repeat-the-anubis-test)
+
 On a 128 GB M5 Max MacBook Pro, Qwen4 returned 256 tokens of Rust in **0.74 seconds** with the prompt cached. The reply began after **74 ms**. With a fresh prompt, it began after **2.30 seconds**. We ran this test with tokspur 0.8.0.
 
 | tokspur 0.7.0 tests on the same Mac | Result | Timing |
 | --- | ---: | --- |
-| Qwen4, all 11 tests, 98K draft vocabulary | **8.1×** | Generation at 343.93 tokens/s with DFlash2 and 42.59 tokens/s without it. We ran the 98K setting twice and the baseline once. |
+| Qwen4, all 11 tests, 98K draft vocabulary | **8.1×** | Generation at 343.93 tokens/s with DFlash2 and 42.59 tokens/s without it. All 484 output tokens matched. We ran the 98K setting twice and the baseline once. |
 | Qwen4, 6 prompts, 98K draft vocabulary | **405 tokens/s** | Generation from the first token to the last on the 6 scored prompts. |
 | Qwen4, 6 prompts, full draft vocabulary | **9.1×** | Generation at 392.42 tokens/s with DFlash2 and 43.30 tokens/s without it. |
 | Flash-Next, 4 Rust completions with DFlash2 | **230.5 tokens/s** | Full HTTP requests. Each reused all 2,048 prompt tokens. All 4 passed the compiler checks. |
