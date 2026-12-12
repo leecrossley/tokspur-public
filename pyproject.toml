@@ -5,10 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tokspur"
 version = "0.10.1"
-description = "Local coding inference for Apple Silicon"
+description = "Run Qwen on your Mac for coding and contract review"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 dependencies = ["psutil"]
+
+[project.urls]
+Homepage = "https://tokspur.com/"
+Documentation = "https://tokspur.com/get-started/"
+Benchmarks = "https://tokspur.com/results/"
+Source = "https://github.com/san-digital/tokspur"
 
 [project.scripts]
 tokspur = "tokspur.cli:main"
