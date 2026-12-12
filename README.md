@@ -144,7 +144,7 @@ On a 128 GB M5 Max MacBook Pro, Qwen4 returned 256 tokens of Rust in **0.74 seco
 | Qwen4, 6 prompts, full draft vocabulary | **9.1×** | Generation at 392.42 tokens/s with DFlash2 and 43.30 tokens/s without it. |
 | Flash-Next, 4 Rust completions with DFlash2 | **230.5 tokens/s** | Full HTTP requests. Each reused all 2,048 prompt tokens. All 4 passed the compiler checks. |
 
-[Results and test conditions](https://tokspur.com/results/)
+[Results and test conditions](https://tokspur.com/results/) | [Test your Mac and share the results](COMMUNITY.md)
 
 ## Manage tokspur
 

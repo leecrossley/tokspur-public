@@ -1,0 +1,34 @@
+name: Mac benchmark
+description: Share timings and code edits from your Mac
+title: "Mac benchmark on "
+body:
+  - type: markdown
+    attributes:
+      value: "Follow the [benchmark guide](https://github.com/san-digital/tokspur/blob/main/COMMUNITY.md). These results are public. Check for private details before submitting."
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac, chip and installed memory
+      placeholder: MacBook Pro, M4 Pro, 48 GB
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Model and server settings
+      description: Include the exact runtime version, model, quantisation, context size, drafter and cache settings. Omit secrets and local paths.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Results from the community benchmark
+      description: Paste the full JSON, including any failed attempts. Leave out logs and private inputs.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What else affected the run?
+      description: Mention power mode, other workloads and any differences between setups.
