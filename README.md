@@ -5,7 +5,7 @@
 
 # Run Qwen faster on your Mac
 
-Connect your editor or coding agent to a local model. You can also check a contract against your own policies and see the wording behind each finding. tokspur runs Qwen on Apple silicon, with no charge per token.
+Connect your editor or coding agent to Qwen4 or Flash-Next. Check a contract against your own policies and see the wording behind each finding. tokspur processes your code and documents on your Mac, with no charge per token.
 
 On a 128 GB M5 Max, Qwen4 generated text **8.1× as fast** with DFlash2 as without it. All 484 output tokens matched across 11 tests. We used tokspur 0.7.0 and the 98K draft vocabulary. [How we measured it](https://tokspur.com/results/#qwen4-native)
 
@@ -13,14 +13,14 @@ On a 128 GB M5 Max, Qwen4 generated text **8.1× as fast** with DFlash2 as witho
 
 ## Choose a model
 
-You need macOS 26 or later and at least 32 GB of unified memory. On a new installation, tokspur picks a model based on your Mac’s memory.
+You need an Apple silicon Mac with at least 32 GB of unified memory and macOS 26 or later. M1 to M4 Macs use Metal 3.2. On M5, Metal 4 NAX acceleration needs macOS 27 or later.
 
-| Unified memory | Default model | Download | Model licence |
+| Unified memory | Default on a new installation | Download | Model licence |
 | --- | --- | --- | --- |
 | 32 GB to under 128 GB | [Qwen4-35B-A3B](#run-qwen4) | 32.90 GB plus 790 MB for DFlash2 | Apache 2.0 |
 | 128 GB or more | [Qwen3.8 Flash-Next](#run-flash-next) | 118.2 GB including the built-in drafter | Qwen Community License 1.0 |
 
-We tested the memory settings on a 128 GB M5 Max with a 40-core GPU. We haven’t tested them on Macs with less physical memory. [Hardware and storage](https://tokspur.com/docs/requirements/)
+Run `tokspur --model qwen4 doctor` to check your memory profile. We tested all 4 profiles on a 128 GB M5 Max with a 40-core GPU. We haven’t tested them on Macs with less physical memory. [Hardware and storage](https://tokspur.com/docs/requirements/)
 
 ## Install
 
@@ -42,7 +42,7 @@ tokspur --model qwen4 pull --dflash2
 tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache
 ```
 
-DFlash2 suggests up to 7 tokens at a time. Qwen4 checks them together. For English and code, try `tokspur --model qwen4 serve --speed-preset` to use the smaller 98K draft vocabulary.
+tokspur reads the 3 Q4_K files directly. DFlash2 suggests up to 7 tokens at a time and Qwen4 checks them together. By default the drafter uses its full vocabulary. For English and code, try `tokspur --model qwen4 serve --speed-preset` to use the smaller 98K draft vocabulary.
 
 <details>
 <summary>Japanese prompts and other languages</summary>
@@ -79,7 +79,7 @@ tokspur --model flash-next pull --dflash2
 tokspur --model flash-next serve --speed-preset --drafter dflash2 --shared-prefix-cache
 ```
 
-For Japanese, Chinese or Korean, add `--dflash2-vocab-gather cjk64k` or `--dflash2-vocab-gather cjk80k` to the server command. Metal 4 NAX acceleration on M5 requires macOS 27 or later.
+For Japanese, Chinese or Korean, add `--dflash2-vocab-gather cjk64k` or `--dflash2-vocab-gather cjk80k` to the server command.
 
 </details>
 
@@ -94,6 +94,8 @@ Leave the server running. In another terminal, run `tokspur key` to get the API 
 | OpenAI-compatible editors, Aider and OpenCode | `http://127.0.0.1:18081/v1` | Chat Completions |
 | Codex CLI | `http://127.0.0.1:18081/v1` | Responses |
 | Claude Code | `http://127.0.0.1:18081` | Messages |
+
+The default 65,536 tokens cover the prompt, conversation, tool calls and reply. The server handles `/v1/chat/completions`, `/v1/responses` and `/v1/messages` directly.
 
 Check which files and network services your client can access before sharing private code. [Client setup](https://tokspur.com/docs/integrations/) | [API reference](https://tokspur.com/docs/api/)
 
@@ -121,13 +123,13 @@ Use `--rubric policy.json` to set your own checks when you start a review. [Revi
 
 With `--document`, tokspur numbers clauses `"1"`, `"2"` and so on. In `clauses.extracted.json` the SHA-256 digest covers the original file. Byte offsets and paragraph numbers refer to the extracted, normalised UTF-8 text. PDF page numbers refer to the original. You can also supply a JSON array of `{id, title, text}` objects with `--clauses`.
 
-The evidence ledger allows up to 6 findings per clause. Each must cite the current clause. `C01.S1` identifies the first sentence of clause `"1"`. A finding can also cite a retrieved policy passage such as `S01.P1`. tokspur copies the wording into `notes.md` and `notes.json`. These checks cannot establish legal accuracy.
+The evidence ledger allows up to 6 findings per clause. Each must cite the current clause. `C01.S1` identifies the first sentence of clause `"1"`. A finding can also cite a retrieved policy passage such as `S01.P1`. tokspur copies the wording into `notes.md` and `notes.json`. The ledger checks claims about liability limits, control and decision rights against the cited contract sentences. A policy can establish what your organisation requires. You still need to check what the agreement says.
 
 ```sh
 tokspur review --resume "$PWD/review-out"
 ```
 
-Resuming uses the saved inputs and rubric. Add `--document` or `--clauses` for a revised agreement. In a session with references, add `--corpus` to refresh them. tokspur reopens ledger notes that cite changed or removed passages and keeps unaffected notes. Start a new session to change the review mode or rubric.
+Resuming uses the saved inputs and rubric. Add `--document` or `--clauses` for a revised agreement. In a session with references, add `--corpus` to refresh them. tokspur reopens ledger notes that cite changed or removed passages and keeps unaffected notes. If either input fails validation, the previous checkpoint stays available. Start a new session to change the review mode or rubric.
 
 </details>
 

@@ -406,9 +406,13 @@ def test_release_notes_install_from_the_publishing_repository(release):
             "tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache\n"
             in notes
         )
-        qwen4, marker, flash_next = notes.partition("Flash-Next is the default model.")
-        assert marker and "128 GB" not in qwen4
-        assert "40-core M5 Max with 128 GB" in flash_next
+        assert "at least 32 GB of unified memory and macOS 26 or later" in notes
+        assert "32 GB to under 128 GB, tokspur selects Qwen4" in notes
+        assert "With 128 GB or more, tokspur selects Flash-Next" in notes
+        assert "tested both models on a 128 GB M5 Max" in notes
+        assert "Metal 4 NAX acceleration on M5 needs macOS 27 or later" in notes
+        assert "tokspur --model flash-next pull\n" in notes
+        assert "tokspur --model flash-next serve --speed-preset\n" in notes
 
 
 def test_publish_refuses_an_archive_that_does_not_match_its_checksum(release, tmp_path):
