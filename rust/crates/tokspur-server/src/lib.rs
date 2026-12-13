@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admission;
+mod agent_queue;
 pub mod http;
 pub mod native_text;
 mod pattern;

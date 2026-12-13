@@ -131,8 +131,13 @@ TextLayout inspect_text_target(const ModelFiles& files, const ModelFiles* pack, 
         {"ple.eos_token_id", 248044}, {"ple.image_token_id", 248056}}) {
         require(metadata->unsigned_value(std::string("qwen4exp.") + key) == value, "unsupported qwen4exp architecture parameter");
     }
-    require(metadata->unsigned_value("qwen4exp.context_length") >= context_length,
-        context_length <= 65536 ? "model context cannot cover the initial profile" : "model context cannot cover the requested 131072-token context");
+    const auto native_context = metadata->unsigned_value("qwen4exp.context_length");
+    if (!g.fused_projections && flash_next_yarn(context_length)) {
+        require(native_context == flash_next_native_context && metadata->floating_value("qwen4exp.rope.freq_base") == 1e7,
+            "Flash-Next YaRN requires the 262144-token model with base 10000000");
+    } else {
+        require(native_context >= context_length, "model metadata does not cover the requested context");
+    }
     require(metadata->unsigned_array("qwen4exp.rope.dimension_sections") == std::vector<uint64_t>({11, 11, 10, 0}), "unsupported RoPE sections");
     require(metadata->unsigned_array("qwen4exp.ple.layers") == std::vector<uint64_t>({1}), "unsupported PLE placement");
     const auto ratios = metadata->unsigned_array("qwen4exp.attention.compress_ratios");

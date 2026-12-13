@@ -2223,7 +2223,7 @@ def test_t2_f17_05_dflash2_budget_evict_recovers(isolated_state_root: Path) -> N
 def test_t2_f18_01_64k_vs_128k_context_boundary(isolated_state_root: Path) -> None:
     harness.seed_isolated_state_root(isolated_state_root)
     bad_ctx = harness.run_tokspur(
-        ["serve", "--context-length", "32768"], state_root=isolated_state_root
+        ["serve", "--context-length", "16384"], state_root=isolated_state_root
     )
     assert bad_ctx.returncode == 2
     prompt_75k = harness.make_long_repeated_prompt("ctx128k", approx_lines=2500)

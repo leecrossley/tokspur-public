@@ -20,6 +20,9 @@ use std::thread;
 use tokspur_json::{Json, parse_json};
 
 enum MockReply {
+    HttpError,
+    Capabilities(bool),
+    Loop,
     SseToolCall {
         call_id: String,
         name: String,
@@ -84,6 +87,24 @@ impl MockServer {
                 }
 
                 match reply {
+                    MockReply::HttpError => write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(),
+                    MockReply::Capabilities(available) => {
+                        let status = if available { "200 OK" } else { "404 Not Found" };
+                        let body = r#"{"parked_lanes_budget_bytes":4294967296,"occupied_bytes":0,"shared_prefix_cache_budget_bytes":4294967296,"lane_snapshot_fixed_bytes":80000000,"lane_snapshot_bytes_per_token":50000,"tight_cache_cap":false,"repetition_guard":true}"#;
+                        write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                    }
+                    MockReply::Loop => {
+                        let body = format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+                            "albaed".repeat(40)
+                        );
+                        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500000\r\n\r\n{body}").unwrap();
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                            .unwrap();
+                        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+                    }
+
                     MockReply::SseToolCall {
                         call_id,
                         name,
@@ -132,6 +153,10 @@ impl MockServer {
                                 b"usage".to_vec(),
                                 Json::Object(vec![
                                     (b"prompt_tokens".to_vec(), Json::integer(200)),
+                                    (
+                                        b"prompt_tokens_details".to_vec(),
+                                        Json::new_object([("cached_tokens", Json::integer(200))]),
+                                    ),
                                     (b"completion_tokens".to_vec(), Json::integer(60)),
                                     (b"total_tokens".to_vec(), Json::integer(260)),
                                 ]),
@@ -362,16 +387,27 @@ fn write_key_and_state(root: &Path) -> PathBuf {
 }
 
 fn ledger_args(clause_id: &str, issue: &str, replacement: &str, ids: &[&str]) -> String {
-    let ids_json: Vec<Json> = ids.iter().map(|s| Json::from(*s)).collect();
-    let finding = Json::Object(vec![
-        (b"issue".to_vec(), Json::from(issue)),
-        (b"replacement".to_vec(), Json::from(replacement)),
-        (b"evidence_ids".to_vec(), Json::Array(ids_json)),
+    let (contract, reference): (Vec<&&str>, Vec<&&str>) = ids
+        .iter()
+        .partition(|id| id.starts_with('C') && id.contains(".S"));
+    let finding = Json::new_object([
+        ("issue", Json::from(issue)),
+        ("replacement", Json::from(replacement)),
+        ("severity", Json::from("high")),
+        ("category", Json::from("operations_and_governance")),
+        ("contract_posture", Json::from("express_term")),
+        (
+            "contract_span_ids",
+            Json::Array(contract.into_iter().map(|id| Json::from(*id)).collect()),
+        ),
+        (
+            "reference_span_ids",
+            Json::Array(reference.into_iter().map(|id| Json::from(*id)).collect()),
+        ),
     ]);
-    let obj = Json::Object(vec![
-        (b"clause_id".to_vec(), Json::from(clause_id)),
-        (b"risk".to_vec(), Json::from("high")),
-        (b"findings".to_vec(), Json::Array(vec![finding])),
+    let obj = Json::new_object([
+        ("clause_id", Json::from(clause_id)),
+        ("findings", Json::Array(vec![finding])),
     ]);
     String::from_utf8(obj.dump().unwrap()).unwrap()
 }
@@ -413,7 +449,16 @@ fn interrupted_and_rejected_saves_stay_pending_and_retry_saves_once() {
     // Clause 1 must still be pending (0 saved notes).
     let notes_after_interrupt =
         parse_json(&fs::read(session_dir.join("notes.json")).unwrap()).unwrap();
-    assert_eq!(notes_after_interrupt.array().unwrap().len(), 0);
+    assert_eq!(
+        notes_after_interrupt
+            .find("clauses")
+            .unwrap()
+            .unwrap()
+            .array()
+            .unwrap()
+            .len(),
+        0
+    );
 
     // Mid-session switch to --no-evidence-ledger must be refused offline before calling server.
     let switch_err = tokspur_cmd()
@@ -513,7 +558,12 @@ fn interrupted_and_rejected_saves_stay_pending_and_retry_saves_once() {
     assert_eq!(lookup_tool_replies, 1);
 
     let saved_notes = parse_json(&fs::read(session_dir.join("notes.json")).unwrap()).unwrap();
-    let notes_arr = saved_notes.array().unwrap();
+    let notes_arr = saved_notes
+        .find("clauses")
+        .unwrap()
+        .unwrap()
+        .array()
+        .unwrap();
     assert_eq!(notes_arr.len(), 1);
     let citations = notes_arr[0]
         .find("citations")
@@ -654,7 +704,7 @@ fn document_revision_on_resume_invalidates_changed_clauses_and_verifies_spans() 
     // Verify all 3 clauses are in order and every rendered citation resolves to an exact span of v2!
     let current_texts = [c1_v2_text, c2_v1_text, c3_v2_text];
     let saved = parse_json(&fs::read(session_dir.join("notes.json")).unwrap()).unwrap();
-    let arr = saved.array().unwrap();
+    let arr = saved.find("clauses").unwrap().unwrap().array().unwrap();
     assert_eq!(arr.len(), 3);
     for (idx, note) in arr.iter().enumerate() {
         let expected_id = (idx + 1).to_string();
@@ -1809,7 +1859,7 @@ fn corpus_json_and_directory_multi_turn_lookup_budget_and_resume_persistence() {
 
     // Verify both C01.S1 and S01.P1 citations are verified byte-for-byte in notes.json!
     let notes_doc = parse_json(&fs::read(session_dir.join("notes.json")).unwrap()).unwrap();
-    let notes_arr = notes_doc.array().unwrap();
+    let notes_arr = notes_doc.find("clauses").unwrap().unwrap().array().unwrap();
     assert_eq!(notes_arr.len(), 1);
     let citations = notes_arr[0]
         .find("citations")
@@ -2282,7 +2332,7 @@ fn corpus_works_in_stock_mode_and_reconciles_corpus_revisions_on_resume() {
     let _ = srv_led2.finish();
 
     let notes_v2 = parse_json(&fs::read(led_session.join("notes.json")).unwrap()).unwrap();
-    let cits = notes_v2.array().unwrap()[0]
+    let cits = notes_v2.find("clauses").unwrap().unwrap().array().unwrap()[0]
         .find("citations")
         .unwrap()
         .unwrap()
@@ -2497,7 +2547,16 @@ fn revised_earlier_clause_displaces_pending_lookup() {
         assert_eq!(server.finish().len(), 2);
     }
     let notes = parse_json(&fs::read(session.join("notes.json")).unwrap()).unwrap();
-    assert_eq!(notes.array().unwrap().len(), 2);
+    assert_eq!(
+        notes
+            .find("clauses")
+            .unwrap()
+            .unwrap()
+            .array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(
         fs::read_to_string(session.join("notes.md"))
             .unwrap()
@@ -2669,4 +2728,766 @@ fn reverting_a_corpus_restores_evidence_and_keeps_the_spent_allowance() {
         assert!(run(MockServer::start(vec![save]), false, None));
         fs::remove_dir_all(work).unwrap();
     }
+}
+
+#[test]
+fn third_dispute_commits_after_restart_and_skips_priorities() {
+    let root = clean_temp_dir("third-dispute");
+    let state = write_key_and_state(&root);
+    let dir = root.join("session");
+    let path = root.join("clauses.json");
+    fs::write(
+        &path,
+        r#"[{"id":"1","title":"Fees","text":"The customer pays on demand."}]"#,
+    )
+    .unwrap();
+    let draft = |n| MockReply::SseToolCall {
+        call_id: format!("s{n}"),
+        name: "save_note".into(),
+        arguments: ledger_args(
+            "1",
+            "Payment on demand could reduce cash reserves.",
+            "Allow a thirty-day payment period.",
+            &["C01.S1"],
+        ),
+    };
+    let verifier = MockReply::SseToolCall {
+        call_id: "v".into(),
+        name: "verify_claims".into(),
+        arguments: r#"{"v0":"contradicted"}"#.into(),
+    };
+    let first = MockServer::start(vec![
+        MockReply::Capabilities(true),
+        draft(1),
+        verifier,
+        draft(2),
+    ]);
+    let mut cmd = tokspur_cmd();
+    cmd.arg("--state-root")
+        .arg(&state)
+        .args([
+            "review",
+            "--port",
+            &first.port.to_string(),
+            "--verify-claims=auto",
+            "--evidence-ledger",
+            "--max-rejections",
+            "2",
+            "--session",
+        ])
+        .arg(&dir)
+        .arg("--clauses")
+        .arg(&path);
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success());
+    let req = first.finish();
+    assert_eq!(req.len(), 3, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        req[1].find("max_tokens").unwrap(),
+        Some(&Json::integer(384))
+    );
+    assert!(req[1].find("reasoning_effort").unwrap().is_none());
+    let second = MockServer::start(vec![MockReply::Capabilities(true), draft(3)]);
+    let out = tokspur_cmd()
+        .arg("--state-root")
+        .arg(&state)
+        .args(["review", "--port", &second.port.to_string(), "--resume"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(second.finish().len(), 1);
+    let notes = parse_json(&fs::read(dir.join("notes.json")).unwrap()).unwrap();
+    assert!(
+        notes
+            .find("priorities")
+            .unwrap()
+            .unwrap()
+            .array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fs::read_to_string(dir.join("notes.md"))
+            .unwrap()
+            .contains("[要確認]")
+    );
+    let checkpoint = parse_json(&fs::read(dir.join("session.json")).unwrap()).unwrap();
+    assert_eq!(
+        checkpoint.find("turns_completed").unwrap(),
+        Some(&Json::integer(3))
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cancellation_closes_socket_and_omits_the_ephemeral_retry() {
+    let root = clean_temp_dir("review-cancel");
+    let state = write_key_and_state(&root);
+    let dir = root.join("session");
+    let path = root.join("clauses.json");
+    fs::write(
+        &path,
+        r#"[{"id":"1","title":"Payments","text":"All fees are due immediately."}]"#,
+    )
+    .unwrap();
+    let srv = MockServer::start(vec![
+        MockReply::Loop,
+        MockReply::SseToolCall {
+            call_id: "s".into(),
+            name: "save_note".into(),
+            arguments: r#"{"clause_id":"1","findings":[]}"#.into(),
+        },
+    ]);
+    let out = tokspur_cmd()
+        .arg("--state-root")
+        .arg(&state)
+        .args([
+            "review",
+            "--port",
+            &srv.port.to_string(),
+            "--seed",
+            "22",
+            "--evidence-ledger",
+            "--session",
+        ])
+        .arg(&dir)
+        .arg("--clauses")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let requests = srv.finish();
+    assert_eq!(requests[1].find("seed").unwrap(), Some(&Json::integer(23)));
+    let text = fs::read_to_string(dir.join("session.json")).unwrap();
+    assert!(!text.contains("albaed") && !text.contains("Stop repeating"));
+    assert!(text.contains("repetition_cancelled"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn internal_evidence_requires_the_primary_and_uncited_definitions_reopen_dependent_notes() {
+    let root = clean_temp_dir("related-contract");
+    let state = write_key_and_state(&root);
+    let dir = root.join("session");
+    let path = root.join("clauses.json");
+    let input = r#"[{"id":"1","title":"Definitions","text":"A day is a business day."},{"id":"2","title":"Payment","text":"Payment is subject to Article 5."},{"id":"3","title":"Article 5 Fees","text":"Payment falls due within a day."}]"#;
+    fs::write(&path, input).unwrap();
+    let draft = |n: &str, args: String| MockReply::SseToolCall {
+        call_id: n.into(),
+        name: "save_note".into(),
+        arguments: args,
+    };
+    let empty = |id: &str| draft(id, format!(r#"{{"clause_id":"{id}","findings":[]}}"#));
+    let issue = |ids: &[&str]| {
+        ledger_args(
+            "2",
+            "Article 5 leaves little time for payment.",
+            "Allow ten days for payment.",
+            ids,
+        )
+    };
+    let run = |srv: MockServer, resume: bool| {
+        let mut cmd = tokspur_cmd();
+        cmd.arg("--state-root")
+            .arg(&state)
+            .args(["review", "--port", &srv.port.to_string(), "--clauses"])
+            .arg(&path);
+        if resume {
+            cmd.arg("--resume");
+        } else {
+            cmd.args(["--evidence-ledger", "--session"]);
+        }
+        let out = cmd.arg(&dir).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        srv.finish()
+    };
+    let valid = || draft("ok", issue(&["C02.S1", "C03.S1"]));
+    let first = run(
+        MockServer::start(vec![
+            empty("1"),
+            draft("bad", issue(&["C03.S1"])),
+            valid(),
+            empty("3"),
+        ]),
+        false,
+    );
+    assert_eq!(first.len(), 4);
+    let request = String::from_utf8(first[2].dump().unwrap()).unwrap();
+    assert!(request.contains("cite the primary") && request.contains("Related contract evidence"));
+    fs::write(&path, input.replace("business", "calendar")).unwrap();
+    let second = run(
+        MockServer::start(vec![empty("1"), valid(), empty("3")]),
+        true,
+    );
+    assert_eq!(second.len(), 3);
+    let checkpoint = fs::read_to_string(dir.join("session.json")).unwrap();
+    assert!(checkpoint.contains("contract_refs") && checkpoint.contains("extractor_schema"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn verification_modes_preserve_drafting_history_and_repair_only_when_permitted() {
+    for mode in ["audit", "deferred", "ambiguous", "missing"] {
+        let root = clean_temp_dir(mode);
+        let state = write_key_and_state(&root);
+        let dir = root.join("session");
+        let path = root.join("clauses.json");
+        fs::write(
+            &path,
+            r#"[{"id":"1","title":"Notice","text":"Only written notices are valid."}]"#,
+        )
+        .unwrap();
+        let call = |id: &str, name: &str, args: &str| MockReply::SseToolCall {
+            call_id: id.into(),
+            name: name.into(),
+            arguments: args.into(),
+        };
+        let draft = call(
+            "draft",
+            "save_note",
+            &ledger_args(
+                "1",
+                "Written notice may delay receipt.",
+                "Permit notice by email.",
+                &["C01.S1"],
+            ),
+        );
+        let verdict = |code: &str| call("v", "verify_claims", &format!(r#"{{"v0":"{code}"}}"#));
+        let mut script = vec![];
+        if mode == "missing" {
+            script.push(MockReply::Capabilities(false));
+        }
+        script.push(draft);
+        match mode {
+            "audit" => script.push(verdict("contradicted")),
+            "deferred" => {
+                script.push(verdict("missing"));
+                script.push(call(
+                    "fix",
+                    "save_note",
+                    r#"{"clause_id":"1","findings":[]}"#,
+                ));
+            }
+            "ambiguous" => {
+                script.push(verdict("ambiguous"));
+                script.push(verdict("ambiguous"));
+            }
+            _ => {
+                script.push(verdict("invalid"));
+                script.push(verdict("invalid"));
+            }
+        }
+        let srv = MockServer::start(script);
+        let flag = match mode {
+            "audit" => "--verify-claims=audit",
+            "missing" => "--verify-claims=auto",
+            _ => "--verify-claims",
+        };
+        let out = tokspur_cmd()
+            .arg("--state-root")
+            .arg(&state)
+            .args([
+                "review",
+                "--port",
+                &srv.port.to_string(),
+                flag,
+                "--evidence-ledger",
+                "--session",
+            ])
+            .arg(&dir)
+            .arg("--clauses")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let requests = srv.finish();
+        assert_eq!(requests.len(), if mode == "audit" { 2 } else { 3 });
+        let check = String::from_utf8(requests[1].dump().unwrap()).unwrap();
+        assert!(check.contains("Written notice may delay receipt.") && check.contains("v5"));
+        assert!(!check.contains("Permit notice by email.") && !check.contains("sha256"));
+        if mode == "deferred" {
+            let repair = String::from_utf8(requests[2].dump().unwrap()).unwrap();
+            assert!(repair.contains("Permit notice by email.") && repair.contains("C01.S1"));
+        }
+        let json = |file: &str| parse_json(&fs::read(dir.join(file)).unwrap()).unwrap();
+        let checkpoint = json("session.json");
+        assert_eq!(
+            checkpoint.find("turns_completed").unwrap(),
+            Some(&Json::integer(1))
+        );
+        let live = json("live.json");
+        assert_eq!(
+            live.find("repair_requests").unwrap(),
+            Some(&Json::integer(u64::from(mode == "deferred")))
+        );
+        assert!(
+            !String::from_utf8(
+                checkpoint
+                    .find("messages")
+                    .unwrap()
+                    .unwrap()
+                    .dump()
+                    .unwrap()
+            )
+            .unwrap()
+            .contains("verify_claims")
+        );
+        let md = fs::read_to_string(dir.join("notes.md")).unwrap();
+        match mode {
+            "audit" => assert!(md.contains("[要確認]")),
+            "deferred" => assert!(!md.contains("Written notice may delay receipt.")),
+            _ => assert!(md.contains("[inconclusive]")),
+        }
+        let out = tokspur_cmd()
+            .arg("--state-root")
+            .arg(&state)
+            .args(["review", "--resume"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn japanese_ledger_requires_source_for_rare_simplified_variant() {
+    for (label, party) in [("rare-variant", "甲社"), ("cited-variant", "异社")] {
+        let root = clean_temp_dir(label);
+        let state = write_key_and_state(&root);
+        let dir = root.join("session");
+        let path = root.join("clauses.json");
+        fs::write(&path,format!(r#"[{{"id":"1","title":"受入検査","text":"{party}が五暦日以内に異議を出さなければ合格とみなす。"}}]"#)).unwrap();
+        let save = |id: &str, replacement: &str| MockReply::SseToolCall {
+            call_id: id.into(),
+            name: "save_note".into(),
+            arguments: ledger_args(
+                "1",
+                "五暦日の検査期間は短く確認が間に合わないおそれがある。",
+                replacement,
+                &["C01.S1"],
+            ),
+        };
+        let mut script = vec![save("first", "异社の検査期間を十営業日に延長する。")];
+        if party == "甲社" {
+            script.push(save("corrected", "検査期間を十営業日に延長する。"));
+        }
+        let expected = script.len();
+        let srv = MockServer::start(script);
+        let out = tokspur_cmd()
+            .arg("--state-root")
+            .arg(&state)
+            .args([
+                "review",
+                "--language",
+                "japanese",
+                "--port",
+                &srv.port.to_string(),
+                "--evidence-ledger",
+                "--session",
+            ])
+            .arg(&dir)
+            .arg("--clauses")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(srv.finish().len(), expected);
+        let saved = fs::read_to_string(dir.join("notes.md")).unwrap();
+        assert_eq!(saved.contains("异社の検査期間"), party == "异社");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn deferred_repair_keeps_reference_labels_outside_the_quote() {
+    let root = clean_temp_dir("repair-reference");
+    let state = write_key_and_state(&root);
+    let clauses = root.join("clauses.json");
+    let corpus = root.join("references.json");
+    fs::write(
+        &clauses,
+        r#"[{"id":"1","title":"Notification","text":"Only written notices are valid."}]"#,
+    )
+    .unwrap();
+    fs::write(&corpus,r#"[{"id":"S01","title":"Reporting handbook appendix","text":"Notice must be given within 72 hours."}]"#).unwrap();
+    let call = |id: &str, name: &str, args: &str| MockReply::SseToolCall {
+        call_id: id.into(),
+        name: name.into(),
+        arguments: args.into(),
+    };
+    let srv = MockServer::start(vec![
+        call("read", "lookup_reference", r#"{"reference_id":"S01"}"#),
+        call(
+            "draft",
+            "save_note",
+            &ledger_args(
+                "1",
+                "Written notice may delay receipt.",
+                "Allow notice by email.",
+                &["C01.S1", "S01.P1"],
+            ),
+        ),
+        call("check", "verify_claims", r#"{"v0":"missing"}"#),
+        call("fix", "save_note", r#"{"clause_id":"1","findings":[]}"#),
+    ]);
+    let out = tokspur_cmd()
+        .arg("--state-root")
+        .arg(&state)
+        .args([
+            "review",
+            "--port",
+            &srv.port.to_string(),
+            "--verify-claims",
+            "--evidence-ledger",
+            "--clauses",
+        ])
+        .arg(&clauses)
+        .arg("--corpus")
+        .arg(&corpus)
+        .arg("--session")
+        .arg(root.join("session"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let requests = srv.finish();
+    assert_eq!(requests.len(), 4);
+    for (i, req) in requests[2..].iter().enumerate() {
+        let wire = String::from_utf8(req.dump().unwrap()).unwrap();
+        for part in [
+            "Reporting handbook appendix",
+            "Notice must be given within 72 hours.",
+            "S01.P1",
+        ] {
+            assert!(wire.contains(part));
+        }
+        assert_eq!(wire.contains("Allow notice by email."), i == 1);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn consent_waiver_rejects_swapped_holder_and_reopens_only_the_affected_old_note() {
+    let root = clean_temp_dir("consent-recheck");
+    let state = write_key_and_state(&root);
+    let clauses = root.join("clauses.json");
+    let dir = root.join("session");
+    fs::write(&clauses,r#"[{"id":"1","title":"変更","text":"乙は甲の個別同意を得ずに納品先を変更できる。"},{"id":"2","title":"通知","text":"通知は書面による。"}]"#).unwrap();
+    let save = |id: &str, holder: &str| MockReply::SseToolCall {
+        call_id: id.into(),
+        name: "save_note".into(),
+        arguments: ledger_args(
+            "1",
+            &format!(
+                "{holder}の個別同意なしに納品先を変更できるため、受領準備が間に合わないおそれがある。"
+            ),
+            "変更には事前の同意を要する。",
+            &["C01.S1"],
+        ),
+    };
+    let srv = MockServer::start(vec![
+        save("wrong", "乙"),
+        save("fixed", "甲"),
+        MockReply::SseToolCall {
+            call_id: "other".into(),
+            name: "save_note".into(),
+            arguments: r#"{"clause_id":"2","findings":[]}"#.into(),
+        },
+    ]);
+    let out = tokspur_cmd()
+        .arg("--state-root")
+        .arg(&state)
+        .args([
+            "review",
+            "--language",
+            "japanese",
+            "--port",
+            &srv.port.to_string(),
+            "--evidence-ledger",
+            "--clauses",
+        ])
+        .arg(&clauses)
+        .arg("--session")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(srv.finish().len(), 3);
+    let notes = fs::read(dir.join("notes.json")).unwrap();
+    // Pre-fix checkpoints could consistently contain this incorrect issue in
+    // both note representations. The source, its offsets and hashes stay intact.
+    let checkpoint = dir.join("session.json");
+    let prior = fs::read_to_string(&checkpoint).unwrap();
+    assert!(prior.contains("甲の個別同意なし"));
+    for invalid in [
+        "乙の個別同意なしに納品先を変更できる",
+        "乙の個別同意が必要である",
+        "乙は甲の個別同意なしに納品先を変更できるし乙が代金を承認できる",
+    ] {
+        fs::write(
+            &checkpoint,
+            prior.replace("甲の個別同意なしに納品先を変更できる", invalid),
+        )
+        .unwrap();
+        let srv = MockServer::start(vec![save("redraft", "甲")]);
+        let out = tokspur_cmd()
+            .arg("--state-root")
+            .arg(&state)
+            .args(["review", "--port", &srv.port.to_string(), "--resume"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(srv.finish().len(), 1);
+        assert!(
+            fs::read_to_string(&checkpoint)
+                .unwrap()
+                .contains("consent_holder")
+        );
+        assert!(
+            !fs::read_to_string(dir.join("notes.json"))
+                .unwrap()
+                .contains(invalid)
+        );
+    }
+    let corrected = fs::read(dir.join("notes.json")).unwrap();
+    assert!(!String::from_utf8_lossy(&corrected).contains("乙の個別同意なし"));
+    assert!(String::from_utf8_lossy(&notes).contains("甲の個別同意なし"));
+    let out = tokspur_cmd()
+        .arg("--state-root")
+        .arg(&state)
+        .args(["review", "--resume"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(dir.join("notes.json")).unwrap(), corrected);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn inline_correction_keeps_original_finding_after_resume_and_fallback() {
+    let root = clean_temp_dir("protected-after-fallback");
+    let state = write_key_and_state(&root);
+    let dir = root.join("session");
+    let path = root.join("clauses.json");
+    fs::write(
+        &path,
+        r#"[{"id":"1","title":"Notice","text":"Written notice is required."}]"#,
+    )
+    .unwrap();
+    let original = ledger_args(
+        "1",
+        "Notice could be delayed.",
+        "Allow notice by email.",
+        &["C01.S1"],
+    );
+    let disputed = original.replace(
+        "Notice could be delayed.",
+        "The notice period is too short.",
+    );
+    let row = |args: &str| {
+        parse_json(args.as_bytes())
+            .unwrap()
+            .find("findings")
+            .unwrap()
+            .unwrap()
+            .array()
+            .unwrap()[0]
+            .clone()
+    };
+    let pair = Json::new_object([
+        ("clause_id", Json::from("1")),
+        (
+            "findings",
+            Json::Array(vec![row(&original), row(&disputed)]),
+        ),
+    ]);
+    let tool = |name: &str, arguments: &str| MockReply::SseToolCall {
+        call_id: name.into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    };
+    let first = MockServer::start(vec![
+        MockReply::Capabilities(true),
+        tool(
+            "save_note",
+            &String::from_utf8(pair.dump().unwrap()).unwrap(),
+        ),
+        tool("verify_claims", r#"{"v0":"supported","v1":"missing"}"#),
+    ]);
+    let out = tokspur_cmd()
+        .arg("--state-root")
+        .arg(&state)
+        .args([
+            "review",
+            "--port",
+            &first.port.to_string(),
+            "--verify-claims=auto",
+            "--evidence-ledger",
+            "--max-rejections",
+            "1",
+            "--session",
+        ])
+        .arg(&dir)
+        .arg("--clauses")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(first.finish().len(), 2);
+    let second = MockServer::start(vec![
+        MockReply::Capabilities(false),
+        tool("save_note", r#"{"clause_id":"1","findings":[]}"#),
+        tool("save_note", &original.replace("email", "fax")),
+        tool("save_note", &original),
+        tool("verify_claims", r#"{"v0":"supported"}"#),
+    ]);
+    let out = tokspur_cmd()
+        .arg("--state-root")
+        .arg(&state)
+        .args([
+            "review",
+            "--port",
+            &second.port.to_string(),
+            "--max-rejections",
+            "4",
+            "--resume",
+        ])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(second.finish().len(), 4);
+    let saved = fs::read_to_string(dir.join("notes.json")).unwrap();
+    assert!(saved.contains("Allow notice by email."));
+    assert!(!saved.contains("fax"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interrupted_repair_and_recheck_resume_at_different_boundaries() {
+    let root = clean_temp_dir("repair-checkpoint");
+    let state = write_key_and_state(&root);
+    let dir = root.join("session");
+    let path = root.join("clauses.json");
+    fs::write(
+        &path,
+        r#"[{"id":"1","title":"Notice","text":"Written notice is required."}]"#,
+    )
+    .unwrap();
+    let tool = |name: &str, args: &str| MockReply::SseToolCall {
+        call_id: name.into(),
+        name: name.into(),
+        arguments: args.into(),
+    };
+    let draft = |issue| {
+        tool(
+            "save_note",
+            &ledger_args("1", issue, "Allow notice by email.", &["C01.S1"]),
+        )
+    };
+    for (i, replies) in [
+        vec![
+            draft("The notice period is too short."),
+            tool("verify_claims", r#"{"v0":"missing"}"#),
+            MockReply::HttpError,
+        ],
+        vec![draft("Notice could be delayed."), MockReply::HttpError],
+        vec![MockReply::HttpError],
+        vec![tool("verify_claims", r#"{"v0":"supported"}"#)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = replies.len();
+        let server = MockServer::start(replies);
+        let mut cmd = tokspur_cmd();
+        cmd.arg("--state-root")
+            .arg(&state)
+            .args(["review", "--port", &server.port.to_string()]);
+        if i == 0 {
+            cmd.args(["--verify-claims", "--evidence-ledger", "--session"])
+                .arg(&dir)
+                .arg("--clauses")
+                .arg(&path);
+        } else {
+            cmd.arg("--resume").arg(&dir);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            i == 3,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(server.finish().len(), expected);
+        let s = parse_json(&fs::read(dir.join("session.json")).unwrap()).unwrap();
+        let ledger = s.find("ledger_state").unwrap().unwrap();
+        let attempts = ledger.find("disputes").unwrap().unwrap().find("1").unwrap();
+        assert_eq!(attempts, (i > 0).then_some(&Json::integer(1)));
+        let rec = ledger
+            .find("records")
+            .unwrap()
+            .unwrap()
+            .find("1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.find("status").unwrap(),
+            Some(&Json::from(if i == 3 { "supported" } else { "pending" }))
+        );
+        assert_eq!(
+            String::from_utf8(rec.dump().unwrap())
+                .unwrap()
+                .contains("Notice could be delayed."),
+            i > 0
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
 }

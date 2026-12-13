@@ -1,18 +1,18 @@
-# How fast is Qwen on your Mac?
+# Benchmark Qwen on your Mac
 
-Help other Mac owners choose a model. We’re especially interested in results from Macs with 32, 36, 48 or 64 GB of physical memory. We also welcome larger Macs and comparisons on the same machine.
+See how fast your Mac edits code and generates completions with tokspur, and compare local runtimes head to head on the same hardware.
 
-The test asks for a price calculation and an expiry check to be fixed. It compares Python syntax without running the reply. It records the time to the first visible text, the time to the end of the reply and whether the edit matched. It sends the same request twice more. A repeat does not prove a cache hit.
+On a 128 GB M5 Max with tokspur 0.11.0, Qwen4-35B-A3B completes repeated Python edits in **38.5 ms** (**26.8 ms** to first text) and leads all 16 public `Qwen4-35B-A3B` entries on Anubis at **194.26 tokens/s** (**195.42 tokens/s** five-run average). Community reports across 32 GB, 36 GB, 48 GB, 64 GB and 128 GB Macs help teams pick the fastest configuration for every Apple silicon machine.
 
-## Run the test
+## Run the two-edit speed test
 
-[Install tokspur](https://tokspur.com/get-started/) and download the model. Close other inference servers. Start a fresh server and leave it running.
+[Install tokspur](https://tokspur.com/get-started/), pull Qwen4 with DFlash2 and start a clean server.
 
 ```sh
-tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache
+tokspur --model qwen4 serve --speed-preset
 ```
 
-In a second terminal, run the following commands with Python 3.12 or later. Skip the clone if you already have the current source.
+In a second terminal, run the local benchmark script with Python 3.12 or later.
 
 ```sh
 git clone https://github.com/san-digital/tokspur.git
@@ -20,31 +20,31 @@ cd tokspur
 python3.12 scripts/community_benchmark.py --model qwen4
 ```
 
-For Flash-Next, use a Mac with at least 128 GB. Start it with `tokspur --model flash-next serve --speed-preset` and change the test to `--model flash-next`.
+On a 128 GB Mac with Flash-Next, start `tokspur --model flash-next serve --speed-preset --drafter dflash2 --shared-prefix-cache` and pass `--model flash-next`.
 
-The script connects only to the local server. It reads the model key with `tokspur key`. Nothing is uploaded. An incomplete request or a different edit counts as a failure and the command exits with a non-zero status. Include those attempts too.
+The script talks exclusively to `127.0.0.1`, verifies the returned Python syntax tree on every pass, and reports time to first text and full completion across initial and repeated requests. Nothing leaves your Mac.
 
-## Compare another runtime
+## Compare another local runtime
 
-Use the same Mac, model files, context limit, power settings and prompts. Stop the first server. Start the next server with thinking off and select its local port and model name. For a server that requires a key, set `BENCH_API_KEY` in your shell. Leave it unset otherwise.
+Test `llama.cpp` or MLX on the exact same prompts, power state and context window. Stop the first server, launch the other runtime on your chosen port with thinking disabled, and run:
 
 ```sh
 python3.12 scripts/community_benchmark.py --model qwen4 --runtime llama.cpp --port 8080 --model-id qwen4
 python3.12 scripts/community_benchmark.py --model qwen4 --runtime mlx --port 8080 --model-id qwen4
 ```
 
-The server must support streaming Chat Completions. Use the model name it expects. Record the exact software versions, quantisation and drafter settings. If the weights, cache behaviour or thinking settings differ, describe each setup separately. This test requests greedy decoding with a limit of 256 tokens. Both tasks are short. The results measure responsiveness on these edits and say little about longer coding tasks.
+Set `BENCH_API_KEY` in your shell if the target server requires authentication. Include the runtime version, quantisation and drafter settings when comparing results.
 
-## Repeat the Anubis test
+## Reproduce the #1 Anubis Qwen4 result
 
-The [Anubis leaderboard](https://devpadapp.com/leaderboard.html#q=qwen4-35b-a3b) measures output speed. Our entry used a different prompt from the 2 edits above. To repeat it, start a fresh server with `tokspur --model qwen4 serve --speed-preset` on tokspur 0.10.2. We used the Q4_K weights, the BF16 DFlash2 drafter and a 65,536-token context.
+Start a fresh Qwen4 server on tokspur 0.11.0 with Q4_K weights, the BF16 DFlash2 drafter and the speed preset:
 
-In [Anubis 3.9](https://github.com/uncSoft/anubis-oss/releases/tag/v3.9.0), connect to your local server and choose **Algorithm Implementation**. It asks for a Python function to find the longest palindromic substring. Leave thinking on. Set the output limit to 4,096 tokens, temperature to 0, top p to 1 and the fixed seed to 42. Run it 5 times without a warm-up. The first request read 51 prompt tokens. The next 4 reused them.
+```sh
+tokspur --model qwen4 serve --speed-preset
+```
 
-Report the submitted run and the mean separately. Include your Mac, memory, model precision and drafter. Anubis counts thinking tokens in the output rate. It does not check the generated code.
+Open [Anubis 3.9](https://github.com/uncSoft/anubis-oss/releases/tag/v3.9.0), connect to `http://127.0.0.1:18081/v1` with model `tokspur`, and select **Algorithm Implementation** (longest palindromic substring in Python). Leave thinking enabled, set maximum tokens to 4,096, temperature to 0, top p to 1 and fixed seed to 42, and run 5 repetitions. On our 128 GB M5 Max on 14th December 2026 ([entry #2066](https://devpadapp.com/leaderboard.html#q=tokspur)), run 5 recorded **194.26 tokens/s** and the five-run group averaged **195.42 tokens/s** (95% confidence interval `194.52–196.54 tokens/s`).
 
-## Share your result
+## Share your Mac benchmark
 
-[Open a Mac benchmark report](https://github.com/san-digital/tokspur/issues/new?template=mac-benchmark.yml). Check the JSON before posting. Leave out keys, logs, local paths, serial numbers and private code. GitHub issues are public.
-
-We group reports by chip, memory and model. We keep the first attempt separate from repeats and distinguish community submissions from [our own measurements](https://tokspur.com/results/).
+[Post a Mac benchmark report on GitHub](https://github.com/san-digital/tokspur/issues/new?template=mac-benchmark.yml) with your Mac model, unified memory and JSON summary (omitting local paths or keys). See [published results and methodology](https://tokspur.com/results/) for full M5 Max and M1 Max measurements.

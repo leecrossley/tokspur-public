@@ -524,3 +524,26 @@ LANE_Q8_MANY(4)
 LANE_Q8_MANY(8)
 #undef LANE_Q8_MANY
 #endif
+
+// Preserve the lane GEMV block order and reduction with the NAX copy as the only GPU weight.
+kernel void dense_tile64_q8(device const char* weights [[buffer(0)]], device const float* input [[buffer(1)]],
+                            device float* output [[buffer(2)]], constant uint4& shape [[buffer(3)]],
+                            device const half* scales [[buffer(4)]], device atomic_uint* error [[buffer(7)]],
+                            uint group [[threadgroup_position_in_grid]], ushort subgroup [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = group * 4 + subgroup;
+    if (row >= shape.y) return;
+    const uint blocks = shape.x / 32;
+    const uint base = (row / 64) * blocks * 64 + row % 64;
+    float sum = 0;
+    #pragma unroll 8
+    for (uint b = 0; b < blocks; ++b) {
+        const uint at = base + b * 64;
+        sum += (float(scales[at]) * float(weights[at * 32 + lane])) * input[b * 32 + lane];
+    }
+    const float total = simd_sum(sum);
+    if (!lane) {
+        if (!isfinite(total)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        output[row] = total;
+    }
+}

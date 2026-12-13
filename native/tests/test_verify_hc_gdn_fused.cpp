@@ -818,6 +818,12 @@ void test_flash_next_m8_fused_parity(const char* metallib, bool model_shape) {
 int main(int argc, char** argv) {
     try {
         check(argc == 2, "usage: test-verify_hc_gdn_fused METALLIB");
+        for (auto capacity : {262144u, 524288u, 1048576u}) {
+            check(verify_nax_qsa_batch_supported({2560,24,2,256,4,128,64,4,2048,capacity}),
+                  "long Flash-Next verification must support wide batches");
+            check(!verify_nax_qsa_batch_supported({2048,16,2,256,4,128,64,4,2048,capacity}),
+                  "long Qwen4 verification route changed");
+        }
         run_parity_suite(argv[1], PrefillWeightLayout::gguf, 16u);
         run_parity_suite(argv[1], PrefillWeightLayout::q8_lanes_v1, 16u);
         run_parity_suite(argv[1], PrefillWeightLayout::q8_lanes_v1, 1u);

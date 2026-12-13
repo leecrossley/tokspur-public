@@ -6,8 +6,11 @@ pub mod deflate;
 pub mod http;
 pub mod ingest;
 pub mod ledger;
+mod locators;
 pub mod rubric;
 pub mod session;
+mod typed;
+mod verification;
 
 use std::fmt;
 use std::fs;
@@ -39,6 +42,7 @@ use crate::state::{format_pretty_sorted_json, read_json_file};
 /// Parsed options for `tokspur review`.
 #[derive(Clone, PartialEq)]
 pub struct ReviewOptions {
+    pub verify_claims: Option<String>,
     pub clauses_path: Option<PathBuf>,
     pub document_path: Option<PathBuf>,
     pub corpus_path: Option<PathBuf>,
@@ -66,6 +70,7 @@ pub struct ReviewOptions {
 impl Default for ReviewOptions {
     fn default() -> Self {
         Self {
+            verify_claims: None,
             clauses_path: None,
             document_path: None,
             corpus_path: None,
@@ -201,6 +206,7 @@ pub fn run_review(
             loaded.corpus = Some(Corpus::load_from_session_dir(&session_dir, expected)?);
         }
         loaded.validate_restored_evidence(opts.corpus_path.is_some())?;
+        let mut inputs_changed = false;
         if let Some(req_mode) = opts.explicit_mode
             && req_mode != loaded.mode
         {
@@ -231,25 +237,28 @@ pub fn run_review(
             }
             let corpus_abs = resolve_clean_path(corpus_rel, "corpus path")?;
             let updated_corpus = load_corpus_path(&corpus_abs)?;
+            inputs_changed |= loaded.corpus_sha256.as_ref() != Some(&updated_corpus.corpus_sha256);
             loaded.reconcile_corpus(updated_corpus);
         }
         if let Some(clauses_rel) = &opts.clauses_path {
             let clauses_abs = resolve_clean_path(clauses_rel, "clauses file")?;
             let updated = load_clauses_file(&clauses_abs)?;
             loaded.document_format = DocumentFormat::ClausesJson;
+            inputs_changed |= loaded.clauses != updated;
             loaded.reconcile_clauses(updated)?;
         } else if let Some(doc_rel) = &opts.document_path {
             let doc_abs = resolve_clean_path(doc_rel, "document file")?;
-            let ingested = ingest_document_file(&doc_abs)?;
+            let ingested = ingest::ingest_versioned(&doc_abs, loaded.extractor_schema)?;
             extracted = Some(format_pretty_sorted_json(
                 &ingested.to_extracted_clauses_json(),
             )?);
             loaded.document_format = ingested.format;
+            inputs_changed |= loaded.clauses != ingested.clauses;
             loaded.reconcile_clauses(ingested.clauses)?;
         }
         if opts.corpus_path.is_some() || opts.document_path.is_some() || opts.clauses_path.is_some()
         {
-            loaded.refresh_pending_registry()?;
+            loaded.revalidate_revisions(inputs_changed)?;
         }
         apply_optional_control_overrides(&mut loaded.controls, opts);
         loaded
@@ -334,6 +343,22 @@ pub fn run_review(
             )?
         }
     };
+    if !is_resume && session.mode == ReviewMode::EvidenceLedger {
+        typed::configure(&mut session, opts.verify_claims.as_deref().unwrap_or("off"))?;
+    }
+    // The bare flag used to mean adaptive verification. Keep the original
+    // schedule when an older command is repeated with --resume.
+    let legacy_auto = is_resume
+        && session.typed.script_schema == 1
+        && session.typed.mode == "auto"
+        && opts.verify_claims.as_deref() == Some("deferred");
+    if let Some(mode) = &opts.verify_claims
+        && (!session.typed.enabled || (mode != &session.typed.mode && !legacy_auto))
+    {
+        return Err(CliError::Usage(
+            "verification requires a new evidence-ledger session and a consistent mode".into(),
+        ));
+    }
     if session.mode == ReviewMode::EvidenceLedger {
         session.ensure_ledger_client_lookup(session.turns_completed.saturating_add(1))?;
     }
@@ -346,7 +371,7 @@ pub fn run_review(
     let thermal_before = host_thermal_state().unwrap_or(0);
 
     // If all clauses are already saved (e.g. resuming a completed session with unchanged clauses), write live.json and exit 0.
-    if session.next_pending_clause().is_none() {
+    if session.next_pending_clause().is_none() && !session.typed.pending() {
         write_live_receipt(
             &session_dir,
             &session,
@@ -373,6 +398,11 @@ pub fn run_review(
     let port = resolve_port(layout, opts.port)?;
     let api_key = resolve_api_key(layout, opts.api_key_file.as_deref())?;
 
+    let verifier = verification::Local {
+        port,
+        key: &api_key,
+    };
+    verifier.plan(&mut session);
     if !is_resume && opts.warmup_count > 0 {
         let warmup_rel = opts.warmup_request_path.as_ref().ok_or_else(|| {
             CliError::Usage("--warmup-count requires --warmup-request <file>".to_owned())
@@ -416,6 +446,13 @@ pub fn run_review(
             .saturating_add(4),
     );
     let mut consecutive_rejections = 0u32;
+    let mut retry = session
+        .rejections
+        .iter()
+        .rev()
+        .zip((1..=session.turns_completed).rev())
+        .take_while(|(r, turn)| r.turn == *turn && r.error.starts_with("incomplete_stream:"))
+        .count() as u32;
     let mut stop_reason = "turn_limit";
 
     while session.turns_completed < max_turns {
@@ -434,7 +471,10 @@ pub fn run_review(
             session.persist_checkpoint(&session_dir)?;
         }
 
-        let request_body = session.build_turn_request();
+        let mut request_body = session.build_turn_request();
+        if retry > 0 {
+            verification::retry_request(&mut request_body, retry, session.controls.seed);
+        }
         let req_dir = session_dir.join("requests");
         let label = format!("live-{next_turn:02}");
         let req_pretty = format_pretty_sorted_json(&request_body)?;
@@ -451,6 +491,8 @@ pub fn run_review(
                 reason,
                 partial_response,
             } => {
+                let fatal = verification::fatal(&reason, session.controls.temperature, retry);
+                retry = retry.saturating_add(1);
                 if let Some(partial) = partial_response {
                     let partial_pretty = format_pretty_sorted_json(&partial)?;
                     write_private_atomic(
@@ -466,7 +508,7 @@ pub fn run_review(
                 });
                 consecutive_rejections = consecutive_rejections.saturating_add(1);
                 session.persist_checkpoint(&session_dir)?;
-                if consecutive_rejections >= opts.max_rejections {
+                if fatal || consecutive_rejections >= opts.max_rejections {
                     stop_reason = "incomplete_stream";
                     break;
                 }
@@ -485,6 +527,40 @@ pub fn run_review(
                 let resp_pretty = format_pretty_sorted_json(&turn_res.normalized_response)?;
                 write_private_atomic(&req_dir, &format!("{label}.response.json"), &resp_pretty)?;
 
+                if turn_res.tool_calls.is_empty() && turn_res.finish_reason == "length" {
+                    session.rejections.push(RejectionReceipt {
+                        turn: next_turn,
+                        clause_id: current_clause.id.clone(),
+                        error: "incomplete_stream:length_without_tool".into(),
+                    });
+                    session.persist_checkpoint(&session_dir)?;
+                    consecutive_rejections = consecutive_rejections.saturating_add(1);
+                    retry = retry.saturating_add(1);
+                    if consecutive_rejections >= opts.max_rejections
+                        || (session.controls.temperature == 0.0 && retry > 1)
+                    {
+                        stop_reason = "length_without_tool";
+                        break;
+                    }
+                    continue;
+                }
+                // A cancelled or length-limited draft and its deliberate
+                // retry are not ordinary cache samples. Rebuild this from
+                // persisted rejection receipts on resume as well.
+                let repetition_retry =
+                    session
+                        .rejections
+                        .iter()
+                        .rev()
+                        .take(retry as usize)
+                        .any(|r| {
+                            r.error.contains("repetition_cancelled")
+                                || r.error == "incomplete_stream:length_without_tool"
+                        });
+                session
+                    .typed
+                    .observe(turn_res.usage.cached_tokens, repetition_retry);
+                retry = 0;
                 session.messages.push(turn_res.to_history_message());
 
                 if turn_res.tool_calls.is_empty() {
@@ -521,6 +597,8 @@ pub fn run_review(
                                 &current_clause,
                                 call,
                                 next_turn,
+                                &verifier,
+                                turn_res.usage.prompt_tokens,
                             ) {
                                 Ok(reply_text) => {
                                     session
@@ -567,7 +645,14 @@ pub fn run_review(
                     }
                 } else {
                     let call = &turn_res.tool_calls[0];
-                    match handle_single_tool_call(&mut session, &current_clause, call, next_turn) {
+                    match handle_single_tool_call(
+                        &mut session,
+                        &current_clause,
+                        call,
+                        next_turn,
+                        &verifier,
+                        turn_res.usage.prompt_tokens,
+                    ) {
                         Ok(reply_text) => {
                             session
                                 .messages
@@ -606,6 +691,13 @@ pub fn run_review(
 
     session.cumulative_elapsed_s = base_elapsed + run_started.elapsed().as_secs_f64();
     session.persist_checkpoint(&session_dir)?;
+    if session.next_pending_clause().is_none() && session.typed.pending() {
+        let result = verifier.sweep(&mut session, &session_dir);
+        session.cumulative_elapsed_s = base_elapsed + run_started.elapsed().as_secs_f64();
+        session.persist_checkpoint(&session_dir)?;
+        result?;
+        stop_reason = "complete";
+    }
     let thermal_end = host_thermal_state().unwrap_or(thermal_after_warmup);
     write_live_receipt(
         &session_dir,
@@ -647,6 +739,8 @@ fn handle_single_tool_call(
     current_clause: &ClauseInput,
     call: &http::ToolCall,
     turn: u32,
+    verifier: &verification::Local<'_>,
+    prompt: u64,
 ) -> Result<String, String> {
     if call.name == "lookup_clause" {
         if session.mode == ReviewMode::EvidenceLedger {
@@ -787,14 +881,24 @@ fn handle_single_tool_call(
         let elapsed_now = session.cumulative_elapsed_s;
         let saved = match session.mode {
             ReviewMode::EvidenceLedger => {
-                let rendered = render_note_with_rubric(
-                    &call.arguments,
-                    &current_clause.id,
-                    &pending.registry,
-                    &current_clause.text,
-                    session.language,
-                    session.rubric.as_ref(),
-                )?;
+                let rendered = if session.typed.enabled {
+                    verifier.save(
+                        session,
+                        current_clause,
+                        &pending.registry,
+                        &call.arguments,
+                        prompt,
+                    )?
+                } else {
+                    render_note_with_rubric(
+                        &call.arguments,
+                        &current_clause.id,
+                        &pending.registry,
+                        &current_clause.text,
+                        session.language,
+                        session.rubric.as_ref(),
+                    )?
+                };
                 SavedNote::Ledger {
                     note: rendered,
                     turn,
@@ -898,7 +1002,7 @@ fn write_live_receipt(
         .position(|&t| t != 0)
         .map_or(Json::Null, |idx| Json::integer((idx + 1) as u64));
 
-    let receipt = Json::Object(vec![
+    let mut receipt = Json::Object(vec![
         (b"mode".to_vec(), Json::from(session.mode.as_str())),
         (b"language".to_vec(), Json::from(session.language.as_str())),
         (
@@ -969,6 +1073,33 @@ fn write_live_receipt(
         ),
         (b"first_nonnominal_turn".to_vec(), first_nonnominal),
     ]);
+    if session.typed.enabled {
+        let state = &session.typed;
+        for (name, n) in [
+            ("verifier_requests", state.requests),
+            ("verifier_tokens_total", state.tokens),
+            ("repair_requests", state.repairs),
+            ("repair_tokens_total", state.repair_tokens),
+            ("verification_elapsed_ms", state.elapsed_ms),
+        ] {
+            typed::set(&mut receipt, name, Json::integer(n));
+        }
+        typed::set(
+            &mut receipt,
+            "verification_schedule",
+            Json::from(state.schedule.as_str()),
+        );
+        typed::set(
+            &mut receipt,
+            "verification_fallback",
+            Json::from(state.reason.as_str()),
+        );
+        typed::set(
+            &mut receipt,
+            "replayed_tokens",
+            state.replay.map_or(Json::Null, Json::integer),
+        );
+    }
     let pretty = format_pretty_sorted_json(&receipt)?;
     write_private_atomic(session_dir, "live.json", &pretty)
 }

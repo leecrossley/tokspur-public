@@ -45,6 +45,24 @@ int main() {
         require(split.query == std::vector<double>({1, 2, 5, 6}) && split.gate == std::vector<double>({3, 4, 7, 8}), "head-local query/gate packing");
         const auto flat = split_query_reference(packed, 2, 2, QueryPacking::all_queries_then_gates);
         require(flat.query == std::vector<double>({1, 2, 3, 4}) && flat.gate == std::vector<double>({5, 6, 7, 8}), "global query/gate packing");
+        // At theta 1e7 the 32- and 1-rotation boundaries are 14.241 and
+        // 21.122. The reference ramp therefore spans indices 14 through 22.
+        const auto scaled = flash_yarn_frequencies();
+        require(scaled.size() == 32, "YaRN frequency count");
+        for (uint32_t i = 0; i < 32; ++i) {
+            const double blend = i <= 14 ? 1.0 : i >= 22 ? 0.25 : 1.0 - (i-14)*0.75/8;
+            const auto ref = std::pow(10., -7.*i/32) * blend;
+            require(std::abs(scaled[i]-ref) < 2e-7*ref, "YaRN correction ramp");
+        }
+        for (uint32_t width : {128u, 256u}) {
+            std::vector<float> gains(width, 1.0f);
+            flash_yarn_scale_gains(gains);
+            for (uint32_t i = 0; i < width; ++i)
+                require(std::abs(gains[i] - (i < 64 ? 1.138629436 : 1.0)) < 1e-7, "partial YaRN magnitude");
+            gains[17] = std::numeric_limits<float>::max();
+            reject([&] {flash_yarn_scale_gains(gains);});
+        }
+        reject([] {flash_yarn_scale_gains({});});
         const auto freq = rotary_frequencies(4, 10000);
         require(freq == std::vector<float>({1, 0.01f}), "rotary frequency formula");
         require(rotary_reference(packed, 1, 8, 0, freq, RotaryPairs::split_half) == std::vector<double>(packed.begin(), packed.end()), "zero-position rotary changed data");

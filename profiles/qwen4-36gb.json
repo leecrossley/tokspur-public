@@ -5,7 +5,7 @@
   "context_tokens": 65536,
   "native_memory_gib": 27,
   "api_memory_ceiling_gib": 30,
-  "q8_tile64_cache": true,
+  "q8_tile64_cache": false,
   "kv_format": "bf16",
   "state_format": "fp32",
   "verify_rows": "all",

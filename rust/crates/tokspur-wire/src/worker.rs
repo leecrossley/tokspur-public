@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokspur_json::{Json, JsonError, JsonLimits, Kind, from_chars_f64, parse_json_limited};
 use tokspur_sys::fd::{self as sysfd, PairError};
 use tokspur_sys::process::{self, GuardianFds, GuardianPlan};
-use tokspur_sys::{EAGAIN, EINTR, POLLIN, POLLNVAL, PollFd, SIGKILL};
+use tokspur_sys::{EAGAIN, EINTR, POLLIN, POLLNVAL, POLLOUT, PollFd, SIGKILL};
 
 #[cfg(feature = "verify8")]
 use crate::verify8::{Verify8Context, Verify8Error, Verify8Reply};
@@ -520,10 +520,17 @@ pub fn validate_dflash2_vocab_gather(
     value: &str,
     vocabulary: u32,
 ) -> std::result::Result<(), &'static str> {
-    const REFUSAL: &str = "DFlash2 vocab gather must be control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges such as 0-32734,248044-248076, a multiple of 32 in [256, vocabulary)";
+    const REFUSAL: &str = "DFlash2 vocab gather must be control32k, qwen4-32k, qwen4-98k, fr48k, fr48k-prompt, cjk48k, cjk64k, cjk80k, or ascending token IDs/ranges such as 0-32734,248044-248076, a multiple of 32 in [256, vocabulary)";
     if matches!(
         value,
-        "control32k" | "qwen4-32k" | "qwen4-98k" | "cjk48k" | "cjk64k" | "cjk80k"
+        "control32k"
+            | "qwen4-32k"
+            | "qwen4-98k"
+            | "fr48k"
+            | "fr48k-prompt"
+            | "cjk48k"
+            | "cjk64k"
+            | "cjk80k"
     ) {
         return if vocabulary > 248_076 {
             Ok(())
@@ -929,18 +936,11 @@ impl Io {
         Ok(())
     }
 
-    fn pump(&mut self, deadline: Instant, discard: bool, wait_ms: i32) -> Result<()> {
-        if !discard && self.starting && self.startup_cancelled.as_ref().is_some_and(|probe| probe())
-        {
-            return Err(WorkerError::Refused(
-                "owned startup cancelled before readiness; no automatic restart",
-            ));
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(());
-        }
-        let mut watches = [
+    // When a long prompt fills the socket, the worker can drain it without
+    // emitting a single event. Wake on write readiness as well as output,
+    // errors and guardian status. Do not poll a writable socket while idle.
+    fn watches(&self, submitting: bool) -> [PollFd; 4] {
+        [
             PollFd {
                 fd: raw(&self.output, self.out_eof),
                 events: POLLIN,
@@ -956,7 +956,40 @@ impl Io {
                 events: POLLIN,
                 revents: 0,
             },
-        ];
+            PollFd {
+                fd: if submitting {
+                    raw(&self.input, false)
+                } else {
+                    -1
+                },
+                events: POLLOUT,
+                revents: 0,
+            },
+        ]
+    }
+
+    fn pump(&mut self, deadline: Instant, discard: bool, wait_ms: i32) -> Result<()> {
+        self.pump_channels(deadline, discard, wait_ms, false)
+    }
+
+    fn pump_channels(
+        &mut self,
+        deadline: Instant,
+        discard: bool,
+        wait_ms: i32,
+        submitting: bool,
+    ) -> Result<()> {
+        if !discard && self.starting && self.startup_cancelled.as_ref().is_some_and(|probe| probe())
+        {
+            return Err(WorkerError::Refused(
+                "owned startup cancelled before readiness; no automatic restart",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let mut watches = self.watches(submitting);
         let remaining = milliseconds_until(deadline, Instant::now());
         let timeout = remaining.max(1).min(i64::from(wait_ms)) as i32;
         if let Err(error) = sysfd::poll(&mut watches, timeout)
@@ -1330,7 +1363,9 @@ impl OwnedWorker {
             notice_bytes: Vec::new(),
             step_timeout: options.step_timeout,
             drain_timeout: options.drain_timeout,
-            line_limit: if options.context_length > 65_536 {
+            line_limit: if options.context_length > 131_072 {
+                8 * LINE_LIMIT
+            } else if options.context_length > 65_536 {
                 EXTENDED_LINE_LIMIT
             } else {
                 LINE_LIMIT
@@ -1930,8 +1965,15 @@ impl OwnedWorker {
             "unsupported owned startup execution mode",
         )?;
         require(
-            matches!(o.context_length, 8_192 | 32_768 | 65_536 | 131_072),
+            matches!(
+                o.context_length,
+                8_192 | 32_768 | 65_536 | 131_072 | 262_144 | 524_288 | 1_048_576
+            ),
             "unsupported owned worker context length",
+        )?;
+        require(
+            o.context_length <= 131_072 || o.mtp_sidecar.as_os_str().is_empty(),
+            "unsupported extended context or MTP sidecar",
         )?;
         require(
             o.verify_early_commit
@@ -1939,8 +1981,17 @@ impl OwnedWorker {
             "unsupported verify early commit bound",
         )?;
         require(
-            o.native_memory_gib
-                .is_none_or(|gib| (24..=96).contains(&gib) && (o.qwen4 || gib == 96)),
+            if o.qwen4 {
+                o.native_memory_gib
+                    .is_none_or(|gib| (24..=96).contains(&gib))
+            } else {
+                let required = match o.context_length {
+                    524_288 => 104,
+                    1_048_576 => 116,
+                    _ => 96,
+                };
+                o.native_memory_gib.unwrap_or(96) == required
+            },
             "unsupported owned worker native memory budget",
         )?;
         require(
@@ -2036,7 +2087,13 @@ impl OwnedWorker {
             require(
                 self.options.shards.len() == 4
                     || (self.options.shards.len() == 1 && self.options.derived_pack.is_some()),
-                "owned target requires four fixed shards or one base file with a derived pack",
+                // Match the native startup diagnostic for a missing pack.
+                // Three shards are only valid on the Qwen4 branch above.
+                if self.options.shards.len() == 3 {
+                    "owned target requires four fixed shards or one base file with a derived pack"
+                } else {
+                    "owned target requires three or four fixed shards or one base file with a derived pack"
+                },
             )?;
         }
         let mut distinct = BTreeSet::new();
@@ -2065,6 +2122,9 @@ impl OwnedWorker {
                 "cannot bound inherited worker descriptors",
             ))?;
         let argv = self.words();
+        if std::env::var_os("TOKSPUR_FORCE_METAL32").is_some_and(|v| v != "0" && v != "1") {
+            return Err(WorkerError::Refused("TOKSPUR_FORCE_METAL32 must be 0 or 1").into());
+        }
         let environment = worker_environment();
         let (control, control_child) = sysfd::socket_pair()
             .map_err(|e| pair_error(e, "cannot create worker control stream"))?;
@@ -2146,6 +2206,19 @@ impl OwnedWorker {
             self.ready_value.kind() == Kind::Object && event_is(&self.ready_value, "ready")?,
             "owned target did not emit a single ready event",
         )?;
+        if !self.options.qwen4 && self.options.context_length > 262_144 {
+            require(
+                worker_integer(&self.ready_value, "flash_next_yarn_factor")? == 4
+                    && worker_integer(&self.ready_value, "native_limit_bytes")?
+                        == u64::from(self.options.native_memory_gib.unwrap_or_default()) << 30,
+                "Flash-Next long context profile differs from the requested settings",
+            )?;
+        } else {
+            require(
+                self.ready_value.find("flash_next_yarn_factor")?.is_none(),
+                "unexpected Flash-Next YaRN profile",
+            )?;
+        }
         if self.options.context_length != 65_536 {
             require(
                 worker_integer(&self.ready_value, "context_length")?
@@ -2835,13 +2908,25 @@ impl OwnedWorker {
                 require(
                     (inputs >= 1 && inputs <= input_limit && outputs == 0)
                         || (inputs == 0 && outputs >= 1 && outputs <= output_limit)
-                        || (mtp_abort && inputs == 0 && outputs == 0 && !admitted.reset),
+                        || (mtp_abort && inputs == 0 && outputs == 0 && !admitted.reset)
+                        || (inputs == 0
+                            && outputs == 0
+                            && !admitted.reset
+                            && self.options.scalar_channel
+                            && body.find("agent_batch")?.is_some()
+                            && self.last_response().find("agent_batch")?.is_some()),
                     "MTP commands exceed the negotiated input or output bound",
                 )?;
                 if self.options.scalar_channel {
                     // Parked prompt identity and seed inheritance are negotiated at worker startup.
                     let lane = if self.options.parked_lanes_mib > 0 {
-                        &["lane_prompt", "lane_inherit_seed"][..]
+                        &[
+                            "lane_prompt",
+                            "lane_inherit_seed",
+                            "retry_prompt",
+                            "transient_verifier",
+                            "plain_start_frames",
+                        ][..]
                     } else {
                         &[][..]
                     };
@@ -2861,7 +2946,18 @@ impl OwnedWorker {
                             "tokens", "generate", "reset", "stop_ids", "sampling", "seed",
                         ]
                     };
-                    worker_keys(body, &[base, lane].concat())?;
+                    let batch = if self.options.parked_lanes_mib > 0
+                        && self.options.mtp_request_carry
+                        && self
+                            .ready_value
+                            .find("agent_batch_v2")?
+                            .is_some_and(|v| v.boolean().is_ok_and(|b| b))
+                    {
+                        &["agent_batch"][..]
+                    } else {
+                        &[][..]
+                    };
+                    worker_keys(body, &[base, lane, batch].concat())?;
                 }
             } else if mtp_abort {
                 require(
@@ -3003,9 +3099,11 @@ impl OwnedWorker {
         let mut drain_deadline = deadline;
         self.io.idle_check()?;
         let mut sent = 0;
+        let mut write_deadline = deadline;
+        let mut write_cancelled = false;
         while sent < bytes.len() {
             require(
-                Instant::now() < deadline,
+                Instant::now() < write_deadline,
                 "owned request submission deadline expired",
             )?;
             let Some(input) = self.io.input.as_ref() else {
@@ -3016,10 +3114,50 @@ impl OwnedWorker {
                 Ok(_) => return Err(CommandError::Cause(None)),
                 Err(error) => match error.raw_os_error() {
                     Some(EINTR) => continue,
-                    Some(EAGAIN) => self.io.pump(deadline, false, POLL_SLICE_MS)?,
+                    Some(EAGAIN) => {
+                        if !write_cancelled && !consumer_failure {
+                            match cancelled.as_mut().map(|probe| probe()) {
+                                Some(Ok(true)) => {
+                                    if sent == 0 {
+                                        self.needs_reset = true;
+                                        return Err(CommandError::Cancelled(
+                                            "owned request cancelled before submission",
+                                        ));
+                                    }
+                                    write_cancelled = true;
+                                    self.needs_reset = true;
+                                    write_deadline = write_deadline
+                                        .min(Instant::now() + self.options.drain_timeout);
+                                }
+                                Some(Err(probe_err)) => {
+                                    if sent == 0 {
+                                        return Err(CommandError::from(probe_err));
+                                    }
+                                    consumer_failure = true;
+                                    self.needs_reset = true;
+                                    write_deadline = write_deadline
+                                        .min(Instant::now() + self.options.drain_timeout);
+                                }
+                                Some(Ok(false)) | None => {}
+                            }
+                            require(
+                                Instant::now() < write_deadline,
+                                "owned request submission deadline expired",
+                            )?;
+                        }
+                        self.io
+                            .pump_channels(write_deadline, false, POLL_SLICE_MS, true)?;
+                    }
                     _ => return Err(CommandError::Cause(Some(Box::new(error)))),
                 },
             }
+        }
+        if write_cancelled && !consumer_failure {
+            cancellation = true;
+        }
+        if cancellation || consumer_failure {
+            self.needs_reset = true;
+            drain_deadline = deadline.max(Instant::now() + self.options.drain_timeout);
         }
         if self.broker_epoch != 0 {
             self.broker_command = command;
@@ -3353,7 +3491,14 @@ impl OwnedWorker {
     }
 }
 
-const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 3] = [
+const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 10] = [
+    "TOKSPUR_KV_MODE",
+    "TOKSPUR_AGENT_BATCH",
+    "TOKSPUR_QSA_RANGE",
+    "TOKSPUR_PERF_KV",
+    "TOKSPUR_PERF_BATCH",
+    "TOKSPUR_PERF_QSA_RANGE",
+    "TOKSPUR_FORCE_METAL32",
     "TOKSPUR_ALLOW_KNOWN_PROFILE",
     "TOKSPUR_DUMP_VERIFY_PROFILE",
     "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
@@ -3436,6 +3581,21 @@ mod tests {
     use tokspur_json::parse_json;
 
     use super::*;
+
+    #[test]
+    fn only_a_pending_submission_polls_for_write_space() {
+        let (input, _peer) = sysfd::socket_pair().unwrap();
+        let io = Io {
+            input: Some(input),
+            closed: true,
+            ..Default::default()
+        };
+        let mut idle = io.watches(false);
+        assert_eq!(sysfd::poll(&mut idle, 0).unwrap(), 0);
+        let mut waiting = io.watches(true);
+        assert_eq!(sysfd::poll(&mut waiting, 0).unwrap(), 1);
+        assert_ne!(waiting[3].revents & POLLOUT, 0);
+    }
 
     #[test]
     fn parked_seedless_command_passes_only_the_negotiated_worker_proxy() {
@@ -3660,6 +3820,9 @@ mod tests {
         use std::collections::BTreeMap;
         use std::ffi::OsString;
 
+        let forced =
+            worker_environment_from(|name| (name == "TOKSPUR_FORCE_METAL32").then(|| "1".into()));
+        assert!(forced.contains(&b"TOKSPUR_FORCE_METAL32=1".to_vec()));
         let empty = worker_environment_from(|_| None);
         assert_eq!(
             empty,
@@ -3672,9 +3835,17 @@ mod tests {
 
         let mut env = BTreeMap::new();
         for key in [
+            "TOKSPUR_KV_MODE",
+            "TOKSPUR_AGENT_BATCH",
+            "TOKSPUR_QSA_RANGE",
+            "TOKSPUR_PERF_KV",
+            "TOKSPUR_PERF_BATCH",
+            "TOKSPUR_PERF_QSA_RANGE",
             "TOKSPUR_ALLOW_KNOWN_PROFILE",
             "TOKSPUR_DUMP_VERIFY_PROFILE",
             "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
+            "TOKSPUR_AGENTS",
+            "TOKSPUR_PERF_AGENTS",
             "DYLD_INSERT_LIBRARIES",
             "HF_TOKEN",
             "AWS_SECRET_ACCESS_KEY",
@@ -3691,11 +3862,162 @@ mod tests {
                 b"PATH=/usr/bin:/bin:/usr/sbin:/sbin".to_vec(),
                 b"LANG=C".to_vec(),
                 b"LC_ALL=C".to_vec(),
+                b"TOKSPUR_KV_MODE=1".to_vec(),
+                b"TOKSPUR_AGENT_BATCH=1".to_vec(),
+                b"TOKSPUR_QSA_RANGE=1".to_vec(),
+                b"TOKSPUR_PERF_KV=1".to_vec(),
+                b"TOKSPUR_PERF_BATCH=1".to_vec(),
+                b"TOKSPUR_PERF_QSA_RANGE=1".to_vec(),
                 b"TOKSPUR_ALLOW_KNOWN_PROFILE=1".to_vec(),
                 b"TOKSPUR_DUMP_VERIFY_PROFILE=1".to_vec(),
                 b"TOKSPUR_DUMP_PLANAR_UNION_PROFILE=1".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn submit_write_loop_cancels_cleanly_at_zero_bytes_and_clamps_partial_write_drain() {
+        let ready = parse_json(
+            br#"{"event":"ready","context_length":1048576,"maximum_generated_tokens":4096,"stack_execution":"direct","mapped_weight_region_limit_bytes":0,"native_mtp_input_packet_schema":1,"native_mtp_input_packet_max":2048,"native_mtp_depth":2,"native_mtp_draft_attention":"tiled128","native_prefill_dense":"nax","native_prefill_grouped":"nax","native_mtp_priming_batch_capacity":2048,"native_mtp_priming_batch_bytes":1024,"native_mtp_priming_batch_submits":0,"native_mtp_carry_scope":"http-generation-v1","native_mtp_generation":{"id":0,"active":false,"remaining":0,"pending":false},"native_mtp_head_calls":0,"native_mtp_prime_calls":0,"native_mtp_rounds":0,"native_mtp_proposed":0,"native_mtp_accepted":0,"native_mtp_recovery_rounds":0,"native_mtp_carried_anchors":0,"native_mtp_discarded_anchors":0,"parked_lane_budget_bytes":4294967296}"#,
+        )
+        .unwrap();
+        let make_live_fixture = |drain_timeout: Duration| {
+            let (input, peer_in) = sysfd::socket_pair().unwrap();
+            let (output, _peer_out) = sysfd::pipe_pair().unwrap();
+            let (error, _peer_err) = sysfd::pipe_pair().unwrap();
+            let (status, _peer_status) = sysfd::pipe_pair().unwrap();
+            for fd in [&input, &output, &error, &status] {
+                sysfd::make_nonblocking(fd.as_fd()).unwrap();
+            }
+            let worker = OwnedWorker {
+                io: Io {
+                    input: Some(input),
+                    output: Some(output),
+                    error: Some(error),
+                    status: Some(status),
+                    step_timeout: Duration::from_secs(3600),
+                    drain_timeout,
+                    line_limit: 8 * LINE_LIMIT,
+                    ..Default::default()
+                },
+                options: WorkerOptions {
+                    scalar_channel: true,
+                    mtp_sidecar: "mock-sidecar".into(),
+                    mtp_request_carry: true,
+                    parked_lanes_mib: 4096,
+                    context_length: 1_048_576,
+                    step_timeout: Duration::from_secs(3600),
+                    drain_timeout,
+                    ..Default::default()
+                },
+                pacing: None,
+                ready_value: ready.clone(),
+                last_response: ready.clone(),
+                needs_reset: false,
+                resync_after_pressure: false,
+                broker_epoch: 0,
+                broker_command: 0,
+                broker_lease: 0,
+                broker_position: 0,
+                #[cfg(feature = "verify8")]
+                verify_previous: Json::Null,
+                #[cfg(feature = "verify8")]
+                verify_sampling: Json::Null,
+                #[cfg(feature = "verify8")]
+                verify_seed: 0,
+                #[cfg(feature = "verify8")]
+                verify_position: 0,
+            };
+            (worker, peer_in, _peer_out, _peer_err, _peer_status)
+        };
+
+        // 1. Pre-fill the socket buffer to the exact byte so `sent == 0` hits WouldBlock immediately;
+        // cancelling inside the write-readiness loop returns `WorkerError::Cancelled` and keeps the worker valid.
+        {
+            let (mut worker, _peer_in, _po, _pe, _ps) =
+                make_live_fixture(Duration::from_millis(80));
+            let filler = [b' '; 16384];
+            let mut prefilled = 0usize;
+            while let Ok(n) = sysfd::send(worker.io.input.as_ref().unwrap().as_fd(), &filler, 0) {
+                if n == 0 {
+                    break;
+                }
+                prefilled += n;
+            }
+            while let Ok(n) = sysfd::send(worker.io.input.as_ref().unwrap().as_fd(), b" ", 0) {
+                if n == 0 {
+                    break;
+                }
+                prefilled += n;
+            }
+            assert!(prefilled > 0);
+            let job = parse_json(
+                br#"{"tokens":[1,2],"generate":0,"reset":true,"seed":7,"sampling":{"temperature":0,"top_k":0,"top_p":1,"min_p":0}}"#,
+            )
+            .unwrap();
+            let mut polls = 0usize;
+            let mut probe = || {
+                polls += 1;
+                // First poll is `cancelled_before_submit`; second poll is inside `submit` on WouldBlock at sent == 0.
+                Ok(polls >= 2)
+            };
+            let res = worker.request(
+                &job,
+                Instant::now() + Duration::from_secs(3600),
+                Some(&mut probe),
+                None,
+            );
+            assert!(
+                matches!(res, Err(WorkerError::Cancelled(_))),
+                "expected Cancelled, got {res:?}"
+            );
+            assert_eq!(polls, 2);
+            assert!(!worker.io.failed);
+            assert!(worker.alive());
+        }
+
+        // 2. Partial write (`sent > 0`) on a large payload clamps write wait to `drain_timeout`
+        // rather than blocking for 3600s, and invalidates the worker cleanly on timeout.
+        {
+            let (mut worker, _peer_in, _po, _pe, _ps) =
+                make_live_fixture(Duration::from_millis(80));
+            let big_tokens: Vec<Json> = (0..2048).map(|i| Json::integer(i % 100 + 1)).collect();
+            let lane_prompt: Vec<Json> = (0..150_000).map(|i| Json::integer(i % 100 + 1)).collect();
+            let job = Json::new_object([
+                ("tokens", Json::Array(big_tokens)),
+                ("lane_prompt", Json::Array(lane_prompt)),
+                ("generate", Json::integer(0)),
+                ("reset", Json::Bool(true)),
+                ("seed", Json::integer(7)),
+                (
+                    "sampling",
+                    parse_json(br#"{"temperature":0,"top_k":0,"top_p":1,"min_p":0}"#).unwrap(),
+                ),
+            ]);
+            let mut polls = 0usize;
+            let mut probe = || {
+                polls += 1;
+                Ok(polls >= 2)
+            };
+            let started = Instant::now();
+            let res = worker.request(
+                &job,
+                started + Duration::from_secs(3600),
+                Some(&mut probe),
+                None,
+            );
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(res, Err(WorkerError::CommandInvalidated(_))),
+                "expected CommandInvalidated, got {res:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "partial write cancellation took too long: {elapsed:?}"
+            );
+            assert!(worker.io.failed);
+            assert!(!worker.alive());
+        }
     }
 
     #[test]

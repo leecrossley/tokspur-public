@@ -1460,6 +1460,7 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
         }
     }
     require(!prompt.empty() && prompt.size() < context_length_,
+        context_length_ > 131072 ? "request leaves no generation space in the long context" :
         context_length_ == 131072 ? "request leaves no generation space in the 128K context" :
         context_length_ == 32768 ? "request leaves no generation space in the 32K context" :
         context_length_ == 8192 ? "request leaves no generation space in the 8K context" :

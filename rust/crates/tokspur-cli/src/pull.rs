@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use tokspur_json::Json;
@@ -212,18 +212,30 @@ fn ensure_not_interrupted() -> Result<(), CliError> {
 }
 
 /// Runs curl to completion. A stop signal sent only to the CLI (SIGTERM, or SIGINT from another process) does not reach curl, so it is passed on once and the wait continues until curl has gone.
-fn run_curl(cmd: &mut Command) -> Result<ExitStatus, CliError> {
-    let mut child = cmd.spawn().map_err(|source| CliError::Io {
-        context: "cannot execute /usr/bin/curl".to_owned(),
-        source,
-    })?;
+fn run_curl(cmd: &mut Command) -> Result<(ExitStatus, String), CliError> {
+    // The body goes to the partial file. Only the three-digit HTTP status uses the pipe.
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|source| CliError::Io {
+            context: "cannot execute /usr/bin/curl".to_owned(),
+            source,
+        })?;
     let mut forwarded = false;
     loop {
         if let Some(status) = child.try_wait().map_err(|source| CliError::Io {
             context: "cannot wait for /usr/bin/curl".to_owned(),
             source,
         })? {
-            return Ok(status);
+            let mut response = String::new();
+            if let Some(mut pipe) = child.stdout.take() {
+                pipe.read_to_string(&mut response)
+                    .map_err(|source| CliError::Io {
+                        context: "cannot read the download response code".to_owned(),
+                        source,
+                    })?;
+            }
+            return Ok((status, response));
         }
         if tokspur_sys::stop_requested() && !forwarded {
             forwarded = true;
@@ -242,6 +254,19 @@ fn run_curl(cmd: &mut Command) -> Result<ExitStatus, CliError> {
 
 /// curl's exit status when a transfer would exceed `--max-filesize`.
 const CURL_FILESIZE_EXCEEDED: i32 = 63;
+
+/// Whether a failed curl invocation is a transient transport or HTTP failure safe to retry from the saved `.part` offset.
+fn is_transient_curl_failure(code: Option<i32>, response_code: &str) -> bool {
+    match code {
+        // DNS, connect, partial transfer, timeout, empty reply and mid-stream recv reset.
+        Some(6 | 7 | 18 | 28 | 52 | 56) => true,
+        Some(22) => matches!(
+            response_code.trim(),
+            "408" | "429" | "500" | "502" | "503" | "504"
+        ),
+        _ => false,
+    }
+}
 
 /// The least `--max-filesize` given to curl. Before 8.11.0 curl also counts the cap against the body of each redirect it follows, and the model host answers `/resolve/` with a redirect whose body is a kilobyte or two, so a smaller cap fails the transfer on the redirect (and macOS ships 8.7.1).
 const MIN_TRANSFER_CAP: u64 = 64 << 10;
@@ -267,10 +292,8 @@ fn curl_arguments(
         "--location",
         "--proto",
         if allow_http { "=http,https" } else { "=https" },
-        "--retry",
-        "3",
-        "--retry-delay",
-        "2",
+        "--write-out",
+        "%{response_code}",
     ]
     .into_iter()
     .map(OsString::from)
@@ -371,38 +394,46 @@ fn pull_single_asset(
         }
     }
 
-    let part_len = match fs::symlink_metadata(&part_path) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err(CliError::Validation(format!(
-                    "Partial download path must be a regular file: {name}.part"
-                )));
+    // With --retry, macOS curl 8.14.1 can print error 63 and exit successfully.
+    // Run each attempt separately, rechecking the partial file and its cap on every retry.
+    let mut retries = 0;
+    loop {
+        ensure_not_interrupted()?;
+        ensure_no_symlink_components(parent, "download directory")?;
+        let part_len = match fs::symlink_metadata(&part_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(CliError::Validation(format!(
+                        "Partial download path must be a regular file: {name}.part"
+                    )));
+                }
+                if meta.nlink() != 1 {
+                    return Err(CliError::Validation(format!(
+                        "Partial download file must not have multiple hard links: {name}.part"
+                    )));
+                }
+                if meta.len() > expected_size {
+                    fs::remove_file(&part_path).map_err(|source| CliError::Io {
+                        context: "cannot remove oversized partial download".to_owned(),
+                        source,
+                    })?;
+                    0
+                } else {
+                    meta.len()
+                }
             }
-            if meta.nlink() != 1 {
-                return Err(CliError::Validation(format!(
-                    "Partial download file must not have multiple hard links: {name}.part"
-                )));
-            }
-            if meta.len() > expected_size {
-                fs::remove_file(&part_path).map_err(|source| CliError::Io {
-                    context: "cannot remove oversized partial download".to_owned(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(source) => {
+                return Err(CliError::Io {
+                    context: format!("cannot inspect partial download {name}.part"),
                     source,
-                })?;
-                0
-            } else {
-                meta.len()
+                });
             }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(source) => {
-            return Err(CliError::Io {
-                context: format!("cannot inspect partial download {name}.part"),
-                source,
-            });
-        }
-    };
+        };
 
-    if part_len < expected_size {
+        if part_len == expected_size {
+            break;
+        }
         let url = format!("{base_url}/{repo}/resolve/{revision}/{name}");
         if part_len > 0 {
             writeln!(
@@ -441,7 +472,7 @@ fn pull_single_asset(
             std::io::stderr().is_terminal(),
         ));
 
-        let status = run_curl(&mut cmd)?;
+        let (status, response) = run_curl(&mut cmd)?;
         ensure_not_interrupted()?;
         // The cap can exceed what a small file or a nearly complete one still lacks. Nothing of a partial file past its pin can be resumed, so it goes now rather than on the next run.
         let oversized = fs::symlink_metadata(&part_path)
@@ -454,10 +485,18 @@ fn pull_single_asset(
                 "Refusing {repo}/{name}: the server offered more than the pinned {expected_size} bytes"
             )));
         }
-        if !status.success() {
+        if status.success() {
+            break;
+        }
+        if !is_transient_curl_failure(status.code(), &response) || retries == 3 {
             return Err(CliError::Validation(format!(
                 "Failed to download {repo}/{name}; re-run 'tokspur pull' to resume"
             )));
+        }
+        retries += 1;
+        for _ in 0..40 {
+            ensure_not_interrupted()?;
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -1024,6 +1063,11 @@ mod tests {
             );
             // curl honours `-q` only in first position.
             assert_eq!(args[0], "-q");
+            assert!(!args.iter().any(|a| a == "--retry"));
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--write-out" && w[1] == "%{response_code}")
+            );
             assert_eq!(args.iter().filter(|arg| *arg == "-q").count(), 1);
             let protocols = if allow_http { "=http,https" } else { "=https" };
             assert!(
@@ -1103,5 +1147,24 @@ mod tests {
         assert!(check_pull_disk_budgets(&[on(1, 20), on(1, 9)]).is_ok());
         assert!(check_pull_disk_budgets(&[on(1, 20), on(2, 5), on(1, 10)]).is_err());
         assert!(check_pull_disk_budgets(&[]).is_ok());
+    }
+
+    #[test]
+    fn transient_curl_filter_retries_transport_and_5xx_but_rejects_cap_and_4xx() {
+        for code in [6, 7, 18, 28, 52, 56] {
+            assert!(is_transient_curl_failure(Some(code), "000"));
+            assert!(is_transient_curl_failure(Some(code), "200"));
+        }
+        for status in ["408", "429", "500", "502", "503", "504"] {
+            assert!(is_transient_curl_failure(Some(22), status));
+        }
+        for status in ["400", "401", "403", "404", "416", "000"] {
+            assert!(!is_transient_curl_failure(Some(22), status));
+        }
+        assert!(!is_transient_curl_failure(
+            Some(CURL_FILESIZE_EXCEEDED),
+            "200"
+        ));
+        assert!(!is_transient_curl_failure(None, "503"));
     }
 }

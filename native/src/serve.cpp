@@ -1,3 +1,4 @@
+#include "tokspur/context_length.hpp"
 #include "tokspur/text_assets.hpp"
 #include "tokspur/serve.hpp"
 #include "tokspur/http.hpp"
@@ -528,9 +529,14 @@ Options options(int argc, char** argv) {
             out.worker.parked_lanes_explicit = true;
         }
         else if (option == "--context-length" || option == "--native-context-length") {
-            const auto ctx = integer(value, 8192, 131072);
-            require(ctx == 8192 || ctx == 32768 || ctx == 65536 || ctx == 131072, "context-length must be 8192, 32768, 65536 or 131072");
+            const auto ctx = integer(value, 8192, maximum_qwen4_context);
+            require(is_supported_context_length(ctx), "context-length must be 8192, 32768, 65536, 131072, 262144, 524288 or 1048576");
             out.worker.context_length = ctx;
+        }
+        else if (option == "--native-memory-gib" || option == "--memory-budget-gib") {
+            const auto gib = integer(value, 24, 116);
+            require(gib <= 96 || gib == 104 || gib == 116, "invalid worker memory budget");
+            out.worker.native_memory_gib = gib;
         }
         else if (option == "--tokenizer") out.tokenizer = value;
         else if (option == "--template") out.model_template = value;
@@ -728,7 +734,18 @@ int server_cli(int argc, char** argv) {
     http::Listener listener(config.port, 4); // Port and state are reserved before loading a model.
     NativeText tokenizer(config.tokenizer, tokenizer_pin);
     ChatRenderer renderer(extract_flash_next_literals(template_data(config.model_template)));
-    tokenizer.verify_gguf(ModelFiles(config.worker.shards));
+    {
+        ModelFiles model(config.worker.shards);
+        tokenizer.verify_gguf(model);
+        bool is_qwen4 = false;
+        for (const auto& shard : model.shards()) {
+            if (shard.find("tokenizer.ggml.pre")) {
+                is_qwen4 = (shard.string_value("tokenizer.ggml.pre") == "qwen4");
+                break;
+            }
+        }
+        config.worker.qwen4 = is_qwen4;
+    }
     const auto marker = [&](std::string_view text) {
         const auto ids = tokenizer.encode(text); require(ids.size() == 1 && tokenizer.decode_bytes(ids) == text, "unsupported terminal token identity"); return ids[0];
     };

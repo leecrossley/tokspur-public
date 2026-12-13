@@ -1,3 +1,4 @@
+#include "qsa_kv.h"
 // Bounded Tokspur causal QSA operators. Selection and BF16 boundaries retain attention.metal semantics.
 // The FP32 staged TensorOps projection follows Tokspur grouped_staged32, adapted from llama.cpp 6050b467 (MIT, ggml authors 2023-2026). See ../third_party/llama-cpp/LICENSE.
 #include <metal_stdlib>
@@ -123,7 +124,7 @@ kernel void qsa_prefill_select_sort(device const float* input [[buffer(0)]],devi
     device uint* ids [[buffer(2)]],constant QsaPrefillParams& p [[buffer(6)]],device atomic_uint* error [[buffer(7)]],
     uint2 group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]],ushort lane [[thread_index_in_simdgroup]]) {
-    const uint blocks=(p.v[1]+group.y+1)/4;if(blocks<=p.v[4] || group.x*512>=blocks)return;
+    const uint blocks=(p.v[15]?p.v[7+group.y]:p.v[1]+group.y+1)/4;if(blocks<=p.v[4] || group.x*512>=blocks)return;
     threadgroup float ls[512];threadgroup uint li[512];
     uint bad=0u;
     for(uint i=tid;i<512;i+=128){const uint id=group.x*512+i;const float score=id<blocks?input[ulong(group.y)*p.v[2]+id]:-INFINITY;
@@ -177,7 +178,7 @@ kernel void qsa_prefill_select_sort(device const float* input [[buffer(0)]],devi
 kernel void qsa_prefill_select_merge(device const float* scores [[buffer(0)]],device const uint* ids [[buffer(1)]],
     device float* out_scores [[buffer(2)]],device uint* out_ids [[buffer(3)]],constant QsaPrefillParams& p [[buffer(6)]],
     device atomic_uint* error [[buffer(7)]],uint2 group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]]) {
-    const uint blocks=(p.v[1]+group.y+1)/4;if(blocks<=p.v[3])return;
+    const uint blocks=(p.v[15]?p.v[7+group.y]:p.v[1]+group.y+1)/4;if(blocks<=p.v[3])return;
     const uint start=group.x*p.v[4]*2,left=min(p.v[3],blocks>start?blocks-start:0u),right=min(p.v[3],blocks>start+p.v[4]?blocks-start-p.v[4]:0u);
     const ulong base=ulong(group.y)*p.v[2]+group.x*p.v[3]*2;
     for(uint item=tid;item<left+right;item+=128){const bool r=item>=left;const uint own=r?item-left:item;
@@ -186,10 +187,56 @@ kernel void qsa_prefill_select_merge(device const float* scores [[buffer(0)]],de
         uint low=0,high=count;while(low<high){const uint mid=(low+high)/2;if(qpf_before(scores[other+mid],ids[other+mid],score,id))low=mid+1;else high=mid;}
         const uint rank=own+low;if(rank<p.v[3]){const ulong out=ulong(group.y)*p.v[2]+group.x*p.v[3]+rank;out_scores[out]=score;out_ids[out]=id;}}
 }
+// Two sorted lists enter, the best 512 leave. Reverse the right list and
+// compare opposing ranks. The winners form a bitonic sequence, so nine
+// local merge stages suffice. Padded lanes rank last, including on ties.
+kernel void qsa_prefill_merge_top512(device const float* scores [[buffer(0)]], device const uint* ids [[buffer(1)]],
+    device float* out_scores [[buffer(2)]], device uint* out_ids [[buffer(3)]], constant QsaPrefillParams& p [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    const uint blocks = (p.v[15] ? p.v[7 + group.y] : p.v[1] + group.y + 1) / 4;
+    const uint first = group.x * p.v[4] * 2;
+    if (blocks <= 512 || first >= blocks) return;
+    const uint left = min(512u, blocks - first);
+    const uint right = blocks > first + p.v[4] ? min(512u, blocks - first - p.v[4]) : 0;
+    const uint base = group.y * p.v[2] + group.x * 1024;
+    const uint dest = group.y * p.v[2] + group.x * 512;
+    threadgroup float ls[512];
+    threadgroup uint li[512];
+    for (uint i = tid; i < 512; i += 128) {
+        const uint j = 511 - i;
+        const float a = i < left ? scores[base + i] : -INFINITY;
+        const float b = j < right ? scores[base + 512 + j] : -INFINITY;
+        const uint ia = i < left ? ids[base + i] : UINT_MAX;
+        const uint ib = j < right ? ids[base + 512 + j] : UINT_MAX;
+        if ((i < left && (!isfinite(a) || ia >= blocks)) || (j < right && (!isfinite(b) || ib >= blocks)))
+            atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        const bool choose = qpf_before(a, ia, b, ib);
+        ls[i] = choose ? a : b;
+        li[i] = choose ? ia : ib;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 256; stride; stride >>= 1) {
+        for (uint t = tid; t < 256; t += 128) {
+            const uint i = t + (t & ~(stride - 1)), j = i + stride;
+            const float a = ls[i], b = ls[j];
+            const uint ia = li[i], ib = li[j];
+            const bool keep = qpf_before(a, ia, b, ib);
+            ls[i] = keep ? a : b;
+            li[i] = keep ? ia : ib;
+            ls[j] = keep ? b : a;
+            li[j] = keep ? ib : ia;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = tid; i < left; i += 128) {
+        out_scores[dest + i] = ls[i];
+        out_ids[dest + i] = li[i];
+    }
+}
 kernel void qsa_prefill_select_ids(device const uint* input [[buffer(0)]],device uint* output [[buffer(1)]],
     constant QsaPrefillParams& p [[buffer(6)]],device atomic_uint* error [[buffer(7)]],
     uint2 group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]]) {
-    const uint blocks=(p.v[1]+group.y+1)/4,count=min(blocks,p.v[4]);threadgroup uint ids[512];
+    const uint blocks=(p.v[15]?p.v[7+group.y]:p.v[1]+group.y+1)/4,count=min(blocks,p.v[4]);threadgroup uint ids[512];
     for(uint i=tid;i<512;i+=128){const uint id=i<count?(blocks<=p.v[4]?i:input[ulong(group.y)*p.v[2]+i]):0xffffffffu;
         ids[i]=id;if(i<count && id>=blocks)atomic_fetch_or_explicit(error,4u,memory_order_relaxed);}
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -219,10 +266,11 @@ kernel void qsa_prefill_attention_partial128(device const float* query [[buffer(
             token=id*4+item%4;
         }else token=blocks*4+item-selected*4;
         const ulong at=ulong(token)*width+key_head*p.v[4];float dot=0;
-        for(uint d=lane;d<p.v[4];d+=32)dot+=query[ulong(group.y)*p.v[7]+head*p.v[4]+d]*qpf_bf16(keys[at+d]);
+        const bool compact=p.v[10]!=0;
+        for(uint d=lane;d<p.v[4];d+=32)dot+=query[ulong(group.y)*p.v[7]+head*p.v[4]+d]*qpf_bf16(qsa_kv::read(keys,at+d,compact));
         const float score=simd_sum(dot)*rsqrt(float(p.v[4]));if(!isfinite(score)){atomic_fetch_or_explicit(error,1u,memory_order_relaxed);return;}
         const float nm=max(maximum,score),a=exp(maximum-nm),b=exp(score-nm);denominator=denominator*a+b;
-        for(uint c=0,d=lane;d<p.v[4];++c,d+=32)sum[c]=sum[c]*a+b*qpf_bf16(values[at+d]);maximum=nm;
+        for(uint c=0,d=lane;d<p.v[4];++c,d+=32)sum[c]=sum[c]*a+b*qpf_bf16(qsa_kv::read(values,at+d,compact));maximum=nm;
     }
     if(lane==0){partials[out]=start<tokens?maximum:0;partials[out+1]=denominator;}
     for(uint c=0,d=lane;d<p.v[4];++c,d+=32)qpf_write(partials,out+2+d,sum[c],error);
@@ -292,6 +340,54 @@ kernel void qsa_prefill_prep_kv(device const float* key_in [[buffer(0)]],device 
         qpf_bf16_write(cache_keys,ulong(row)*p.v[7]+h*D+a,fma(x,cosine,(-y)*sine),error);
         qpf_bf16_write(cache_keys,ulong(row)*p.v[7]+h*D+b,fma(y,cosine,x*sine),error);}
     for(uint d=2*p.v[3]+lane;d<D;d+=32)qpf_bf16_write(cache_keys,ulong(row)*p.v[7]+h*D+d,norm_sh[sg][d],error);
+}
+// Keep the same dot product, normalisation, rotation and BF16 rounding as
+// prep_kv. Two SIMD groups prepare a row and then pack its K and V in parallel.
+inline ushort qpf_round_kv(float x, device atomic_uint* error) {
+    const uint bits = as_type<uint>(x);
+    const ushort rounded = ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    if (!isfinite(x) || (rounded & 0x7f80u) == 0x7f80u)
+        atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+    return rounded;
+}
+kernel void qsa_prefill_prep_kv_compact(device const float* keys [[buffer(0)]], device const float* values [[buffer(1)]],
+    device const float* gains [[buffer(2)]], device const float* freq [[buffer(3)]],
+    device ushort* cache_k [[buffer(4)]], device ushort* cache_v [[buffer(5)]],
+    constant QsaPrefillParams& p [[buffer(6)]], device atomic_uint* error [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup ushort stage[2][2][512];
+    threadgroup float norm[4][256];
+    const uint row = 2 * group + sg / 2, head = sg & 1;
+    if (row < p.v[0]) {
+        device const float* k = keys + ulong(row) * p.v[5] + head * 256;
+        device const float* v = values + ulong(row) * p.v[6] + head * 256;
+        float sum = 0;
+        for (uint d = lane; d < 256; d += 32) {
+            sum = fma(k[d], k[d], sum);
+            stage[sg / 2][1][head * 256 + d] = qpf_round_kv(v[d], error);
+        }
+        sum = simd_sum(sum);
+        const float denom = sum / 256.0f + as_type<float>(p.v[9]);
+        if (!isfinite(sum) || !isfinite(denom)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        const float inv = rsqrt(denom);
+        for (uint d = lane; d < 256; d += 32) norm[sg][d] = (k[d] * inv) * gains[d];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint d = lane; d < p.v[3]; d += 32) {
+            if (!isfinite(freq[d]) || freq[d] <= 0) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            const uint a = p.v[8] ? 2 * d : d, b = a + (p.v[8] ? 1 : p.v[3]);
+            const float angle = float(p.v[4] + row) * freq[d], c = cos(angle), s = sin(angle);
+            const float x = norm[sg][a], y = norm[sg][b];
+            stage[sg / 2][0][head * 256 + a] = qpf_round_kv(fma(x, c, (-y) * s), error);
+            stage[sg / 2][0][head * 256 + b] = qpf_round_kv(fma(y, c, x * s), error);
+        }
+        for (uint d = 2 * p.v[3] + lane; d < 256; d += 32)
+            stage[sg / 2][0][head * 256 + d] = qpf_round_kv(norm[sg][d], error);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row >= p.v[0]) return;
+    ushort data[16];
+    for (uint i = 0; i < 16; ++i) data[i] = stage[sg / 2][head][lane * 16 + i];
+    qsa_kv::pack(data, (head ? cache_v : cache_k) + ulong(row) * 400ul, error, lane);
 }
 kernel void qsa_prefill_prep_index_query(device const float* input [[buffer(0)]],device const float* gains [[buffer(1)]],
     device const float* freq [[buffer(2)]],device float* output [[buffer(3)]],

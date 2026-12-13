@@ -115,7 +115,26 @@ pub struct ClauseRegistry {
     span_ids: HashSet<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SpanTier {
+    Primary,
+    RelatedContract,
+    External,
+}
+
 impl ClauseRegistry {
+    // Only registry spans are accepted here. Clause ids are positive decimals.
+    // Corpus sources use a separate, letter-prefixed identifier space.
+    pub(super) fn tier(&self, span: &EvidenceSpan) -> SpanTier {
+        if span.clause_id == self.clause_id {
+            SpanTier::Primary
+        } else if parse_positive_clause_number(&span.clause_id).is_some() {
+            SpanTier::RelatedContract
+        } else {
+            SpanTier::External
+        }
+    }
+
     pub(super) fn from_parts(
         clause_id: String,
         title: String,
@@ -459,7 +478,16 @@ pub fn ledger_lookup_result(
             format!("Write every issue and replacement for clause {clause_id} in English.")
         }
     };
-    format!("{}\n\n{instruction}", tagged_source(spans))
+    let mut tagged = String::new();
+    let mut last = None;
+    for span in spans {
+        if last != Some(&span.clause_id) && span.clause_id != clause_id {
+            tagged.push_str(&format!("\nRelated contract evidence — {}\n", span.label));
+        }
+        last = Some(&span.clause_id);
+        tagged.push_str(&format!("[{}] {}\n", span.id, span.quote));
+    }
+    format!("{tagged}\n{instruction}")
 }
 
 /// Resolves canonical IDs against `spans`, rejecting empty lists (unless `allow_empty`),
@@ -559,6 +587,7 @@ pub fn render_note_with_rubric(
         current_clause_text,
         review_lang,
         rubric,
+        None,
     )
 }
 
@@ -570,6 +599,7 @@ pub(super) fn render_ledger_json(
     current_clause_text: &str,
     review_lang: ReviewLanguage,
     rubric: Option<&Rubric>,
+    mut reopen_consent: Option<&mut bool>,
 ) -> Result<RenderedLedgerNote, String> {
     let default_rubric = Rubric::default();
     let active_rubric = rubric.unwrap_or(&default_rubric);
@@ -645,7 +675,12 @@ pub(super) fn render_ledger_json(
             if !(1..=400).contains(&trimmed_chars) {
                 return Err(format!("finding {key} must contain 1–400 characters"));
             }
-            if has_inline_reference(text, &cited_quotes) {
+            let sources: Vec<_> = cited_spans
+                .iter()
+                .flat_map(|sp| [sp.label.as_str(), sp.quote.as_str()])
+                .collect();
+            let prose = strip_verbatim_cited_quotations(text, &cited_quotes);
+            if has_inline_reference(&super::locators::authorised(&prose, &sources), &[]) {
                 return Err("put all citations in evidence_ids".to_owned());
             }
             let language_ok = match clause_lang {
@@ -682,19 +717,25 @@ pub(super) fn render_ledger_json(
             )?;
         }
 
-        // References may support a separate policy rule, but only this
-        // clause can grant authority, allocate control or state a cap.
+        // Attached contract terms can establish rights and limits. External
+        // policy and statute evidence stays on the reference side.
         let (contract, references): (Vec<_>, Vec<_>) = cited_spans
             .iter()
             .copied()
-            .partition(|span| span.clause_id == expected_clause_id);
+            .partition(|span| registry.tier(span) != SpanTier::External);
         if contract.is_empty() {
             return Err(
                 "cite the current contract clause for each finding, alongside any policy evidence"
                     .to_owned(),
             );
         }
-        claims::check(issue_raw, &contract, &references, &active_rubric.guards)?;
+        claims::check(
+            issue_raw,
+            &contract,
+            &references,
+            &active_rubric.guards,
+            reopen_consent.as_deref_mut(),
+        )?;
 
         for id in &evidence_ids {
             if !ordered_used_ids.iter().any(|existing| existing == id) {
@@ -1062,7 +1103,20 @@ fn is_article_numeral(ch: char) -> bool {
     is_ascii_or_fullwidth_digit(ch)
         || matches!(
             ch,
-            '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百' | '千'
+            '〇' | '零'
+                | '一'
+                | '二'
+                | '三'
+                | '四'
+                | '五'
+                | '六'
+                | '七'
+                | '八'
+                | '九'
+                | '十'
+                | '百'
+                | '千'
+                | '万'
         )
 }
 
@@ -1188,7 +1242,7 @@ pub fn check_claim_with_guards(
         .iter()
         .copied()
         .partition(|span| parse_positive_clause_number(&span.clause_id).is_some());
-    claims::check(issue, &contract, &references, guards)
+    claims::check(issue, &contract, &references, guards, None)
 }
 
 fn ascii_lower_normalized(text: &str) -> String {
@@ -1929,31 +1983,10 @@ fn has_approval_authority_claim(raw: &str, words: &[&str]) -> bool {
         }
     }
 
-    if has_japanese_delegation(raw, &["承認", "承諾", "同意", "許可", "認可"], 36)
+    // Possessive consent requirements and waivers are paired with their
+    // holders in claims::japanese_consent before this general authority test.
+    has_japanese_delegation(raw, &["承認", "承諾", "同意", "許可", "認可"], 36)
         || has_japanese_party_action_claim(raw, &["承認", "承諾", "許可", "認可"])
-    {
-        return true;
-    }
-
-    // Positive requirement of a party's approval (`乙の書面承諾を要する`, `乙の承認が必要`)
-    // Note: stating absence of a consent requirement (`承諾要件がない`, `同意要件がなく`) is a valid omission.
-    const PARTIES: &[&str] = &["供給者の", "受注者の", "発注者の", "顧客の", "乙の", "甲の"];
-    const MODS: &[&str] = &["", "事前", "書面", "事前の書面"];
-    const NOUNS: &[&str] = &["承認", "承諾", "同意", "許可"];
-    const REQ_TAILS: &[&str] = &["を要する", "を要し", "が必要", "を必要と", "を条件と"];
-    for party in PARTIES {
-        for m in MODS {
-            for noun in NOUNS {
-                for tail in REQ_TAILS {
-                    let pat = format!("{party}{m}{noun}{tail}");
-                    if raw.contains(&pat) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 fn has_express_approval_authority(raw: &str, words: &[&str]) -> bool {

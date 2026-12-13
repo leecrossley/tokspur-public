@@ -52,9 +52,15 @@ void release_gdn_chunk_scratch(MetalGraph&, const GdnChunkScratch&);
 
 // Dense Q8 projection scheduling is supplied by the integration owner. It must encode only, retain FP32 rows, and honour all strides without changing state or command buffers.
 using GdnChunkProjection = void (*)(MetalGraph&, const GpuMatrix&, GpuRowsF32 input, GpuRowsF32 output);
+// Each contiguous run of rows starts from its own accepted state.
+struct GdnSequence {
+    uint32_t rows;
+    GdnState accepted, candidate;
+};
 void encode_gdn_prefill_chunk(MetalGraph&, const GdnWeights&, const GdnChunkScratch&,
     const GdnState& accepted, const GdnState& candidate, GpuRowsF32 input, GpuRowsF32 output,
-    GdnShape, GdnPolicy, GdnChunkMode, GdnChunkProjection, bool legacy_order = false, bool allow_multiseg = false);
+    GdnShape, GdnPolicy, GdnChunkMode, GdnChunkProjection, bool legacy_order = false, bool allow_multiseg = false,
+    std::span<const GdnSequence> sequences = {});
 
 // Independent small-domain double equations, never selected by the runtime or an inference fallback.
 struct GdnChunkReference { std::vector<double> output, state; };

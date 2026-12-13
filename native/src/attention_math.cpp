@@ -1,3 +1,4 @@
+#include "tokspur/context_length.hpp"
 #include "tokspur/attention_math.hpp"
 #include "tokspur/gguf.hpp"
 
@@ -5,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <numeric>
+#include <numbers>
 
 namespace tokspur {
 namespace {
@@ -13,11 +15,13 @@ void finite(std::span<const double> values) {
 }
 }
 void validate_qsa_shape(QsaShape s) {
+    if (s.compact_kv && (s.kv_heads != 2 || s.head_width != 256 || s.query_heads != 24 || s.compression != 4))
+        throw FormatError("compact KV requires Flash-Next attention");
     if (!s.channels || s.channels > 65536 || !s.query_heads || s.query_heads > 64 || !s.kv_heads || s.kv_heads > s.query_heads ||
         s.query_heads % s.kv_heads || !s.head_width || s.head_width > 256 || s.head_width % 2 || !s.index_heads || s.index_heads > 8 ||
         !s.index_width || s.index_width > 256 || s.index_width % 2 || !s.rotary_width || s.rotary_width % 2 ||
         s.rotary_width > s.head_width || s.rotary_width > s.index_width || !s.compression || s.compression > 16 ||
-        !s.token_budget || s.token_budget % s.compression || s.token_budget / s.compression > 512 || !s.capacity || s.capacity > 131072) throw FormatError("unsupported sparse-attention shape");
+        !s.token_budget || s.token_budget % s.compression || s.token_budget / s.compression > 512 || !s.capacity || (s.capacity > 131072 && (!extended_context(s.capacity) || s.compression != 4))) throw FormatError("unsupported sparse-attention shape");
 }
 void validate_qsa_policy(QsaPolicy p) {
     if (uint32_t(p.packing) > 1 || uint32_t(p.rotary_pairs) > 1 || !std::isfinite(p.rms_epsilon) || p.rms_epsilon <= 0) throw FormatError("invalid sparse-attention policy");
@@ -27,7 +31,7 @@ uint32_t qsa_block_budget(QsaShape s) { validate_qsa_shape(s); return s.token_bu
 uint64_t qsa_dispatches(QsaShape s, uint32_t position) {
     validate_qsa_shape(s); if (position >= s.capacity) throw FormatError("attention cache capacity exceeded");
     const auto blocks = (position + 1) / s.compression;
-    uint64_t count = 18 + ((position + 1) % s.compression == 0 ? 3 : 0);
+    uint64_t count = 18 + s.compact_kv + ((position + 1) % s.compression == 0 ? 3 : 0);
     if (blocks > qsa_block_budget(s)) {
         count += 3; // Score, local sort and canonical IDs.
         for (uint32_t span = 512; span < blocks; span *= 2) ++count;
@@ -48,10 +52,34 @@ std::vector<float> rotary_frequencies(uint32_t width, double base) {
     for (size_t i = 0; i < out.size(); ++i) out[i] = float(std::pow(base, -2.0 * i / width));
     return out;
 }
+std::vector<float> flash_yarn_frequencies() {
+    constexpr double base = 1e7, factor = 4;
+    constexpr uint32_t width = 64;
+    const auto boundary = [](double rotations) {
+        return width * std::log(flash_next_native_context / (2 * std::numbers::pi * rotations)) / (2 * std::log(base));
+    };
+    const double low = std::floor(boundary(32)), high = std::ceil(boundary(1));
+    auto out = rotary_frequencies(width, base);
+    for (size_t i = 0; i < out.size(); ++i) {
+        const auto ramp = std::clamp((double(i) - low) / (high - low), 0.0, 1.0);
+        out[i] = float(out[i] * (1 - ramp + ramp / factor));
+    }
+    return out;
+}
+void flash_yarn_scale_gains(std::span<float> gains) {
+    if (gains.size() != 128 && gains.size() != 256) throw FormatError("unsupported Flash-Next Q/K norm width");
+    // Multiplying both members of each rotary pair commutes with rotation.
+    // Scale after RMS normalisation via the copied gains, on all execution paths.
+    const float magnitude = float(1 + 0.1 * std::log(4.0));
+    for (auto& gain : gains.first(64)) {
+        gain *= magnitude;
+        if (!std::isfinite(gain)) throw FormatError("invalid Flash-Next YaRN gain");
+    }
+}
 std::vector<double> rotary_reference(std::span<const double> input, uint32_t heads, uint32_t width,
                                       uint32_t position, std::span<const float> freq, RotaryPairs pairs) {
     if (!heads || heads > 64 || !width || width > 256 || input.size() != uint64_t(heads) * width || freq.empty() ||
-        freq.size() * 2 > width || uint32_t(pairs) > 1 || position >= 131072) throw FormatError("rotary reference shape mismatch");
+        freq.size() * 2 > width || uint32_t(pairs) > 1 || position >= maximum_qwen4_context) throw FormatError("rotary reference shape mismatch");
     finite(input);
     std::vector<double> out(input.begin(), input.end());
     for (uint32_t h = 0; h < heads; ++h) for (size_t i = 0; i < freq.size(); ++i) {
@@ -76,7 +104,7 @@ QueryGate split_query_reference(std::span<const double> input, uint32_t heads, u
     return out;
 }
 IndexStep index_accumulate_reference(std::span<const double> sum, std::span<const double> key, uint32_t position, uint32_t compression) {
-    if (sum.empty() || sum.size() > 256 || sum.size() != key.size() || !compression || compression > 16 || position >= 131072) throw FormatError("index pooling reference shape mismatch");
+    if (sum.empty() || sum.size() > 256 || sum.size() != key.size() || !compression || compression > 16 || position >= maximum_qwen4_context) throw FormatError("index pooling reference shape mismatch");
     finite(sum); finite(key);
     IndexStep out{std::vector<double>(sum.size()), std::vector<double>(sum.size()), (position + 1) % compression == 0};
     for (size_t i = 0; i < sum.size(); ++i) {
@@ -87,7 +115,7 @@ IndexStep index_accumulate_reference(std::span<const double> sum, std::span<cons
     return out;
 }
 std::vector<double> index_scores_reference(std::span<const double> query, std::span<const uint16_t> keys, uint32_t heads, uint32_t width, uint32_t blocks) {
-    if (!heads || heads > 8 || !width || width > 256 || query.size() != uint64_t(heads) * width || keys.size() < uint64_t(blocks) * width || blocks > 65536) throw FormatError("index scoring reference shape mismatch");
+    if (!heads || heads > 8 || !width || width > 256 || query.size() != uint64_t(heads) * width || keys.size() < uint64_t(blocks) * width || blocks > maximum_qsa_blocks) throw FormatError("index scoring reference shape mismatch");
     finite(query);
     std::vector<double> out(blocks, 0);
     for (uint32_t b = 0; b < blocks; ++b) for (uint32_t h = 0; h < heads; ++h) {
@@ -102,7 +130,7 @@ std::vector<double> index_scores_reference(std::span<const double> query, std::s
     finite(out); return out;
 }
 std::vector<uint32_t> select_blocks_reference(std::span<const double> scores, uint32_t budget) {
-    if (!budget || budget > 512 || scores.size() > 65536) throw FormatError("index selection reference shape mismatch");
+    if (!budget || budget > 512 || scores.size() > maximum_qsa_blocks) throw FormatError("index selection reference shape mismatch");
     finite(scores);
     std::vector<uint32_t> ids(scores.size()); std::iota(ids.begin(), ids.end(), 0);
     std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) { return scores[a] > scores[b] || (scores[a] == scores[b] && a < b); });

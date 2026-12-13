@@ -1,5 +1,7 @@
 //! `server_cli`, ported one to one from `native/src/serve.cpp`: options, private state, asset pins, the owned worker, readiness publication, the loopback accept loop and the single generation thread.
 
+use crate::agent_queue::AgentQueue;
+use crate::session::{AgentTurn, WaveFailure};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -273,7 +275,7 @@ fn owned_mode(metadata: &std::fs::Metadata, mode: u32) -> bool {
 const TELEMETRY_TRACE_LIMIT: u64 = 16 << 20;
 
 /// Members of the worker's `done` record that derive from the reply and so never reach the telemetry trace file. `generated_ids` are the reply's token IDs, which the tokenizer turns straight back into text. `final_logit_top8` is the model's prediction after the whole conversation. Production builds repeat it inside `branch8_session`, so the members are dropped at every depth.
-const TELEMETRY_WITHHELD: [&[u8]; 2] = [b"generated_ids", b"final_logit_top8"];
+const TELEMETRY_WITHHELD: [&[u8]; 3] = [b"generated_ids", b"final_logit_top8", b"answers"];
 
 /// A copy of the worker's `done` record without the members in [`TELEMETRY_WITHHELD`]. The counters, timings and memory figures stay. The worker's line parser refuses nesting beyond 12 and the writer beyond 64, which bounds the recursion.
 fn telemetry_record(record: &Json) -> Json {
@@ -645,6 +647,7 @@ struct Options {
     port: u16,
     request_seconds: u32,
     owner_lifetime_stdin: bool,
+    sampled_prompt_retry: bool,
     alias: String,
     prefix_trace: bool,
     telemetry_stdout: bool,
@@ -671,6 +674,7 @@ fn options(args: &[OsString]) -> Result<Options> {
         port: 18081,
         request_seconds: 3600,
         owner_lifetime_stdin: false,
+        sampled_prompt_retry: false,
         alias: "tokspur".to_owned(),
         prefix_trace: false,
         telemetry_stdout: false,
@@ -1310,6 +1314,13 @@ fn options(args: &[OsString]) -> Result<Options> {
                 )?;
                 out.worker.shared_prefix_cache = Some(value == "on");
             }
+            "--native-sampled-prompt-retry" => {
+                require(
+                    matches!(value, "off" | "on"),
+                    "sampled prompt retry must be off or on",
+                )?;
+                out.sampled_prompt_retry = value == "on";
+            }
             "--parked-lanes-mib" | "--native-parked-lanes-mib" => {
                 out.worker.parked_lanes_mib = integer(value, 0, 16_384)? as u32;
                 out.worker.parked_lanes_explicit = true;
@@ -1323,10 +1334,13 @@ fn options(args: &[OsString]) -> Result<Options> {
                 out.worker.verify_early_commit = Some(early_commit);
             }
             "--context-length" | "--native-context-length" => {
-                let ctx = integer(value, 8_192, 131_072)?;
+                let ctx = integer(value, 8_192, 1_048_576)?;
                 require(
-                    matches!(ctx, 8_192 | 32_768 | 65_536 | 131_072),
-                    "context-length must be 8192, 32768, 65536 or 131072",
+                    matches!(
+                        ctx,
+                        8_192 | 32_768 | 65_536 | 131_072 | 262_144 | 524_288 | 1_048_576
+                    ),
+                    "context-length must be 8192, 32768, 65536, 131072, 262144, 524288 or 1048576",
                 )?;
                 out.worker.context_length = ctx;
             }
@@ -1342,7 +1356,12 @@ fn options(args: &[OsString]) -> Result<Options> {
                 });
             }
             "--native-memory-gib" | "--memory-budget-gib" => {
-                out.worker.native_memory_gib = Some(integer(value, 24, 96)?);
+                let gib = integer(value, 24, 116)?;
+                require(
+                    gib <= 96 || matches!(gib, 104 | 116),
+                    "invalid worker memory budget",
+                )?;
+                out.worker.native_memory_gib = Some(gib);
             }
             "--repetition-guard" => {
                 require(
@@ -1750,6 +1769,8 @@ fn pack_startup_message(ready: &Json, requested_pack: bool) -> &'static [u8] {
 
 struct Job {
     connection: Connection,
+    agent: Option<AgentTurn>,
+    response_id: Option<String>,
     protocol: ApiProtocol,
     admitted: AdmittedChat,
     /// The accept instant; only the opt-in `request_timing` record reads it.
@@ -1758,6 +1779,80 @@ struct Job {
 }
 
 type CountPromptFn<'a> = &'a (dyn Fn(&Json) -> Result<u64> + Sync);
+
+fn review_capabilities(ready: &Json, occupied: u64, guard: bool) -> Result<Json> {
+    let optional = |name| -> Result<Json> { Ok(ready.find(name)?.cloned().unwrap_or(Json::Null)) };
+    let transient_verifier_v1 = match ready.find("transient_verifier_v1")? {
+        Some(v) if !v.is_null() => v.boolean()?,
+        _ => false,
+    };
+    Ok(Json::new_object([
+        (
+            "parked_lanes_budget_bytes",
+            optional("parked_lane_budget_bytes")?,
+        ),
+        (
+            "occupied_bytes",
+            if occupied == u64::MAX {
+                Json::Null
+            } else {
+                Json::integer(occupied)
+            },
+        ),
+        (
+            "shared_prefix_cache_budget_bytes",
+            optional("shared_prefix_cache_budget_bytes")?,
+        ),
+        ("tight_cache_cap", optional("tight_cache_cap")?),
+        ("repetition_guard", Json::Bool(guard)),
+        ("metal4", optional("native_metal4")?),
+        ("tile64", optional("native_q8_tile64_cache")?),
+        (
+            "lane_snapshot_fixed_bytes",
+            optional("lane_snapshot_fixed_bytes")?,
+        ),
+        (
+            "lane_snapshot_bytes_per_token",
+            optional("lane_snapshot_bytes_per_token")?,
+        ),
+        ("transient_verifier_v1", Json::Bool(transient_verifier_v1)),
+    ]))
+}
+
+#[test]
+fn optional_review_telemetry() {
+    let blank = Json::Object(vec![]);
+    let report = review_capabilities(&blank, u64::MAX, false).unwrap();
+    assert!(
+        report
+            .find("parked_lanes_budget_bytes")
+            .unwrap()
+            .unwrap()
+            .is_null()
+    );
+    assert!(report.find("occupied_bytes").unwrap().unwrap().is_null());
+    assert_eq!(
+        report.find("transient_verifier_v1").unwrap(),
+        Some(&Json::Bool(false))
+    );
+    let ready = Json::new_object([
+        ("parked_lane_budget_bytes", Json::integer(4000)),
+        ("transient_verifier_v1", Json::Bool(true)),
+    ]);
+    let report = review_capabilities(&ready, 135, true).unwrap();
+    assert_eq!(
+        report.find("occupied_bytes").unwrap(),
+        Some(&Json::integer(135))
+    );
+    assert_eq!(
+        report.find("repetition_guard").unwrap(),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(
+        report.find("transient_verifier_v1").unwrap(),
+        Some(&Json::Bool(true))
+    );
+}
 
 /// Startup choices the readiness line and routing read.
 struct Serving<'a> {
@@ -1788,8 +1883,10 @@ struct Serving<'a> {
     diagnostic_errors: bool,
     count_prompt_tokens: Option<CountPromptFn<'a>>,
     request_seconds: u32,
+    occupied: std::sync::atomic::AtomicU64,
+    repetition_guard: bool,
     available: &'a AtomicBool,
-    pending: &'a Mutex<Option<Job>>,
+    pending: &'a Mutex<AgentQueue<Job>>,
     condition: &'a Condvar,
 }
 
@@ -1845,6 +1942,220 @@ fn monitor_owner_stdin() -> Result<std::thread::JoinHandle<()>> {
             reason: "cannot monitor CLI lifetime",
             source: Some(source),
         })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KvMode {
+    Auto,
+    Off,
+    Verify,
+    Share,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentBatchMode {
+    Off,
+    On,
+    Lookup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PerfEnvConfig {
+    agents: usize,
+    kv_mode: KvMode,
+    agent_batch: AgentBatchMode,
+    agent_batch_explicit: bool,
+    qsa_range: Option<u8>,
+}
+
+fn read_aliased_env<F>(
+    primary: &'static str,
+    alias: &'static str,
+    conflict_msg: &'static str,
+    invalid_utf8_msg: &'static str,
+    lookup: &F,
+) -> Result<Option<String>>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    match (lookup(primary), lookup(alias)) {
+        (Some(p), Some(a)) => {
+            require(p == a, conflict_msg)?;
+            p.into_string()
+                .map(Some)
+                .map_err(|_| ServerError::Refused(invalid_utf8_msg))
+        }
+        (Some(v), None) | (None, Some(v)) => v
+            .into_string()
+            .map(Some)
+            .map_err(|_| ServerError::Refused(invalid_utf8_msg)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn validate_perf_env_with<F>(
+    worker: &WorkerOptions,
+    is_qwen4: bool,
+    lookup: F,
+) -> Result<PerfEnvConfig>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let agents = match read_aliased_env(
+        "TOKSPUR_AGENTS",
+        "TOKSPUR_PERF_AGENTS",
+        "conflicting TOKSPUR_AGENTS and TOKSPUR_PERF_AGENTS",
+        "TOKSPUR_AGENTS requires 1, 4 or 8",
+        &lookup,
+    )?
+    .as_deref()
+    {
+        None | Some("1") => 1,
+        Some("4") => 4,
+        Some("8") => 8,
+        Some(_) => return Err(ServerError::Refused("TOKSPUR_AGENTS requires 1, 4 or 8")),
+    };
+
+    let kv_mode = match read_aliased_env(
+        "TOKSPUR_KV_MODE",
+        "TOKSPUR_PERF_KV",
+        "conflicting TOKSPUR_KV_MODE and TOKSPUR_PERF_KV",
+        "TOKSPUR_KV_MODE requires auto, off, verify or share",
+        &lookup,
+    )?
+    .as_deref()
+    {
+        None | Some("auto") => KvMode::Auto,
+        Some("off") => KvMode::Off,
+        Some("verify") => KvMode::Verify,
+        Some("share") => KvMode::Share,
+        Some(_) => {
+            return Err(ServerError::Refused(
+                "TOKSPUR_KV_MODE requires auto, off, verify or share",
+            ));
+        }
+    };
+
+    let (agent_batch, agent_batch_explicit) = match read_aliased_env(
+        "TOKSPUR_AGENT_BATCH",
+        "TOKSPUR_PERF_BATCH",
+        "conflicting TOKSPUR_AGENT_BATCH and TOKSPUR_PERF_BATCH",
+        "TOKSPUR_AGENT_BATCH requires off, on, 0, 1 or lookup",
+        &lookup,
+    )?
+    .as_deref()
+    {
+        None => (AgentBatchMode::Off, false),
+        Some("0" | "off") => (AgentBatchMode::Off, true),
+        Some("1" | "on") => (AgentBatchMode::On, true),
+        Some("lookup") => (AgentBatchMode::Lookup, true),
+        Some(_) => {
+            return Err(ServerError::Refused(
+                "TOKSPUR_AGENT_BATCH requires off, on, 0, 1 or lookup",
+            ));
+        }
+    };
+
+    let qsa_range = match read_aliased_env(
+        "TOKSPUR_QSA_RANGE",
+        "TOKSPUR_PERF_QSA_RANGE",
+        "conflicting TOKSPUR_QSA_RANGE and TOKSPUR_PERF_QSA_RANGE",
+        "TOKSPUR_QSA_RANGE requires 0, 1 or 2",
+        &lookup,
+    )?
+    .as_deref()
+    {
+        None => None,
+        Some("0") => Some(0),
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        Some(_) => return Err(ServerError::Refused("TOKSPUR_QSA_RANGE requires 0, 1 or 2")),
+    };
+
+    let has_dflash2 = !worker.dflash2_dir.as_os_str().is_empty();
+    let has_spec = tokspur_wire::worker::has_speculative(worker);
+    let shared_prefix = worker.shared_prefix_cache == Some(true);
+    let lane_parking = worker.parked_lanes_mib > 0;
+    let ssd_enabled = worker.checkpoint_ssd;
+
+    if kv_mode == KvMode::Verify {
+        require(
+            lane_parking && has_spec && (is_qwen4 || has_dflash2),
+            "transient verification requires parked Qwen4 or DFlash2 conversations",
+        )?;
+    }
+    if kv_mode == KvMode::Share {
+        require(
+            has_dflash2 && shared_prefix && lane_parking && !ssd_enabled,
+            "shared KV requires DFlash2 with RAM parking and shared prefixes, without SSD checkpoints",
+        )?;
+    }
+    if agents > 1 {
+        require(
+            kv_mode == KvMode::Share
+                && has_dflash2
+                && shared_prefix
+                && lane_parking
+                && !ssd_enabled,
+            "cooperative agents require DFlash2, TOKSPUR_KV_MODE=share, shared prefix cache and parked lanes without SSD checkpoints",
+        )?;
+    }
+    if agent_batch != AgentBatchMode::Off {
+        let cap = worker
+            .known_token_capacity
+            .unwrap_or(if worker.prefill_input512 { 512 } else { 8 });
+        require(
+            agents > 1 && worker.prefill_input512 && cap >= 512,
+            "TOKSPUR_AGENT_BATCH requires cooperative agents and fused chunked prefill",
+        )?;
+    }
+
+    Ok(PerfEnvConfig {
+        agents,
+        kv_mode,
+        agent_batch,
+        agent_batch_explicit,
+        qsa_range,
+    })
+}
+
+fn validate_perf_ready(perf: &PerfEnvConfig, ready_value: &Json) -> Result<()> {
+    if perf.agents > 1 || perf.kv_mode == KvMode::Share {
+        require(
+            ready_value
+                .find("resident_rows_v1")?
+                .is_some_and(|v| v.boolean().is_ok_and(|b| b)),
+            "cooperative agents require DFlash2 and TOKSPUR_KV_MODE=share",
+        )?;
+    }
+    match perf.agent_batch {
+        AgentBatchMode::On | AgentBatchMode::Lookup => {
+            let expect_lookup = perf.agent_batch == AgentBatchMode::Lookup;
+            require(
+                perf.agents > 1
+                    && ready_value
+                        .find("agent_batch_v2")?
+                        .is_some_and(|v| v.boolean().is_ok_and(|b| b))
+                    && ready_value
+                        .find("agent_lookup_v1")?
+                        .map(Json::boolean)
+                        .transpose()?
+                        .unwrap_or(false)
+                        == expect_lookup,
+                "TOKSPUR_AGENT_BATCH requires cooperative agents and fused chunked prefill",
+            )?;
+        }
+        AgentBatchMode::Off if perf.agent_batch_explicit => {
+            require(
+                !ready_value
+                    .find("agent_batch_v2")?
+                    .is_some_and(|v| v.boolean().is_ok_and(|b| b)),
+                "unexpected worker agent_batch_v2 readiness when TOKSPUR_AGENT_BATCH is off",
+            )?;
+        }
+        AgentBatchMode::Off => {}
+    }
+    Ok(())
 }
 
 /// `server_cli`.
@@ -1939,6 +2250,11 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         "parked lanes require a speculative drafter and the shared prefix cache",
     )?;
     let lane_parking = config.worker.parked_lanes_mib > 0;
+    require(
+        !config.sampled_prompt_retry || (is_qwen4 && lane_parking),
+        "sampled prompt retry requires Qwen4 with parked lanes",
+    )?;
+    let perf_env = validate_perf_env_with(&config.worker, is_qwen4, |name| std::env::var_os(name))?;
     let requested_pack = config.worker.derived_pack.is_some();
     let mut worker = OwnedWorker::new(std::mem::take(&mut config.worker))?;
     let worker_pid = worker.worker_pid();
@@ -2033,9 +2349,11 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
             repetition_guard: config.repetition_guard,
         },
     )?;
+    session.sampled_prompt_retry = config.sampled_prompt_retry;
     let shutdown = AtomicBool::new(false);
     let available = AtomicBool::new(true);
-    let pending: Mutex<Option<Job>> = Mutex::new(None);
+    validate_perf_ready(&perf_env, &ready_value)?;
+    let pending = Mutex::new(AgentQueue::new(perf_env.agents));
     let condition = Condvar::new();
     let raw_api_key = state.key.clone();
     let authorization = format!("Bearer {raw_api_key}");
@@ -2067,6 +2385,8 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         diagnostic_errors,
         count_prompt_tokens: Some(&count_prompt),
         request_seconds: config.request_seconds,
+        occupied: std::sync::atomic::AtomicU64::new(0),
+        repetition_guard: config.repetition_guard,
         available: &available,
         pending: &pending,
         condition: &condition,
@@ -2082,6 +2402,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
                 &mut session,
                 &shutdown,
                 &available,
+                &serving.occupied,
                 &pending,
                 &condition,
                 state_ref,
@@ -2113,36 +2434,119 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     ]))
 }
 
+fn batch_eligible(session: &ServeSession, job: &Job) -> bool {
+    job.protocol == ApiProtocol::ChatCompletions
+        && job.agent.as_ref().is_some_and(|turn| turn.yields == 0)
+        && session.can_batch(&job.admitted)
+}
+
+// Each response still passes through run_job with its original connection,
+// deadline and parser. No peer can cancel another peer's generation.
+fn generate_wave(
+    worker: &mut OwnedWorker,
+    session: &mut ServeSession,
+    jobs: &mut [Job],
+    shutdown: &AtomicBool,
+    available: &AtomicBool,
+    diagnostics: bool,
+) -> bool {
+    let Some(deadline) = jobs.iter().map(|j| j.deadline).max() else {
+        return false;
+    };
+    if jobs.len() < 2
+        || Instant::now() >= deadline
+        || shutdown.load(Ordering::SeqCst)
+        || tokspur_sys::stop_requested()
+    {
+        return false;
+    }
+    let cancelled = || shutdown.load(Ordering::SeqCst) || tokspur_sys::stop_requested();
+    let mut target =
+        |request: &Json, on_token: &mut dyn FnMut(&Json) -> std::result::Result<(), ServeError>| {
+            let mut probe = || Ok::<bool, CallbackFailed>(cancelled());
+            let mut sink = |event: &Json| on_token(event).map_err(|_| CallbackFailed);
+            worker
+                .request(request, deadline, Some(&mut probe), Some(&mut sink))
+                .map_err(ServeError::from)
+        };
+    let mut is_cancelled = || cancelled();
+    let mut new_seed = random_word;
+    let mut sink = ServeSink {
+        chunk: None,
+        cancelled: &mut is_cancelled,
+        new_seed: &mut new_seed,
+        prefix_trace: None,
+    };
+    let requests: Vec<_> = jobs.iter().map(|j| &j.admitted).collect();
+    match session.batch_turns(&requests, &mut target, &mut sink) {
+        Ok(None) => return false,
+        Ok(Some(turns)) => {
+            for (job, turn) in jobs.iter_mut().zip(turns) {
+                job.agent = Some(turn);
+            }
+        }
+        Err(error) => {
+            if diagnostics {
+                drop(writeln!(
+                    std::io::stderr().lock(),
+                    "tokspur: batched generation failed: {error}"
+                ));
+            }
+            let failure = if matches!(error, ServeError::Worker(WorkerError::HostMemoryPressure)) {
+                WaveFailure::HostMemoryPressure
+            } else {
+                WaveFailure::GenerationFailed
+            };
+            drop(worker.abort_mtp_generation(Instant::now() + worker.options().drain_timeout));
+            session.invalidate();
+            available.store(worker.alive(), Ordering::SeqCst);
+            for job in jobs {
+                let turn = job.agent.get_or_insert_with(AgentTurn::default);
+                turn.wave_failure = Some(failure);
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generation_loop(
     worker: &mut OwnedWorker,
     session: &mut ServeSession,
     shutdown: &AtomicBool,
     available: &AtomicBool,
-    pending: &Mutex<Option<Job>>,
+    occupied: &std::sync::atomic::AtomicU64,
+    pending: &Mutex<AgentQueue<Job>>,
     condition: &Condvar,
     state: &Mutex<PrivateState>,
     prefix_trace: bool,
     telemetry_stdout: bool,
     diagnostic_errors: bool,
 ) {
+    let batching = !prefix_trace
+        && worker
+            .ready()
+            .find("agent_batch_v2")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.boolean().is_ok_and(|b| b));
     loop {
-        let job;
+        let mut jobs = Vec::new();
         {
             let Ok(guard) = pending.lock() else {
                 std::process::abort();
             };
             let waited = condition.wait_timeout_while(guard, Duration::from_millis(100), |slot| {
-                !shutdown.load(Ordering::SeqCst) && slot.is_none()
+                !shutdown.load(Ordering::SeqCst) && slot.is_empty()
             });
             let Ok((mut guard, _)) = waited else {
                 std::process::abort();
             };
             if shutdown.load(Ordering::SeqCst) {
-                *guard = None;
+                guard.drain();
                 break;
             }
-            if guard.is_none() {
+            if guard.is_empty() {
                 let live = worker.alive();
                 available.store(live, Ordering::SeqCst);
                 if !live {
@@ -2150,10 +2554,79 @@ fn generation_loop(
                 }
                 continue;
             }
-            job = guard.take();
+            let collect = batching && guard.front().is_some_and(|j| batch_eligible(session, j));
+            if collect && !guard.is_full() {
+                let waited = condition.wait_timeout_while(guard, Duration::from_millis(50), |q| {
+                    !q.is_full() && !shutdown.load(Ordering::SeqCst)
+                });
+                let Ok((next, _)) = waited else {
+                    std::process::abort()
+                };
+                guard = next;
+            }
+            if let Some(first) = guard.take() {
+                if collect {
+                    let peers = guard.take_peers(|j| {
+                        batch_eligible(session, j)
+                            && j.admitted.maximum_tokens == first.admitted.maximum_tokens
+                            && j.admitted.seed == first.admitted.seed
+                            && j.admitted.sampling == first.admitted.sampling
+                    });
+                    jobs.push(first);
+                    jobs.extend(peers);
+                } else {
+                    jobs.push(first);
+                }
+            }
         }
-        if let Some(job) = job {
-            run_job(
+        if jobs.len() > 1 {
+            let now = Instant::now();
+            let mut dead_jobs = Vec::new();
+            let mut live_jobs = Vec::with_capacity(jobs.len());
+            for mut job in jobs {
+                if now >= job.deadline || job.connection.disconnected() {
+                    dead_jobs.push(job);
+                } else {
+                    live_jobs.push(job);
+                }
+            }
+            for dead in dead_jobs {
+                let continuation = run_job(
+                    worker,
+                    session,
+                    dead,
+                    shutdown,
+                    available,
+                    state,
+                    prefix_trace,
+                    telemetry_stdout,
+                    diagnostic_errors,
+                );
+                let Ok(mut guard) = pending.lock() else {
+                    std::process::abort()
+                };
+                guard.finish(continuation);
+                condition.notify_all();
+            }
+            jobs = live_jobs;
+        }
+        if jobs.len() > 1
+            && !generate_wave(
+                worker,
+                session,
+                &mut jobs,
+                shutdown,
+                available,
+                diagnostic_errors,
+            )
+        {
+            let Ok(mut guard) = pending.lock() else {
+                std::process::abort()
+            };
+            guard.restore_peers(jobs.split_off(1));
+        }
+        for job in jobs {
+            let continuation = run_job(
                 worker,
                 session,
                 job,
@@ -2164,6 +2637,22 @@ fn generation_loop(
                 telemetry_stdout,
                 diagnostic_errors,
             );
+            {
+                let Ok(mut guard) = pending.lock() else {
+                    std::process::abort()
+                };
+                guard.finish(continuation);
+                condition.notify_all();
+            }
+            // Never issue a worker command from the HTTP accept thread.
+            let bytes = worker
+                .last_response()
+                .find("parked_lanes")
+                .ok()
+                .flatten()
+                .and_then(|lanes| lanes.find("bytes").ok().flatten())
+                .and_then(|bytes| bytes.unsigned_integer().ok());
+            occupied.store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
         }
     }
 }
@@ -2260,25 +2749,33 @@ fn failure_status(error: &JobError, expired: bool, target_started: bool) -> i32 
 fn run_job(
     worker: &mut OwnedWorker,
     session: &mut ServeSession,
-    job: Job,
+    mut job: Job,
     shutdown: &AtomicBool,
     available: &AtomicBool,
     state: &Mutex<PrivateState>,
     prefix_trace: bool,
     telemetry_stdout: bool,
     diagnostic_errors: bool,
-) {
+) -> Option<Job> {
+    let mut yielded = false;
     let streaming = Cell::new(false);
     let target_started = Cell::new(false);
+    let from_completed_wave = job.agent.as_ref().is_some_and(|t| t.batch_start.is_some());
     let protocol = job.protocol;
     let is_anthropic = protocol == ApiProtocol::AnthropicMessages;
     let connection = RefCell::new(job.connection);
     let deadline = job.deadline;
+    let now_dequeue = Instant::now();
+    let dequeued = job
+        .agent
+        .as_ref()
+        .and_then(|t| t.first_start)
+        .unwrap_or(now_dequeue);
     session.set_phase_stamps(telemetry_stdout);
     let timing = telemetry_stdout.then(|| {
         RefCell::new(RequestTiming::new(
             job.arrival,
-            Instant::now(),
+            dequeued,
             job.admitted.stream,
         ))
     });
@@ -2293,7 +2790,28 @@ fn run_job(
         if cancelled() {
             return Err(JobError::Refused("queued request cancelled or expired"));
         }
-        let response_id = protocol.format_response_id(&random_hex(16)?);
+        if let Some(failure) = job.agent.as_ref().and_then(|t| t.wave_failure) {
+            target_started.set(true);
+            return Err(match failure {
+                WaveFailure::HostMemoryPressure => {
+                    JobError::Serve(ServeError::Worker(WorkerError::HostMemoryPressure))
+                }
+                WaveFailure::GenerationFailed => JobError::Refused("agent wave failed"),
+            });
+        }
+        if from_completed_wave {
+            target_started.set(true);
+        }
+        if let Some(turn) = job.agent.as_mut()
+            && turn.yields == 0
+            && turn.batch_start.is_none()
+        {
+            turn.first_start.get_or_insert(now_dequeue);
+        }
+        let response_id = match &job.response_id {
+            Some(id) => id.clone(),
+            None => protocol.format_response_id(&random_hex(16)?),
+        };
         if timing.is_some() {
             *timed_id.borrow_mut() = Some(response_id.clone());
         }
@@ -2347,14 +2865,34 @@ fn run_job(
             },
         };
         let named: EventChunkSink<'_> = &mut send_sse;
-        let result = session.complete_admitted(
-            &job.admitted,
-            protocol,
-            response_id.as_bytes(),
-            &mut target,
-            &mut sink,
-            Some(named),
-        )?;
+        let result = if let Some(turn) = job.agent.as_mut()
+            && protocol == ApiProtocol::ChatCompletions
+            && !prefix_trace
+            && session.can_slice(&job.admitted)
+        {
+            let Some(response) = session.complete_turn(
+                &job.admitted,
+                response_id.as_bytes(),
+                &mut target,
+                &mut sink,
+                turn,
+            )?
+            else {
+                yielded = true;
+                job.response_id = Some(response_id);
+                return Ok(());
+            };
+            response
+        } else {
+            session.complete_admitted(
+                &job.admitted,
+                protocol,
+                response_id.as_bytes(),
+                &mut target,
+                &mut sink,
+                Some(named),
+            )?
+        };
         let mut connection = connection.borrow_mut();
         let write_start = timing.as_ref().map(|_| Instant::now());
         if streaming.get() {
@@ -2397,13 +2935,36 @@ fn run_job(
             drop(print_line(&record));
         }
     };
-    if outcome.is_ok() {
+    let should_emit_telemetry = outcome.is_ok()
+        && job
+            .agent
+            .as_ref()
+            .and_then(|t| t.wave_telemetry_emitted.as_ref())
+            .is_none_or(|emitted| !emitted.swap(true, Ordering::SeqCst));
+    if should_emit_telemetry {
         let last_resp = worker.last_response();
         if match last_resp.find("event") {
             Ok(Some(e)) => e.string().is_ok_and(|s| s == b"done"),
             _ => false,
         } {
-            let enriched = session.apply_request_telemetry(last_resp);
+            let mut enriched = session.apply_request_telemetry(last_resp);
+            session.clear_request_telemetry();
+            if let Some(turn) = &job.agent
+                && turn.yields != 0
+                && let Json::Object(fields) = &mut enriched
+            {
+                if yielded && let Some((_, event)) = fields.iter_mut().find(|(k, _)| k == b"event")
+                {
+                    *event = Json::from("agent_yield");
+                }
+                if let Some(id) = &job.response_id {
+                    fields.push((b"agent_request_id".to_vec(), Json::from(id.as_str())));
+                }
+                fields.push((
+                    b"agent_yields".to_vec(),
+                    Json::integer(u64::from(turn.yields)),
+                ));
+            }
             if let Ok(mut state_guard) = state.lock() {
                 drop(state_guard.write_telemetry_trace(&enriched));
             }
@@ -2413,8 +2974,13 @@ fn run_job(
         }
     }
     let Err(error) = outcome else {
+        if yielded {
+            // Keep the original arrival and deadline, including queue time.
+            job.connection = connection.into_inner();
+            return Some(job);
+        }
         print_timing(session, Outcome::Ok, None);
-        return;
+        return None;
     };
     // Classified before the abort drain, in the order the status below is chosen, and only when the record is on.
     let failure = timing.as_ref().map(|_| {
@@ -2426,7 +2992,7 @@ fn run_job(
             target_started.get(),
         )
     });
-    if target_started.get() {
+    if target_started.get() && !from_completed_wave {
         let drain_start = Instant::now();
         drop(worker.abort_mtp_generation(drain_start + worker.options().drain_timeout));
         if let Some(timing) = timing.as_ref() {
@@ -2481,6 +3047,7 @@ fn run_job(
         let kind = failure_kind(&error, target_started.get());
         print_timing(session, failure, Some((kind, timing_msg.as_bytes())));
     }
+    None
 }
 
 fn ready_field<'a>(ready: &'a Json, name: &str) -> Result<&'a Json> {
@@ -2590,7 +3157,15 @@ impl Serving<'_> {
             ),
             (b"model".to_vec(), Json::from(self.alias)),
             (b"one_active_generation".to_vec(), Json::Bool(true)),
-            (b"waiting_requests".to_vec(), Json::integer(1)),
+            (
+                b"waiting_requests".to_vec(),
+                Json::integer(
+                    self.pending
+                        .lock()
+                        .map_err(|_| ServerError::Refused("queue unavailable"))?
+                        .waiting() as u64,
+                ),
+            ),
             (
                 b"stack_execution".to_vec(),
                 Json::from(self.stack_execution),
@@ -2978,13 +3553,29 @@ impl Serving<'_> {
         let Ok(mut slot) = self.pending.lock() else {
             std::process::abort();
         };
-        if slot.is_some() {
+        // The previous peer may already have received its HTTP response
+        // while the generation thread is still closing its telemetry record.
+        // Keep the admission bound and give that slot time to retire.
+        if slot.cooperative() && slot.is_full() {
+            let Ok((after, _)) =
+                self.condition
+                    .wait_timeout_while(slot, Duration::from_millis(25), |q| q.is_full())
+            else {
+                std::process::abort()
+            };
+            slot = after;
+        }
+        if slot.is_full() {
             let answered = answer(
                 &mut connection,
                 429,
                 &format_endpoint_error(
                     is_anthropic,
-                    b"one waiting request already admitted",
+                    if slot.cooperative() {
+                        b"agent queue full"
+                    } else {
+                        b"one waiting request already admitted"
+                    },
                     "queue_full",
                 ),
                 is_anthropic,
@@ -2992,8 +3583,11 @@ impl Serving<'_> {
             drop(slot);
             return answered.map_err(|failure| (connection, failure));
         }
-        *slot = Some(Job {
+        let agent = slot.cooperative().then(AgentTurn::default);
+        slot.admit(Job {
             connection,
+            response_id: None,
+            agent,
             protocol,
             admitted,
             arrival,
@@ -3058,6 +3652,16 @@ impl Serving<'_> {
             return Ok(None);
         }
         let live = self.available.load(Ordering::SeqCst);
+        if request.method == "GET" && request.path == "/v1/tokspur/capabilities" {
+            let report = review_capabilities(
+                self.ready_value,
+                self.occupied.load(Ordering::Relaxed),
+                self.repetition_guard,
+            )
+            .unwrap_or(Json::Null);
+            answer(connection, if live { 200 } else { 503 }, &report, false)?;
+            return Ok(None);
+        }
         if request.method == "GET" && request.path == "/health" {
             let status = Json::new_object([
                 (
@@ -3481,7 +4085,7 @@ mod tests {
     fn telemetry_record_withholds_reply_members_at_every_depth() {
         // Arrange
         let done = tokspur_json::parse_json(
-            br#"{"event":"done","generated_ids":[11,22],"committed_prefix":7,"final_logit_top8":[{"id":3,"logit":1.5}],"branch8_session":{"stop_id":2,"final_logit_top8":[{"id":3,"logit":1.5}],"hc_exact_final_logit_sha256":"ab"},"profile":[{"generated_ids":[5],"wall_ms":1.25}],"memory":{"physical_footprint_bytes":4096}}"#,
+            br#"{"event":"done","answers":[[31,32]],"generated_ids":[11,22],"committed_prefix":7,"final_logit_top8":[{"id":3,"logit":1.5}],"branch8_session":{"stop_id":2,"final_logit_top8":[{"id":3,"logit":1.5}],"hc_exact_final_logit_sha256":"ab"},"profile":[{"generated_ids":[5],"wall_ms":1.25}],"memory":{"physical_footprint_bytes":4096}}"#,
         )
         .unwrap();
 
@@ -3577,7 +4181,7 @@ mod tests {
         )));
         let path = state.0.join("telemetry.jsonl");
         let done = tokspur_json::parse_json(
-            br#"{"event":"done","generated_ids":[11,22],"final_logit_top8":[{"id":3,"logit":1.5}],"committed_prefix":7}"#,
+            br#"{"event":"done","answers":[[31,32]],"generated_ids":[11,22],"final_logit_top8":[{"id":3,"logit":1.5}],"committed_prefix":7}"#,
         )
         .unwrap();
 
@@ -3695,7 +4299,7 @@ mod tests {
         let listener = Listener::new(0, 1).unwrap();
         let ready_value = Json::Null;
         let available = AtomicBool::new(true);
-        let pending = Mutex::new(None);
+        let pending = Mutex::new(AgentQueue::new(1));
         let condition = Condvar::new();
         for (policy, expected_name, expected_policy) in [
             (
@@ -3737,6 +4341,8 @@ mod tests {
                 diagnostic_errors: false,
                 count_prompt_tokens: None,
                 request_seconds: 600,
+                occupied: std::sync::atomic::AtomicU64::new(0),
+                repetition_guard: false,
                 available: &available,
                 pending: &pending,
                 condition: &condition,
@@ -3776,7 +4382,7 @@ mod tests {
     fn ready_line_preserves_complete_native_ready_only_with_telemetry() {
         let listener = Listener::new(0, 1).unwrap();
         let available = AtomicBool::new(true);
-        let pending = Mutex::new(None);
+        let pending = Mutex::new(AgentQueue::new(1));
         let condition = Condvar::new();
         for mapping in [
             "",
@@ -3815,6 +4421,8 @@ mod tests {
                 diagnostic_errors: false,
                 count_prompt_tokens: None,
                 request_seconds: 600,
+                occupied: std::sync::atomic::AtomicU64::new(0),
+                repetition_guard: false,
                 available: &available,
                 pending: &pending,
                 condition: &condition,
@@ -4087,7 +4695,7 @@ mod tests {
         let listener = Listener::new(0, 1).unwrap();
         let ready = tokspur_json::parse_json(br#"{"event":"ready"}"#).unwrap();
         let available = AtomicBool::new(true);
-        let pending: Mutex<Option<Job>> = Mutex::new(None);
+        let pending: Mutex<AgentQueue<Job>> = Mutex::new(AgentQueue::new(1));
         let condition = Condvar::new();
         let counter_calls = std::sync::atomic::AtomicUsize::new(0);
         let counter = |render_json: &Json| -> Result<u64> {
@@ -4111,6 +4719,7 @@ mod tests {
                 .unwrap();
             let mut slot = pending.lock().unwrap();
             if let Some(job) = slot.take() {
+                slot.finish(None);
                 let mut conn = job.connection;
                 let ack = Json::new_object([
                     (
@@ -4166,6 +4775,8 @@ mod tests {
             diagnostic_errors,
             count_prompt_tokens: Some(&counter),
             request_seconds: 600,
+            occupied: std::sync::atomic::AtomicU64::new(0),
+            repetition_guard: false,
             available: &available,
             pending: &pending,
             condition: &condition,
@@ -4300,6 +4911,892 @@ mod tests {
             assert!(!diag.contains("SECRET_VAL"), "{diag}");
         }
     }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn perf_env_validation_enforces_aliases_conflicts_and_preflight_incompatibilities() {
+        let env_from = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, OsString)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), OsString::from(*v)))
+                .collect();
+            move |key: &str| -> Option<OsString> {
+                owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+            }
+        };
+
+        let make_share_worker = || WorkerOptions {
+            dflash2_dir: PathBuf::from("/tmp/dflash2"),
+            shared_prefix_cache: Some(true),
+            parked_lanes_mib: 512,
+            prefill_input512: true,
+            known_token_capacity: Some(512),
+            ..WorkerOptions::default()
+        };
+        let valid_share_worker = make_share_worker();
+
+        // 1. Default unset environment leaves all options at conservative defaults.
+        let def = validate_perf_env_with(&WorkerOptions::default(), false, env_from(&[])).unwrap();
+        assert_eq!(
+            def,
+            PerfEnvConfig {
+                agents: 1,
+                kv_mode: KvMode::Auto,
+                agent_batch: AgentBatchMode::Off,
+                agent_batch_explicit: false,
+                qsa_range: None,
+            }
+        );
+
+        // 2. Primary `TOKSPUR_*` and legacy `TOKSPUR_PERF_*` aliases both work, and identical pairs succeed.
+        let via_primary = validate_perf_env_with(
+            &valid_share_worker,
+            true,
+            env_from(&[
+                ("TOKSPUR_AGENTS", "8"),
+                ("TOKSPUR_KV_MODE", "share"),
+                ("TOKSPUR_AGENT_BATCH", "lookup"),
+                ("TOKSPUR_QSA_RANGE", "2"),
+            ]),
+        )
+        .unwrap();
+        let via_alias = validate_perf_env_with(
+            &valid_share_worker,
+            true,
+            env_from(&[
+                ("TOKSPUR_PERF_AGENTS", "8"),
+                ("TOKSPUR_PERF_KV", "share"),
+                ("TOKSPUR_PERF_BATCH", "lookup"),
+                ("TOKSPUR_PERF_QSA_RANGE", "2"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(via_primary, via_alias);
+        assert_eq!(via_primary.agents, 8);
+        assert_eq!(via_primary.kv_mode, KvMode::Share);
+        assert_eq!(via_primary.agent_batch, AgentBatchMode::Lookup);
+        assert_eq!(via_primary.qsa_range, Some(2));
+
+        assert!(
+            validate_perf_env_with(
+                &valid_share_worker,
+                true,
+                env_from(&[
+                    ("TOKSPUR_AGENTS", "4"),
+                    ("TOKSPUR_PERF_AGENTS", "4"),
+                    ("TOKSPUR_KV_MODE", "share"),
+                    ("TOKSPUR_PERF_KV", "share"),
+                    ("TOKSPUR_AGENT_BATCH", "on"),
+                    ("TOKSPUR_PERF_BATCH", "on"),
+                    ("TOKSPUR_QSA_RANGE", "1"),
+                    ("TOKSPUR_PERF_QSA_RANGE", "1"),
+                ]),
+            )
+            .is_ok()
+        );
+
+        // 3. Conflicting primary/alias pairs fail closed before weight loading.
+        for (p_key, p_val, a_key, a_val, needle) in [
+            (
+                "TOKSPUR_AGENTS",
+                "4",
+                "TOKSPUR_PERF_AGENTS",
+                "8",
+                "conflicting TOKSPUR_AGENTS and TOKSPUR_PERF_AGENTS",
+            ),
+            (
+                "TOKSPUR_KV_MODE",
+                "share",
+                "TOKSPUR_PERF_KV",
+                "off",
+                "conflicting TOKSPUR_KV_MODE and TOKSPUR_PERF_KV",
+            ),
+            (
+                "TOKSPUR_AGENT_BATCH",
+                "1",
+                "TOKSPUR_PERF_BATCH",
+                "lookup",
+                "conflicting TOKSPUR_AGENT_BATCH and TOKSPUR_PERF_BATCH",
+            ),
+            (
+                "TOKSPUR_QSA_RANGE",
+                "0",
+                "TOKSPUR_PERF_QSA_RANGE",
+                "2",
+                "conflicting TOKSPUR_QSA_RANGE and TOKSPUR_PERF_QSA_RANGE",
+            ),
+        ] {
+            let err = validate_perf_env_with(
+                &valid_share_worker,
+                true,
+                env_from(&[(p_key, p_val), (a_key, a_val)]),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), needle);
+        }
+
+        // 4. Invalid values fail closed.
+        for (key, bad_val) in [
+            ("TOKSPUR_AGENTS", "2"),
+            ("TOKSPUR_PERF_AGENTS", "16"),
+            ("TOKSPUR_KV_MODE", "bogus"),
+            ("TOKSPUR_PERF_KV", "transient"),
+            ("TOKSPUR_AGENT_BATCH", "auto"),
+            ("TOKSPUR_PERF_BATCH", "2"),
+            ("TOKSPUR_QSA_RANGE", "3"),
+            ("TOKSPUR_PERF_QSA_RANGE", "-1"),
+        ] {
+            assert!(
+                validate_perf_env_with(&valid_share_worker, true, env_from(&[(key, bad_val)]))
+                    .is_err(),
+                "expected refusal for {key}={bad_val}"
+            );
+        }
+
+        // 5. Incompatible combinations fail closed before `OwnedWorker::new`.
+        // `agents > 1` without `kv_mode == share`:
+        assert!(
+            validate_perf_env_with(
+                &valid_share_worker,
+                true,
+                env_from(&[("TOKSPUR_AGENTS", "4"), ("TOKSPUR_KV_MODE", "auto")]),
+            )
+            .is_err()
+        );
+        // Missing DFlash2, missing shared prefix cache, parked_lanes_mib == 0, or SSD checkpoints enabled:
+        for mutate in [
+            |w: &mut WorkerOptions| w.dflash2_dir = PathBuf::new(),
+            |w: &mut WorkerOptions| w.shared_prefix_cache = Some(false),
+            |w: &mut WorkerOptions| w.parked_lanes_mib = 0,
+            |w: &mut WorkerOptions| w.checkpoint_ssd = true,
+        ] {
+            let mut broken = make_share_worker();
+            mutate(&mut broken);
+            assert!(
+                validate_perf_env_with(&broken, true, env_from(&[("TOKSPUR_KV_MODE", "share")]))
+                    .is_err()
+            );
+            assert!(
+                validate_perf_env_with(
+                    &broken,
+                    true,
+                    env_from(&[("TOKSPUR_AGENTS", "4"), ("TOKSPUR_KV_MODE", "share")]),
+                )
+                .is_err()
+            );
+        }
+        // `agent_batch` without `agents > 1`, without `prefill_input512`, or with `known_token_capacity < 512`:
+        assert!(
+            validate_perf_env_with(
+                &valid_share_worker,
+                true,
+                env_from(&[
+                    ("TOKSPUR_AGENTS", "1"),
+                    ("TOKSPUR_KV_MODE", "share"),
+                    ("TOKSPUR_AGENT_BATCH", "on"),
+                ]),
+            )
+            .is_err()
+        );
+        let mut no_p512 = make_share_worker();
+        no_p512.prefill_input512 = false;
+        assert!(
+            validate_perf_env_with(
+                &no_p512,
+                true,
+                env_from(&[
+                    ("TOKSPUR_AGENTS", "4"),
+                    ("TOKSPUR_KV_MODE", "share"),
+                    ("TOKSPUR_AGENT_BATCH", "1"),
+                ]),
+            )
+            .is_err()
+        );
+        let mut small_cap = make_share_worker();
+        small_cap.known_token_capacity = Some(256);
+        assert!(
+            validate_perf_env_with(
+                &small_cap,
+                true,
+                env_from(&[
+                    ("TOKSPUR_AGENTS", "4"),
+                    ("TOKSPUR_KV_MODE", "share"),
+                    ("TOKSPUR_AGENT_BATCH", "lookup"),
+                ]),
+            )
+            .is_err()
+        );
+
+        // 6. Post-`ready` defence-in-depth checks.
+        let ready_lookup = tokspur_json::parse_json(
+            br#"{"resident_rows_v1":true,"agent_batch_v2":true,"agent_lookup_v1":true}"#,
+        )
+        .unwrap();
+        let ready_plain_batch = tokspur_json::parse_json(
+            br#"{"resident_rows_v1":true,"agent_batch_v2":true,"agent_lookup_v1":false}"#,
+        )
+        .unwrap();
+        assert!(validate_perf_ready(&via_primary, &ready_lookup).is_ok());
+        assert!(validate_perf_ready(&via_primary, &ready_plain_batch).is_err());
+
+        // 7. `--native-memory-gib` / `--memory-budget-gib` accepts 24..=96, 104, 116 and refuses others cleanly.
+        let base_args = |flag: &str, val: &str| -> Vec<OsString> {
+            [
+                "/tmp/tokspur-server",
+                "--allow-full-model",
+                "true",
+                "--worker",
+                "/tmp/worker",
+                "--tokenizer",
+                "/tmp/tokenizer.json",
+                "--template",
+                "/tmp/chat_template.jinja",
+                "--state-dir",
+                "/tmp/state",
+                flag,
+                val,
+                "/tmp/model.gguf",
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect()
+        };
+        for ok_gib in ["24", "48", "96", "104", "116"] {
+            let parsed = options(&base_args("--native-memory-gib", ok_gib)).unwrap();
+            assert_eq!(
+                parsed.worker.native_memory_gib,
+                Some(ok_gib.parse().unwrap())
+            );
+        }
+        assert_eq!(
+            options(&base_args("--native-memory-gib", "23"))
+                .err()
+                .unwrap()
+                .to_string(),
+            "server option outside bound"
+        );
+        assert_eq!(
+            options(&base_args("--native-memory-gib", "117"))
+                .err()
+                .unwrap()
+                .to_string(),
+            "server option outside bound"
+        );
+        assert_eq!(
+            options(&base_args("--memory-budget-gib", "100"))
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid worker memory budget"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn batched_agent_wave_loopback_handles_deadlines_disconnects_seed_sampling_and_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokspur_text::chat::RenderedChat;
+
+        if std::env::var_os("TOKSPUR_TEST_WAVE_LOOPBACK_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "serve::tests::batched_agent_wave_loopback_handles_deadlines_disconnects_seed_sampling_and_errors",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("TOKSPUR_TEST_WAVE_LOOPBACK_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "wave loopback child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let make_wave_codec = || -> ServeCodec {
+            ServeCodec {
+                control_ids: vec![280, 281, 282, 283],
+                nonordinary_ids: Vec::new(),
+                render: Box::new(|request| {
+                    let mut prompt = Vec::new();
+                    for msg in request
+                        .find("messages")
+                        .map_err(|_| AdmissionError::Refused("invalid messages"))?
+                        .ok_or(AdmissionError::Refused("missing messages"))?
+                        .array()
+                        .map_err(|_| AdmissionError::Refused("invalid messages array"))?
+                    {
+                        prompt.extend_from_slice(
+                            msg.find("content")
+                                .map_err(|_| AdmissionError::Refused("invalid content"))?
+                                .ok_or(AdmissionError::Refused("missing content"))?
+                                .string()
+                                .map_err(|_| AdmissionError::Refused("invalid content string"))?,
+                        );
+                    }
+                    Ok(RenderedChat {
+                        segments: Vec::new(),
+                        prompt,
+                        normalized_messages: Json::Array(Vec::new()),
+                        parsed_tool_arguments: 0,
+                        hoisted_system_messages: 0,
+                        literal_ranges: Vec::new(),
+                    })
+                }),
+                encode: Box::new(|raw| Ok(raw.prompt.iter().map(|&b| u32::from(b) + 4).collect())),
+                decode: Box::new(|ids| {
+                    let mut out = Vec::new();
+                    for &id in ids {
+                        match id {
+                            1 => out.extend_from_slice(b"<|im_end|>"),
+                            2 => out.extend_from_slice(b"<|endoftext|>"),
+                            3 => out.extend_from_slice(b"<|im_start|>"),
+                            _ => out.push((id - 4) as u8),
+                        }
+                    }
+                    Ok(out)
+                }),
+                admission: ResponseAdmission {
+                    vocabulary: 300,
+                    im_end: 1,
+                    end_of_text: 2,
+                    im_start: 3,
+                },
+            }
+        };
+
+        type WaveScenarioFn<'a> = &'a dyn Fn(
+            &Mutex<AgentQueue<Job>>,
+            &Condvar,
+            &AtomicBool,
+            &std::path::Path,
+            &std::path::Path,
+        );
+
+        // Fake `tokspur-native` supporting normal batched waves, host_memory_pressure, and fatal crash modes.
+        let run_scenario = |mode: &str, run_fn: WaveScenarioFn<'_>| {
+            let dir = temporary_state(&format!("wave-loopback-{mode}"));
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let state_dir = dir.0.join("state");
+            let state = Mutex::new(PrivateState::new(&state_dir).unwrap());
+            let policy = dir.0.join("policy.json");
+            let library = dir.0.join("tokspur.metallib");
+            let s0 = dir.0.join("s0.gguf");
+            let s1 = dir.0.join("s1.gguf");
+            let s2 = dir.0.join("s2.gguf");
+            let dflash2 = dir.0.join("dflash2");
+            let cmd_log = dir.0.join("commands.jsonl");
+            for f in [&policy, &library, &s0, &s1, &s2] {
+                std::fs::write(f, b"fixture").unwrap();
+            }
+            std::fs::create_dir_all(&dflash2).unwrap();
+
+            let worker_bin = dir.0.join("tokspur-native");
+            let script = format!(
+                r#"#!/usr/bin/python3 -u
+import json, sys, time
+
+MODE = {mode:?}
+LOG_PATH = {log_path:?}
+
+ready = {{
+    "event": "ready",
+    "maximum_generated_tokens": 4096,
+    "stack_execution": "direct",
+    "mapped_weight_region_limit_bytes": 0,
+    "small_gemv_column_splits": 16,
+    "block_gemv_formats": 3,
+    "native_mtp_protocol": "native-mtp-depth2-lookahead-v1",
+    "native_mtp_depth": 7,
+    "native_mtp_draft_attention": "split16",
+    "native_mtp_input_packet_schema": 1,
+    "native_mtp_input_packet_max": 512,
+    "native_prefill_dense": "f32",
+    "native_prefill_grouped": "f32",
+    "native_mtp_priming_batch_capacity": 512,
+    "native_mtp_priming_batch_bytes": 1024,
+    "native_mtp_priming_batch_submits": 0,
+    "native_mtp_carry_scope": "http-generation-v1",
+    "native_mtp_generation": {{"id": 0, "active": False, "remaining": 0, "pending": False}},
+    "native_mtp_head_calls": 0,
+    "native_mtp_prime_calls": 0,
+    "native_mtp_rounds": 0,
+    "native_mtp_proposed": 0,
+    "native_mtp_accepted": 0,
+    "native_mtp_recovery_rounds": 0,
+    "native_mtp_carried_anchors": 0,
+    "native_mtp_discarded_anchors": 0,
+    "resident_rows_v1": True,
+    "agent_batch_v2": True,
+    "agent_lookup_v1": False,
+    "transient_verifier_v1": True,
+}}
+print(json.dumps(ready), flush=True)
+
+committed = 0
+gen_id = 0
+seed = 0
+prime_calls = 0
+cur_sampling = {{}}
+
+def make_sampling(prefix):
+    s = dict(cur_sampling)
+    s["valid"] = True
+    s["seed"] = seed
+    s["entropy_words"] = 0
+    s["entropy_prefix"] = prefix
+    return s
+
+def make_done(**overrides):
+    out = dict(ready)
+    out["event"] = "done"
+    out["native_mtp_priming_batch_submits"] = 1
+    out["native_mtp_prime_calls"] = prime_calls
+    out.update(overrides)
+    return out
+
+for raw in sys.stdin:
+    req = json.loads(raw)
+    with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{
+            "has_batch": "agent_batch" in req,
+            "suffix_count": len(req["agent_batch"]["suffixes"]) if "agent_batch" in req else 0,
+            "generate": req.get("generate", 0),
+            "tokens_len": len(req.get("tokens", [])),
+        }}) + "\n")
+    if req.get("op") == "abort_generation":
+        print(json.dumps(make_done(
+            status="prefilled",
+            finish_reason=None,
+            stop_id=None,
+            logits_available=False,
+            committed_prefix=committed,
+            generated_ids=[],
+            continuation_allowed=False,
+            sampling=make_sampling(committed),
+            native_mtp_generation={{"id": gen_id, "active": False, "remaining": 0, "pending": False}},
+        )), flush=True)
+        continue
+    if req.get("reset"):
+        committed = 0
+        seed = req.get("seed", 0)
+        cur_sampling = dict(req.get("sampling", {{}}))
+    toks = req.get("tokens", [])
+    gen = req.get("generate", 0)
+    if "agent_batch" in req:
+        if MODE == "pressure":
+            print(json.dumps({{
+                "event": "error",
+                "code": "host_memory_pressure",
+                "fatal": False,
+                "automatic_retry_safe": False,
+                "continuation_allowed": False,
+                "logits_available": False,
+                "status": "error",
+                "finish_reason": "error",
+                "committed_prefix": committed,
+            }}), flush=True)
+            continue
+        if MODE == "crash":
+            sys.exit(1)
+        time.sleep(0.20)
+        committed += len(toks)
+        prime_calls += len(toks)
+        batch = req["agent_batch"]
+        tails = batch["suffixes"]
+        prefill_rows = sum(len(t) for t in tails)
+        answers = [[t[-1], 1] for t in tails]
+        print(json.dumps(make_done(
+            status="prefilled",
+            finish_reason=None,
+            stop_id=None,
+            logits_available=True,
+            committed_prefix=committed,
+            checkpoint_restored_tokens=0,
+            replayed_input_tokens=len(toks),
+            generated_ids=[],
+            continuation_allowed=True,
+            agent_batch={{
+                "answers": answers,
+                "prefill_rows": prefill_rows,
+                "decode_rows": len(answers),
+                "submissions": 2,
+                "dispatches": 128,
+                "frame_reselections": 0,
+            }},
+            sampling=make_sampling(committed),
+            native_mtp_generation={{"id": gen_id, "active": False, "remaining": 0, "pending": False}},
+        )), flush=True)
+        continue
+    if gen == 0:
+        restored = 256 if (req.get("reset") and len(toks) == 512) else 0
+        committed += len(toks)
+        prime_calls += len(toks)
+        extra = {{}}
+        if restored > 0:
+            extra["checkpoint_ssd_restored"] = True
+            extra["checkpoint_reuse"] = "ssd_restored"
+        print(json.dumps(make_done(
+            status="prefilled",
+            finish_reason=None,
+            stop_id=None,
+            logits_available=True,
+            committed_prefix=committed,
+            checkpoint_restored_tokens=restored,
+            replayed_input_tokens=len(toks) - restored,
+            generated_ids=[],
+            continuation_allowed=True,
+            sampling=make_sampling(committed),
+            native_mtp_generation={{"id": gen_id, "active": False, "remaining": 0, "pending": False}},
+            **extra,
+        )), flush=True)
+        continue
+    gscope = req["mtp_generation"]
+    if gscope["begin"]:
+        gen_id += 1
+    out_ids = [1]
+    for tid in out_ids:
+        committed += 1
+        prime_calls += 1
+        print(json.dumps({{
+            "event": "token",
+            "id": tid,
+            "entropy_words": 0,
+            "committed_prefix": committed,
+        }}), flush=True)
+    print(json.dumps(make_done(
+        status="stopped",
+        finish_reason="stop",
+        stop_id=1,
+        logits_available=False,
+        committed_prefix=committed,
+        generated_ids=out_ids,
+        continuation_allowed=False,
+        sampling=make_sampling(committed),
+        native_mtp_generation={{"id": gen_id, "active": False, "remaining": 0, "pending": False}},
+    )), flush=True)
+"#,
+                mode = mode,
+                log_path = cmd_log.to_str().unwrap(),
+            );
+            std::fs::write(&worker_bin, script).unwrap();
+            std::fs::set_permissions(&worker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let wopts = WorkerOptions {
+                executable: worker_bin,
+                policy,
+                library,
+                shards: vec![s0, s1, s2],
+                qwen4: true,
+                scalar_channel: true,
+                dflash2_dir: dflash2,
+                mtp_depth: Some(7),
+                mtp_request_carry: true,
+                mtp_draft_attention: Some("split16".to_owned()),
+                shared_prefix_cache: Some(true),
+                parked_lanes_mib: 512,
+                prefill_input512: true,
+                known_token_capacity: Some(512),
+                startup_timeout: Duration::from_secs(3),
+                step_timeout: Duration::from_secs(3),
+                drain_timeout: Duration::from_millis(200),
+                ..WorkerOptions::default()
+            };
+
+            let mut worker = OwnedWorker::new(wopts).unwrap();
+            let ready = worker.ready().clone();
+            let mut session = ServeSession::new(
+                make_wave_codec(),
+                SessionOptions {
+                    mtp_ready: ready,
+                    qwen4: true,
+                    lane_parking: true,
+                    ..SessionOptions::default()
+                },
+            )
+            .unwrap();
+            let pending = Mutex::new(AgentQueue::new(4));
+            let condition = Condvar::new();
+            let shutdown = AtomicBool::new(false);
+            let available = AtomicBool::new(true);
+            let occupied = std::sync::atomic::AtomicU64::new(0);
+
+            struct ShutdownGuard<'a>(&'a AtomicBool, &'a Condvar);
+            impl Drop for ShutdownGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                    self.1.notify_all();
+                }
+            }
+
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(|| {
+                    generation_loop(
+                        &mut worker,
+                        &mut session,
+                        &shutdown,
+                        &available,
+                        &occupied,
+                        &pending,
+                        &condition,
+                        &state,
+                        false,
+                        false,
+                        false,
+                    );
+                });
+                {
+                    let _guard = ShutdownGuard(&shutdown, &condition);
+                    run_fn(&pending, &condition, &available, &state_dir, &cmd_log);
+                }
+                handle.join().unwrap();
+            });
+        };
+
+        let shared_prefix = "P".repeat(4250);
+        let build_job = |suffix: &str,
+                         seed: Option<u64>,
+                         top_p: f64,
+                         deadline: Instant|
+         -> (Job, std::os::unix::net::UnixStream) {
+            let mut fields = vec![
+                (b"model".to_vec(), Json::from("tokspur")),
+                (b"temperature".to_vec(), Json::integer(0)),
+                (
+                    b"top_p".to_vec(),
+                    tokspur_json::parse_json(format!("{top_p}").as_bytes()).unwrap(),
+                ),
+                (b"max_tokens".to_vec(), Json::integer(64)),
+                (b"enable_thinking".to_vec(), Json::Bool(false)),
+                (
+                    b"messages".to_vec(),
+                    Json::Array(vec![Json::new_object([
+                        ("role", Json::from("user")),
+                        (
+                            "content",
+                            Json::from(format!("{shared_prefix}{suffix}").as_str()),
+                        ),
+                    ])]),
+                ),
+            ];
+            if let Some(s) = seed {
+                fields.push((b"seed".to_vec(), Json::integer(s)));
+            }
+            let admitted = admit_chat_for_model(
+                &Json::Object(fields),
+                b"tokspur",
+                ToolEnumValidation::Strict,
+                ToolArgValidation::Strict,
+                65_536,
+                true,
+            )
+            .unwrap();
+            let (conn, peer) = peered();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let job = Job {
+                connection: conn,
+                admitted,
+                protocol: ApiProtocol::ChatCompletions,
+                response_id: None,
+                agent: Some(AgentTurn::default()),
+                arrival: Instant::now(),
+                deadline,
+            };
+            (job, peer)
+        };
+
+        // Scenario 1:
+        // - Sub-wave A: 1 already-disconnected peer + 1 mismatched-seed peer + 2 healthy matching peers ->
+        //   already-disconnected peer is retired immediately without poisoning batching; mismatched-seed peer
+        //   is NOT grouped by `take_peers` (runs alone -> `"S"`); the 2 matching peers run in a 2-peer `agent_batch`!
+        // - Sub-wave B: `jobs[0]` disconnects mid-wave (AND has a tight 25 ms deadline that expires mid-wave),
+        //   while `jobs[1]` and `jobs[2]` have 3 s deadlines -> `generate_wave` uses `.max()` deadline so
+        //   `jobs[1]` and `jobs[2]` both succeed (`HTTP 200`), AND `jobs[1]` emits the wave's `done` telemetry
+        //   record (including multi-packet prefill `checkpoint_restored_tokens: 256`) exactly once!
+        run_scenario("normal", &|pending,
+                                 condition,
+                                 available,
+                                 state_dir,
+                                 cmd_log| {
+            // Sub-wave A: enqueue 4 jobs under one lock so `generation_loop` sees them together.
+            let now = Instant::now();
+            let (dead_job, dead_peer) =
+                build_job("X", Some(11), 0.95, now + Duration::from_secs(3));
+            drop(dead_peer); // Already disconnected before dequeue!
+            let (match_a, peer_a) = build_job("A", Some(11), 0.95, now + Duration::from_secs(3));
+            let (diff_seed, peer_seed) =
+                build_job("M", Some(99), 0.95, now + Duration::from_secs(3));
+            let (match_b, peer_b) = build_job("B", Some(11), 0.95, now + Duration::from_secs(3));
+            {
+                let mut q = pending.lock().unwrap();
+                q.admit(match_a);
+                q.admit(dead_job);
+                q.admit(match_b);
+                q.admit(diff_seed);
+            }
+            condition.notify_all();
+
+            let resp_a = answered(peer_a);
+            let resp_b = answered(peer_b);
+            let resp_seed = answered(peer_seed);
+            assert!(resp_a.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_a}");
+            assert!(resp_a.contains(r#""content":"A""#), "{resp_a}");
+            assert!(resp_b.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_b}");
+            assert!(resp_b.contains(r#""content":"B""#), "{resp_b}");
+            assert!(resp_seed.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_seed}");
+            // Mismatched-seed peer was excluded from `agent_batch` and ran unbatched (`""` instead of `"M"`).
+            assert!(resp_seed.contains("\"content\":\"\""), "{resp_seed}");
+
+            // Also verify mismatched `sampling` (`top_p: 0.5` vs `0.95`) is excluded by `take_peers`.
+            let now_samp = Instant::now();
+            let (samp_a, peer_sa) =
+                build_job("F", Some(11), 0.95, now_samp + Duration::from_secs(3));
+            let (samp_b, peer_sb) =
+                build_job("G", Some(11), 0.95, now_samp + Duration::from_secs(3));
+            let (diff_samp, peer_ds) =
+                build_job("N", Some(11), 0.5, now_samp + Duration::from_secs(3));
+            {
+                let mut q = pending.lock().unwrap();
+                q.admit(samp_a);
+                q.admit(samp_b);
+                q.admit(diff_samp);
+            }
+            condition.notify_all();
+            assert!(answered(peer_sa).contains(r#""content":"F""#));
+            assert!(answered(peer_sb).contains(r#""content":"G""#));
+            assert!(answered(peer_ds).contains("\"content\":\"\""));
+
+            // Sub-wave B: 4 matching peers (`q.is_full()`, so `generate_wave` starts immediately without waiting 50 ms;
+            // new seed 22 resets prefix & triggers multi-packet prefill telemetry); `jobs[0]` has a 45 ms deadline
+            // (shorter than the 80 ms wave!) AND disconnects mid-wave at 20 ms.
+            let telemetry_before = std::fs::read_to_string(state_dir.join("telemetry.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .count();
+            let now2 = Instant::now();
+            let (tight_job, tight_peer) =
+                build_job("C", Some(22), 0.95, now2 + Duration::from_millis(120));
+            let (healthy_1, peer_h1) =
+                build_job("D", Some(22), 0.95, now2 + Duration::from_secs(5));
+            let (healthy_2, peer_h2) =
+                build_job("E", Some(22), 0.95, now2 + Duration::from_secs(5));
+            let (healthy_3, peer_h3) =
+                build_job("H", Some(22), 0.95, now2 + Duration::from_secs(5));
+            {
+                let mut q = pending.lock().unwrap();
+                q.admit(tight_job);
+                q.admit(healthy_1);
+                q.admit(healthy_2);
+                q.admit(healthy_3);
+            }
+            condition.notify_all();
+            // Let `generate_wave` enter the 200 ms worker batch call, then disconnect `jobs[0]` mid-wave!
+            std::thread::sleep(Duration::from_millis(45));
+            drop(tight_peer);
+
+            let resp_h1 = answered(peer_h1);
+            let resp_h2 = answered(peer_h2);
+            let resp_h3 = answered(peer_h3);
+            assert!(resp_h1.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_h1}");
+            assert!(resp_h1.contains(r#""content":"D""#), "{resp_h1}");
+            assert!(resp_h2.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_h2}");
+            assert!(resp_h2.contains(r#""content":"E""#), "{resp_h2}");
+            assert!(resp_h3.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_h3}");
+            assert!(resp_h3.contains(r#""content":"H""#), "{resp_h3}");
+            assert!(available.load(Ordering::SeqCst));
+
+            let telemetry_text =
+                std::fs::read_to_string(state_dir.join("telemetry.jsonl")).unwrap();
+            let new_records: Vec<Json> = telemetry_text
+                .lines()
+                .skip(telemetry_before)
+                .map(|l| tokspur_json::parse_json(l.as_bytes()).unwrap())
+                .collect();
+            assert_eq!(
+                new_records.len(),
+                1,
+                "exactly one surviving peer must emit the wave telemetry record when jobs[0] disconnects: {telemetry_text}"
+            );
+            assert_eq!(
+                new_records[0]
+                    .find("checkpoint_restored_tokens")
+                    .unwrap()
+                    .unwrap()
+                    .unsigned_integer()
+                    .unwrap(),
+                256
+            );
+
+            let cmds: Vec<Json> = std::fs::read_to_string(cmd_log)
+                .unwrap()
+                .lines()
+                .map(|l| tokspur_json::parse_json(l.as_bytes()).unwrap())
+                .collect();
+            let batch_sizes: Vec<u64> = cmds
+                .iter()
+                .filter(|c| c.find("has_batch").unwrap().unwrap().boolean().unwrap())
+                .map(|c| {
+                    c.find("suffix_count")
+                        .unwrap()
+                        .unwrap()
+                        .unsigned_integer()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(batch_sizes, vec![2, 2, 4]);
+        });
+
+        // Scenario 2: `HostMemoryPressure` during `generate_wave` returns HTTP 503 `host_memory_pressure` (and keeps worker available).
+        run_scenario("pressure", &|pending,
+                                   condition,
+                                   available,
+                                   _state_dir,
+                                   _cmd_log| {
+            let now = Instant::now();
+            let (j1, p1) = build_job("A", Some(7), 0.95, now + Duration::from_secs(3));
+            let (j2, p2) = build_job("B", Some(7), 0.95, now + Duration::from_secs(3));
+            {
+                let mut q = pending.lock().unwrap();
+                q.admit(j1);
+                q.admit(j2);
+            }
+            condition.notify_all();
+            for resp in [answered(p1), answered(p2)] {
+                assert!(resp.starts_with("HTTP/1.1 503 "), "{resp}");
+                assert!(resp.contains("host_memory_pressure"), "{resp}");
+            }
+            assert!(available.load(Ordering::SeqCst));
+        });
+
+        // Scenario 3: Backend worker failure during `generate_wave` returns HTTP 502 `generation_failed_no_retry`
+        // (NEVER 400 `invalid_request_error`!) and marks `available = false`.
+        run_scenario("crash", &|pending,
+                                condition,
+                                available,
+                                _state_dir,
+                                _cmd_log| {
+            let now = Instant::now();
+            let (j1, p1) = build_job("A", Some(7), 0.95, now + Duration::from_secs(3));
+            let (j2, p2) = build_job("B", Some(7), 0.95, now + Duration::from_secs(3));
+            {
+                let mut q = pending.lock().unwrap();
+                q.admit(j1);
+                q.admit(j2);
+            }
+            condition.notify_all();
+            for resp in [answered(p1), answered(p2)] {
+                assert!(resp.starts_with("HTTP/1.1 502 "), "{resp}");
+                assert!(resp.contains("generation_failed_no_retry"), "{resp}");
+                assert!(!resp.contains("invalid_request_error"), "{resp}");
+            }
+            assert!(!available.load(Ordering::SeqCst));
+        });
+    }
 }
 
 #[cfg(test)]
@@ -4330,7 +5827,7 @@ mod readiness_network_tests {
             )
             .unwrap();
             let available = AtomicBool::new(true);
-            let pending = Mutex::new(None);
+            let pending = Mutex::new(AgentQueue::new(1));
             let condition = Condvar::new();
             let serving = Serving {
                 listener: &listener,
@@ -4360,6 +5857,8 @@ mod readiness_network_tests {
                 diagnostic_errors: false,
                 count_prompt_tokens: None,
                 request_seconds: 3600,
+                occupied: std::sync::atomic::AtomicU64::new(0),
+                repetition_guard: false,
                 available: &available,
                 pending: &pending,
                 condition: &condition,

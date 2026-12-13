@@ -167,7 +167,7 @@ inline constexpr uint32_t dflash2_qwen_ordinary_vocab = 248044;
 inline constexpr uint32_t dflash2_qwen_control_end = 248076;
 
 inline bool is_dflash2_vocab_gather_preset(std::string_view value) noexcept {
-    return value == "control32k" || value == "qwen4-32k" || value == "qwen4-98k" || value == "cjk48k" || value == "cjk64k" || value == "cjk80k";
+    return value == "fr48k" || value == "fr48k-prompt" || value == "control32k" || value == "qwen4-32k" || value == "qwen4-98k" || value == "cjk48k" || value == "cjk64k" || value == "cjk80k";
 }
 
 inline void admit_dflash2_vocab_gather(std::string_view value, uint32_t vocabulary) {
@@ -280,6 +280,12 @@ inline std::vector<uint32_t> resolve_dflash2_vocab_gather_impl(
     admit_dflash2_vocab_gather(value, vocabulary);
     if (value == "control32k") {
         return parse_dflash2_vocab_gather("0-32734,248044-248076", vocabulary);
+    }
+    if (value == "fr48k" || value == "fr48k-prompt") {
+        static constexpr char rows[] =
+#include "tokspur/fr48k.inc"
+        ;
+        return parse_dflash2_vocab_gather(rows, vocabulary);
     }
     if (value == "qwen4-98k") {
         return parse_dflash2_vocab_gather("0-98270,248044-248076", vocabulary);

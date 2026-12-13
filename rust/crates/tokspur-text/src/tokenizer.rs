@@ -8,6 +8,8 @@ use std::fmt;
 
 const INPUT_LIMIT: usize = 8 * 1024 * 1024;
 const PIECE_LIMIT: usize = 1024 * 1024;
+// A full prompt can span many BPE pieces. Keep the model and piece limits separate.
+pub const SEQUENCE_LIMIT: usize = 1 << 20;
 const TOKEN_LIMIT: usize = 1_000_000;
 const ABSENT: u32 = u32::MAX;
 
@@ -104,7 +106,7 @@ fn pair_key(left: u32, right: u32) -> u64 {
 }
 
 fn append_ids<E>(output: &mut Vec<u32>, more: &[u32]) -> Result<(), TokenizerError<E>> {
-    if more.len() > TOKEN_LIMIT - output.len() {
+    if more.len() > SEQUENCE_LIMIT - output.len() {
         return Err(TokenizerError::Encode("tokenizer output limit exceeded"));
     }
     output.extend_from_slice(more);
@@ -850,7 +852,7 @@ impl ByteBpe {
                 continue;
             }
             ordinary(&mut output, &text[plain_start..i])?;
-            if output.len() >= TOKEN_LIMIT {
+            if output.len() >= SEQUENCE_LIMIT {
                 return Err(TokenizerError::Encode("tokenizer output exceeds limit"));
             }
             output.push(id);
@@ -863,7 +865,7 @@ impl ByteBpe {
 
     /// `decode_bytes`: the concatenated token bytes, optionally without special added tokens. The C++ default for `skip_special` is `false`.
     pub fn decode_bytes(&self, ids: &[u32], skip_special: bool) -> Result<Vec<u8>, TokenizerError> {
-        if ids.len() > TOKEN_LIMIT {
+        if ids.len() > SEQUENCE_LIMIT {
             return Err(TokenizerError::DecodeBytes("decoder token limit exceeded"));
         }
         let mut output = Vec::new();

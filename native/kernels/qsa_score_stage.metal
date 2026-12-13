@@ -1,3 +1,4 @@
+#include "qsa_kv.h"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -30,9 +31,9 @@ kernel void qsa_score_stage(device const float* query [[buffer(0)]], device cons
     uint token;
     if (!qsa_stage_token(item, ids, s, p, token, error)) return;
     const uint key_head = head / (s.x / s.y), row_width = s.y * s.z;
-    const uint base = token * row_width + key_head * s.z;
+    const ulong base = ulong(token) * row_width + key_head * s.z;
     float dot = 0;
-    for (uint d = lane; d < s.z; d += 32) dot += query[head * s.z + d] * qsa_stage_bf16(keys[base + d]);
+    for (uint d = lane; d < s.z; d += 32) dot += query[head * s.z + d] * qsa_stage_bf16(qsa_kv::read(keys, base + d, p.z != 0));
     const float score = simd_sum(dot) * rsqrt(float(s.z));
     if (!isfinite(score)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
     if (lane == 0) scores[head * tokens + item] = score;
@@ -57,13 +58,13 @@ kernel void qsa_score_accumulate(device const float* scores [[buffer(0)]], devic
     for (uint item = 0; item < tokens; ++item) {
         uint token;
         if (!qsa_stage_token(item, ids, s, p, token, error)) return;
-        const uint base = token * row_width + key_head * s.z;
+        const ulong base = ulong(token) * row_width + key_head * s.z;
         const float score = scores[head * tokens + item];
         if (!isfinite(score)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
         const float next_max = max(maximum, score), old_scale = exp(maximum - next_max), scale = exp(score - next_max);
         denominator = denominator * old_scale + scale;
         for (uint c = 0, d = lane; d < s.z; ++c, d += 32) {
-            const float value = qsa_stage_bf16(values[base + d]);
+            const float value = qsa_stage_bf16(qsa_kv::read(values, base + d, p.z != 0));
             if (!isfinite(value)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
             sum[c] = sum[c] * old_scale + scale * value;
         }

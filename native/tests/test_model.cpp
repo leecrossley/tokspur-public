@@ -66,6 +66,9 @@ int main() {
         layout.ple_source_bytes = 28800138240;
         layout.rms_epsilon = 1e-6;
         layout.rope_base = 1e7;
+        const auto flash_long = layout.describe(262144);
+        require(value(flash_long, "kv_bf16_bytes") == 6ull << 30, "Flash-Next 256K KV accounting");
+        require(value(flash_long, "indexer_bf16_keys_bytes") == 192ull << 20, "Flash-Next 256K index accounting");
         const auto description = layout.describe();
         require(value(description, "kv_bf16_bytes") == 1610612736, "64K BF16 KV accounting");
         require(value(description, "gdn_fp32_bytes") == 113246208, "GDN FP32 state accounting");
@@ -77,6 +80,18 @@ int main() {
             require(tokspur::is_supported_context_length(ctx), "supported context length rejected");
             require(value(layout.describe(ctx), "context_tokens") == ctx, "FlashLayout context_tokens mismatch");
         }
+        for (auto ctx : {262144u, 524288u, 1048576u}) {
+            require(tokspur::is_supported_context_length(ctx) && tokspur::extended_context(ctx),
+                "extended context length rejected");
+        }
+        require(!tokspur::flash_next_yarn(262144) && tokspur::flash_next_worker_gib(262144) == 96,
+                "native Flash-Next profile");
+        for (auto ctx : {524288u, 1048576u}) {
+            require(tokspur::flash_next_yarn(ctx) && tokspur::flash_next_worker_gib(ctx) == (ctx == 524288 ? 104u : 116u),
+                    "Flash-Next YaRN worker budget");
+            require(value(layout.describe(ctx), "kv_bf16_bytes") == uint64_t(ctx)*24576, "Flash-Next long KV accounting");
+        }
+        require(!tokspur::is_supported_context_length(1048577u), "oversized context length accepted");
         require(!tokspur::is_supported_context_length(16384u), "unsupported context length accepted");
         std::cout << "Model geometry checks passed: " << checks << '\n';
     } catch (const std::exception& error) {

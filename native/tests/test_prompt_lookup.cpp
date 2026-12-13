@@ -1,4 +1,5 @@
 #include "tokspur/prompt_lookup.hpp"
+#include "tokspur/agent_lookup.hpp"
 #include "tokspur/gguf.hpp"
 
 #include <algorithm>
@@ -236,6 +237,24 @@ bool proposes(const LookupProposal& actual, uint64_t source, const Tokens& conti
            std::equal(continuation.begin(), continuation.end(), actual.proposed().begin());
 }
 
+void agent_lookups() {
+    const float logits[]{11.f,12.f,13.f,5.f,4.f,14.f,5.f};
+    const uint32_t banned[]{2,1,0,5};
+    require(agent_plain_token(logits,banned)==3,"plain start did not preserve tie order");
+    const uint32_t stops[]{90,91}, frames[]{92,93,94,95};
+    const std::vector<uint32_t> suffix{7,8,9,11,12,13,14,7,8,9,21,22,93,23,24,25,90};
+    const auto draft=[&](std::vector<uint32_t> output, size_t remaining=128) {
+        const auto d=agent_proposals(suffix,output,stops,frames,remaining);
+        return std::vector<uint32_t>(d.begin(),d.end());
+    };
+    require(draft({8,9}).empty(), "short match used");
+    require(draft({7,8,9}) == std::vector<uint32_t>({21,22}), "last match or frame boundary");
+    require(draft({7,8,9,11}) == std::vector<uint32_t>({12,13,14}), "longest match or width");
+    require(draft({7,8,9},2) == std::vector<uint32_t>({21}), "no room for target token");
+    require(draft({7,8,9},1).empty(), "last token proposed");
+    require(draft({23,24,25}).empty(), "stop token proposed");
+    require(draft({1,2,3}).empty(), "unrelated history used");
+}
 void contract_basics() {
     // Minimum history: two-token match, three-token window.
     Harness minimal(configure(2, 3, 3));
@@ -622,24 +641,29 @@ void capacity_boundaries() {
     static_cast<void>(harness.append(slice(0, 5000)));
     require(harness.lookup().charged_bytes() == prompt_lookup_bytes(config), "capacity exercise allocated memory");
 
-    // 128K opt-in maximum_history_tokens retains >64K tokens without eviction, then evicts past 131072.
-    const LookupConfig config128k = configure(16, 7, maximum_history_tokens);
-    PromptLookup lookup128k(config128k);
-    Tokens chunk128k(131072);
-    for (size_t i = 0; i < chunk128k.size(); ++i) chunk128k[i] = uint32_t(i % 977);
-    lookup128k.append(1, 0, chunk128k);
-    require(lookup128k.retained_tokens() == 131072 && lookup128k.retained_begin() == 0 &&
-                lookup128k.ledger().evicted_grams == 0,
-            "128K capacity without eviction");
-    lookup128k.append(1, 131072, Tokens{42});
-    require(lookup128k.retained_tokens() == 131072 && lookup128k.retained_begin() == 1 &&
-                lookup128k.ledger().evicted_grams == 1,
-            "128K first eviction");
+    // Keep the original 128K boundary and cover every extended context
+    // with the same memory limit as the native worker.
+    for (uint32_t size : {131072u,262144u,524288u,maximum_history_tokens}) {
+        auto extended=configure(16,7,size);
+        if (size==maximum_history_tokens)
+            rejected([&] { static_cast<void>(PromptLookup(extended)); });
+        extended.memory_budget_bytes=(size>131072 ? 32ull : 8ull)<<20;
+        PromptLookup lookup(extended);
+        Tokens chunk(size);
+        for (size_t i=0;i<chunk.size();++i) chunk[i]=uint32_t(i%977);
+        lookup.append(1,0,chunk);
+        require(lookup.retained_tokens()==size && lookup.retained_begin()==0 &&
+                lookup.ledger().evicted_grams==0,"extended capacity without eviction");
+        lookup.append(1,size,Tokens{42});
+        require(lookup.retained_tokens()==size && lookup.retained_begin()==1 &&
+                lookup.ledger().evicted_grams==1,"extended first eviction");
+    }
 }
 } // namespace
 
 int main() {
     try {
+        agent_lookups();
         contract_basics();
         selection_rule();
         collisions();

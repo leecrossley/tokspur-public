@@ -15,7 +15,16 @@ from drafter import gguf
 QWEN_ORDINARY_VOCAB = 248_044
 QWEN_CONTROL_END = 248_076
 PRESETS = frozenset(
-    {"control32k", "qwen4-32k", "qwen4-98k", "cjk48k", "cjk64k", "cjk80k"}
+    {
+        "control32k",
+        "qwen4-32k",
+        "qwen4-98k",
+        "fr48k",
+        "fr48k-prompt",
+        "cjk48k",
+        "cjk64k",
+        "cjk80k",
+    }
 )
 
 
@@ -180,6 +189,15 @@ def resolve_vocab_gather(
             )
         if value == "control32k":
             return parse_vocab_gather("0-32734,248044-248076", vocabulary)
+        if value in {"fr48k", "fr48k-prompt"}:
+            # Fitting/parity utilities resolve the immutable base only.
+            table = (
+                Path(__file__).resolve().parents[1] / "native/include/tokspur/fr48k.inc"
+            )
+            return parse_vocab_gather(
+                "".join(json.loads(s) for s in table.read_text().splitlines()),
+                vocabulary,
+            )
         if value == "qwen4-98k":
             return parse_vocab_gather("0-98270,248044-248076", vocabulary)
         if value == "qwen4-32k":

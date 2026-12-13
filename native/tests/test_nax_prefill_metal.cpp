@@ -397,10 +397,10 @@ void test_qwen4_q8_verify(const char* metallib) {
     }
 
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
-    // Verify 0-ULP bitwise identity between 512-token grouped_raw_q4_k_gate_up_fma + grouped_raw_q4_k_down_fma
-    // and 64 x 8-token raw_moe_q4k_direct_m8 (verify_raw_q4_k_gate_up + verify_raw_q4_k_rows) on Qwen4 MoE dimensions.
-    {
-        constexpr uint32_t tokens = 512u, channels = 2048u, hidden = 512u, experts = 32u, selected = 8u;
+    // Check gate/up and down bit for bit against raw_moe_q4k_direct_m8.
+    // Uneven expert counts exercise both partial tiles and the last route task.
+    for (const uint32_t tokens : {17u, 131u, 512u}) {
+        constexpr uint32_t channels = 2048u, hidden = 512u, experts = 32u, selected = 8u;
         MetalGraph g(metallib, 1ull << 30);
         g.configure_prefill_dense_f32(true);
         g.configure_prefill_grouped_f32(true);

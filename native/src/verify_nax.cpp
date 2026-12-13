@@ -1,4 +1,5 @@
 #include "tokspur/verify_nax.hpp"
+#include "tokspur/context_length.hpp"
 #include "tokspur/gdn_chunk.hpp"
 #include "tokspur/gdn_core_tile.hpp"
 #include "tokspur/gguf.hpp"
@@ -928,11 +929,17 @@ uint64_t verify_nax_recurrent_layer_dispatches(const MetalGraph& g, const Recurr
 
 bool verify_nax_qsa_batch_supported(QsaShape a) {
 #if defined(TOKSPUR_PRIVATE_QSA_PREFILL) && defined(TOKSPUR_PRIVATE_GDN_CHUNK)
+    // Flash-Next verifies up to 16 rows. Its selection scratch is sized from
+    // capacity, and G12 now scans the whole history in bounded windows.
+    const bool long_flash = extended_context(a.capacity) && a.channels == 2560 && a.query_heads == 24 &&
+        a.kv_heads == 2 && a.head_width == 256 && a.index_heads == 4 && a.index_width == 128 &&
+        a.token_budget == 2048 && a.rotary_width == 64;
+    const uint32_t max_blocks = long_flash ? maximum_qsa_blocks : 32768u;
     return a.compression == 4 && a.query_heads && a.query_heads <= 24 && a.kv_heads && a.kv_heads <= 24 &&
         a.head_width && a.head_width <= 256 && a.index_heads && a.index_heads <= 8 &&
         a.index_width && a.index_width <= 256 && a.rotary_width && a.rotary_width % 2 == 0 &&
         a.rotary_width <= std::min(a.head_width, a.index_width) &&
-        qsa_block_capacity(a) <= 32768 && qsa_block_budget(a) && qsa_block_budget(a) <= 512;
+        qsa_block_capacity(a) <= max_blocks && qsa_block_budget(a) && qsa_block_budget(a) <= 512;
 #else
     (void)a;
     return false;
@@ -973,7 +980,7 @@ uint64_t verify_nax_attention_layer_dispatches(const MetalGraph& g, const Attent
         }
     } else {
         for (uint32_t t = 0; t < steps; ++t) {
-            per_step += (qsa_dispatches(a, base_prefix + t) - 8ull);
+            per_step += (qsa_dispatches(a, base_prefix + t) - 8ull - a.compact_kv);
         }
     }
     const uint64_t chronological_tiles = (steps + qsa_verify_rows_capacity - 1) / qsa_verify_rows_capacity;
@@ -994,7 +1001,7 @@ uint64_t verify_nax_attention_layer_dispatches(const MetalGraph& g, const Attent
     const uint64_t gate_mul = fuse_qsa_gate ? 0ull : 1ull;
     const uint64_t out_proj = verify_nax_projection_dispatches(g, weights.attention.output, q, c, steps);
     return verify_nax_residual_read_dispatches(g, weights.attention_read, shape.residual, steps) +
-        qkv_proj + per_step + sparse_core + gate_mul + out_proj +
+        qkv_proj + per_step + a.compact_kv + sparse_core + gate_mul + out_proj +
         verify_nax_residual_write_read_dispatches(g, weights.ffn_read, shape.residual, steps) +
         verify_nax_moe_dispatches(g, weights.ffn, shape.moe, steps) +
         verify_nax_residual_write_dispatches(g, shape.residual, steps);

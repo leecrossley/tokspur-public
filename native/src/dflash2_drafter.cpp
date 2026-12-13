@@ -1,6 +1,7 @@
 // DFlash2VerifyBudget adapts runtime/model/VerifyBudget.cpp from incoai/splash 1.4.0,
 // commit 1482f6bbc2abf12375332725302019594150b6cb, under Apache-2.0.
 // Tokspur supplies the graph, sampling and worker integration. See NOTICE and native/third_party/splash/.
+#include "tokspur/context_length.hpp"
 #include "tokspur/dflash2_drafter.hpp"
 #include "tokspur/dflash2_checkpoint.hpp"
 #include "tokspur/ane_drafter.hpp"
@@ -427,7 +428,7 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
         require(uint32_t(ane_mode) <= 2u, "unsupported DFlash2 ANE mode");
         require(tap_dtype == DFlash2TapDtype::fp32 || precision == DFlash2Precision::q8_0,
             "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
-        require(max_context_ == 8192 || max_context_ == 32768 || max_context_ == 65536 || max_context_ == 131072, "unsupported DFlash2 context limit");
+        require(is_supported_context_length(max_context_), "unsupported DFlash2 context limit");
         require(borrowed_output_weight_.bytes > 0, "DFlash2 requires borrowed target output weight");
         require(bool(embed_token), "DFlash2 requires target embedding callback");
         const auto cfg_text = read_small_text_file(directory / "config.json", 1024 * 1024);
@@ -1118,7 +1119,10 @@ void DFlash2Drafter::release_draft_vocab_gather() {
     active_output_weight_ = borrowed_output_weight_;
     active_output_vocab_ = vocab_size_;
     draft_token_ids_.clear();
-    for (GpuView* view : {&draft_row_token_ids_, &gathered_output_weight_}) {
+    prompt_rows_ = 0;
+    prompt_full_head_ = false;
+    prompt_ids_.clear();
+    for (GpuView* view : {&draft_row_token_ids_, &gathered_output_weight_, &prompt_weight_}) {
         if (!view->owner) continue;
         const auto found = std::find_if(owned_views_.begin(), owned_views_.end(), [&](const GpuView& owned) { return owned.slot == view->slot; });
         if (found != owned_views_.end()) owned_views_.erase(found);
@@ -1142,7 +1146,7 @@ void DFlash2Drafter::configure_draft_vocab_slice(uint32_t slice_vocab) {
     active_output_vocab_ = slice_vocab;
 }
 
-void DFlash2Drafter::configure_draft_vocab_gather(std::span<const uint32_t> token_ids) {
+void DFlash2Drafter::configure_draft_vocab_gather(std::span<const uint32_t> token_ids, bool prompt_delta) {
     require(token_ids.size() >= 256u && token_ids.size() < vocab_size_ && (token_ids.size() % 32u) == 0u,
         "DFlash2 gathered draft vocabulary must hold a multiple of 32 token IDs in [256, vocab_size)");
     for (size_t i = 0; i < token_ids.size(); ++i)
@@ -1156,10 +1160,45 @@ void DFlash2Drafter::configure_draft_vocab_gather(std::span<const uint32_t> toke
         return view;
     };
     gathered_output_weight_ = track(gpu_.gather_draft_output_slice(borrowed_output_weight_, token_ids, hidden_size_));
-    draft_row_token_ids_ = track(gpu_.upload(std::as_bytes(token_ids), "dflash2.draft_row_token_ids", /*immutable=*/true));
+    if (prompt_delta) {
+        require(token_ids.size() == 49152 && gpu_.prefill_weight_layout(borrowed_output_weight_) == PrefillWeightLayout::gguf,
+            "prompt vocabulary requires a 49152-row base and a GGUF output projection");
+        prompt_weight_ = track(gpu_.zeros(uint64_t(4096) * (hidden_size_ / 32u) * 34u, "dflash2.prompt_delta"));
+        draft_row_token_ids_ = track(gpu_.zeros((token_ids.size() + 4096) * 4, "dflash2.draft_row_token_ids"));
+        gpu_.write_bytes(draft_row_token_ids_, 0, std::as_bytes(token_ids));
+        prompt_full_head_ = true;
+    } else {
+        draft_row_token_ids_ = track(gpu_.upload(std::as_bytes(token_ids), "dflash2.draft_row_token_ids", /*immutable=*/true));
+    }
     draft_token_ids_.assign(token_ids.begin(), token_ids.end());
     active_output_weight_ = gathered_output_weight_;
     active_output_vocab_ = uint32_t(token_ids.size());
+}
+
+void DFlash2Drafter::refresh_prompt_vocab(std::span<const uint32_t> context) {
+    require(prompt_weight_.owner, "prompt vocabulary is disabled");
+    prompt_rows_ = 0;
+    prompt_full_head_ = true;
+    if (context.empty()) return;
+    std::vector<uint8_t> seen(vocab_size_, 0);
+    for (const auto id : draft_token_ids_) seen[id] = 1;
+    std::vector<uint32_t> delta;
+    delta.reserve(4096);
+    for (const auto id : context) {
+        require(id < vocab_size_, "invalid prompt token");
+        if (seen[id]) continue;
+        if (delta.size() == 4096) return; // Preserve coverage with the original head.
+        seen[id] = 1;
+        delta.push_back(id);
+    }
+    std::sort(delta.begin(), delta.end());
+    if (!delta.empty() && delta != prompt_ids_) {
+        gpu_.refresh_draft_rows(borrowed_output_weight_, prompt_weight_, delta, hidden_size_);
+        gpu_.write_bytes(draft_row_token_ids_, draft_token_ids_.size() * 4, std::as_bytes(std::span(delta)));
+    }
+    prompt_ids_ = std::move(delta);
+    prompt_rows_ = uint32_t(prompt_ids_.size());
+    prompt_full_head_ = false;
 }
 
 void DFlash2Drafter::dense_proj(GpuView matrix, GpuRowsF32 in, GpuRowsF32 out, bool swiglu) {
@@ -1619,13 +1658,25 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
     const uint64_t sel_bytes = max_pos * (16ull * 8ull + 256ull * 4ull);
     const uint64_t hid_stride = uint64_t(hidden_size_) * sizeof(float);
 
-    const uint32_t out_vocab = active_output_vocab_;
+    const auto base_vocab = prompt_full_head_ ? vocab_size_ : active_output_vocab_;
+    const uint32_t out_vocab = base_vocab + prompt_rows_;
+    const auto ids = prompt_full_head_ || !draft_row_token_ids_.bytes ? GpuView{} :
+        gpu_.slice(draft_row_token_ids_, 0, uint64_t(out_vocab) * 4);
     const auto final_slice_k = gpu_.slice(draft_final_, hid_stride, uint64_t(k) * hid_stride);
     const auto logits_slice_k = gpu_.slice(draft_logits_7_, 0, uint64_t(k) * out_vocab * sizeof(float));
     const auto sel_hid_slice_k = gpu_.slice(draft_selector_hidden_7_, 0, uint64_t(k) * selector_rank_ * sizeof(float));
     const auto sel_out_slice = gpu_.slice(draft_selector_out_, 0, sel_bytes);
     const GpuRowsF32 final_rows_k{final_slice_k, k, hidden_size_, hid_stride};
-    const GpuRowsF32 logits_rows_k{logits_slice_k, k, out_vocab, uint64_t(out_vocab) * sizeof(float)};
+    // The two projections share one row stride. The original top-16 selector
+    // reads the exact logical width, so padding can never become a candidate.
+    const auto stride = uint64_t(out_vocab) * sizeof(float);
+    const auto delta_out = prompt_rows_ ? gpu_.slice(logits_slice_k, uint64_t(base_vocab) * 4,
+        logits_slice_k.bytes - uint64_t(base_vocab) * 4) : GpuView{};
+    const auto project = [&] {
+        gpu_.dflash2_dense_q8(prompt_full_head_ ? borrowed_output_weight_ : active_output_weight_,
+            final_rows_k, {logits_slice_k, k, base_vocab, stride}, false);
+        if (prompt_rows_) gpu_.dflash2_dense_q8(prompt_weight_, final_rows_k, {delta_out, k, prompt_rows_, stride}, false);
+    };
     const GpuRowsF32 sel_hid_rows_k{sel_hid_slice_k, k, selector_rank_, uint64_t(selector_rank_) * sizeof(float)};
 
     struct ScopeGuard {
@@ -1719,10 +1770,10 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
         ScopeGuard guard{gpu_};
         gpu_.set_dflash2_scope(true);
         try {
-            gpu_.dflash2_dense_q8(active_output_weight_, final_rows_k, logits_rows_k, false);
+            project();
             TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dense_q8", "dflash2_output_logits", {k, hidden_size_, out_vocab, 8});
             gpu_.dflash2_select(logits_slice_k, draft_top_ids_, draft_top_vals_, sel_out_slice,
-                sel_hid_slice_k, predecessor_codebook_, successor_codebook_, k, out_vocab, anchor_id, vocab_size_, draft_row_token_ids_);
+                sel_hid_slice_k, predecessor_codebook_, successor_codebook_, k, out_vocab, anchor_id, vocab_size_, ids);
             TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "draft_selector", {k, selector_rank_, out_vocab, 16});
         } catch (...) {
             try { gpu_.abort(); } catch (...) {}
@@ -1788,11 +1839,11 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
                 if (l == 0u && gpu_.qwen4_dflash2_verify()) static_cast<void>(gpu_.commit_partial());
             }
             TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "draft_layers", {block_rows, hidden_size_, intermediate_size_, num_layers_});
-            gpu_.dflash2_dense_q8(active_output_weight_, final_rows_k, logits_rows_k, false);
+            project();
             TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dense_q8", "dflash2_output_logits", {k, hidden_size_, out_vocab, 8});
             dense_proj(selector_proj_, final_rows_k, sel_hid_rows_k, false);
             gpu_.dflash2_select(logits_slice_k, draft_top_ids_, draft_top_vals_, sel_out_slice,
-                sel_hid_slice_k, predecessor_codebook_, successor_codebook_, k, out_vocab, anchor_id, vocab_size_, draft_row_token_ids_);
+                sel_hid_slice_k, predecessor_codebook_, successor_codebook_, k, out_vocab, anchor_id, vocab_size_, ids);
             TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "draft_selector", {k, selector_rank_, out_vocab, 16});
         } catch (...) {
             try { gpu_.abort(); } catch (...) {}
@@ -1835,6 +1886,30 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
 
     auto drawn = dflash2_selector_proposals(host_sel_span, k, vocab_size_, base_position, anchor_id, policy, after_anchor, proposal_schedule_);
     out.proposals = std::move(drawn.proposals);
+    // Offline greedy trace only. Follow the first runner-up through its own
+    // predecessor edges. This is a codebook rerank, not a second forward pass.
+    if (policy.temperature == 0.0 && std::getenv("TOKSPUR_DFLASH2_TREE_TRACE")) {
+        const auto* ids16 = reinterpret_cast<const uint32_t*>(host_sel_span.data());
+        const auto* unary = reinterpret_cast<const float*>(ids16 + max_pos * 16);
+        const auto* edges = unary + max_pos * 16;
+        uint32_t prev = 0;
+        out.trace_depth = std::min(3u, k);
+        for (uint32_t pos = 0; pos < out.trace_depth; ++pos) {
+            float best = -std::numeric_limits<float>::infinity();
+            uint32_t chosen = 0;
+            for (uint32_t i = 0; i < 16; ++i) {
+                const auto id = ids16[pos * 16 + i];
+                if (!pos && id == out.proposals[0].selected) continue;
+                const float score = unary[pos * 16 + i] + edges[(pos * 16 + prev) * 16 + i];
+                if (score > best || (score == best && id < ids16[pos * 16 + chosen])) {
+                    chosen = i;
+                    best = score;
+                }
+            }
+            prev = chosen;
+            out.trace_sibling[pos] = ids16[pos * 16 + chosen];
+        }
+    }
     out.confidences = drawn.confidences;
     SamplingRng trial_rng = std::move(drawn.random_after);
 

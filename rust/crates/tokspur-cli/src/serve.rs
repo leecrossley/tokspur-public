@@ -1,6 +1,7 @@
 //! Foreground serving lifecycle (`tokspur serve`): preflight verification, `SIGINT`/`SIGTERM` handling, RAII child-group escalation (`SIGTERM -> SIGKILL`), non-system descendant `drain_owned`, and `process.json` receipt ownership.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -94,7 +95,9 @@ pub struct ServeOptions {
     pub worker_burst_pacing: bool,
     pub first_output_packet: Option<u32>,
     pub prefill_dense: String,
+    pub prefill_dense_explicit: bool,
     pub prefill_grouped: String,
+    pub prefill_grouped_explicit: bool,
     pub known_token_capacity: u32,
     pub context_length: u32,
     pub native_memory_gib: Option<u32>,
@@ -161,6 +164,9 @@ pub struct ServeOptions {
     /// `None` until given; the default policy is `DEFAULT_CHECKPOINT_POLICY`.
     pub checkpoint_policy: Option<String>,
     pub overlap_prefill: bool,
+    pub agents: Option<u32>,
+    pub agent_batch: Option<String>,
+    pub kv_mode: Option<String>,
     pub timeouts: DrainTimeouts,
 }
 
@@ -179,7 +185,9 @@ impl Default for ServeOptions {
             worker_burst_pacing: false,
             first_output_packet: None,
             prefill_dense: "f32-staged".to_owned(),
+            prefill_dense_explicit: false,
             prefill_grouped: "f32".to_owned(),
+            prefill_grouped_explicit: false,
             known_token_capacity: 2048,
             context_length: 65_536,
             native_memory_gib: None,
@@ -243,6 +251,9 @@ impl Default for ServeOptions {
             checkpoint_floor_gib: None,
             checkpoint_policy: None,
             overlap_prefill: false,
+            agents: None,
+            agent_batch: None,
+            kv_mode: None,
             timeouts: DrainTimeouts::default(),
         }
     }
@@ -267,7 +278,9 @@ impl fmt::Debug for ServeOptions {
             .field("worker_burst_pacing", &self.worker_burst_pacing)
             .field("first_output_packet", &self.first_output_packet)
             .field("prefill_dense", &self.prefill_dense)
+            .field("prefill_dense_explicit", &self.prefill_dense_explicit)
             .field("prefill_grouped", &self.prefill_grouped)
+            .field("prefill_grouped_explicit", &self.prefill_grouped_explicit)
             .field("known_token_capacity", &self.known_token_capacity)
             .field("context_length", &self.context_length)
             .field("native_memory_gib", &self.native_memory_gib)
@@ -342,6 +355,9 @@ impl fmt::Debug for ServeOptions {
             .field("checkpoint_floor_gib", &self.checkpoint_floor_gib)
             .field("checkpoint_policy", &self.checkpoint_policy)
             .field("overlap_prefill", &self.overlap_prefill)
+            .field("agents", &self.agents)
+            .field("agent_batch", &self.agent_batch)
+            .field("kv_mode", &self.kv_mode)
             .field("timeouts", &self.timeouts)
             .finish()
     }
@@ -351,6 +367,7 @@ impl fmt::Debug for ServeOptions {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SpeculativeAsset<'a> {
     Off,
+    Qwen4Off,
     MtpSidecar(&'a Path),
     Qwen4Mtp(&'a Path),
     Qwen4DFlash2(&'a Path),
@@ -360,7 +377,7 @@ pub enum SpeculativeAsset<'a> {
 impl fmt::Debug for SpeculativeAsset<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Off => formatter.write_str("Off"),
+            Self::Off | Self::Qwen4Off => formatter.write_str("Off"),
             Self::MtpSidecar(_) | Self::Qwen4Mtp(_) => {
                 formatter.write_str("MtpSidecar([redacted])")
             }
@@ -374,7 +391,14 @@ impl fmt::Debug for SpeculativeAsset<'_> {
 pub fn is_valid_dflash2_vocab_gather(value: &str, vocabulary: u32) -> bool {
     if matches!(
         value,
-        "control32k" | "qwen4-32k" | "qwen4-98k" | "cjk48k" | "cjk64k" | "cjk80k"
+        "control32k"
+            | "qwen4-32k"
+            | "qwen4-98k"
+            | "fr48k"
+            | "fr48k-prompt"
+            | "cjk48k"
+            | "cjk64k"
+            | "cjk80k"
     ) {
         return vocabulary > 248_076;
     }
@@ -435,6 +459,284 @@ fn model_cli_prefix(model: crate::layout::ModelProfile) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedPerfEnv {
+    pub agents: u32,
+    pub agents_to_set: Option<&'static str>,
+    pub kv_mode: &'static str,
+    pub kv_mode_to_set: Option<&'static str>,
+    pub agent_batch: &'static str,
+    pub agent_batch_to_set: Option<&'static str>,
+    pub qsa_range: Option<&'static str>,
+}
+
+fn read_aliased_cli_env<F>(
+    primary: &'static str,
+    alias: &'static str,
+    conflict_msg: &'static str,
+    invalid_utf8_msg: &'static str,
+    lookup: &F,
+) -> Result<Option<String>, CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    match (lookup(primary), lookup(alias)) {
+        (Some(p), Some(a)) => {
+            if p != a {
+                return Err(CliError::Validation(conflict_msg.to_owned()));
+            }
+            p.into_string()
+                .map(Some)
+                .map_err(|_| CliError::Validation(invalid_utf8_msg.to_owned()))
+        }
+        (Some(v), None) | (None, Some(v)) => v
+            .into_string()
+            .map(Some)
+            .map_err(|_| CliError::Validation(invalid_utf8_msg.to_owned())),
+        (None, None) => Ok(None),
+    }
+}
+
+pub(crate) fn resolve_perf_env_with<F>(
+    opts: &ServeOptions,
+    model: crate::layout::ModelProfile,
+    lookup: F,
+) -> Result<ResolvedPerfEnv, CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if let Some(cli_agents) = opts.agents
+        && !matches!(cli_agents, 1 | 4 | 8)
+    {
+        return Err(CliError::Validation(format!(
+            "Unsupported agents count: {cli_agents} (expected 1, 4 or 8)"
+        )));
+    }
+    let cli_kv = match opts.kv_mode.as_deref() {
+        None => None,
+        Some("auto") => Some("auto"),
+        Some("off") => Some("off"),
+        Some("verify") => Some("verify"),
+        Some("share") => Some("share"),
+        Some(other) => {
+            return Err(CliError::Validation(format!(
+                "Unsupported kv_mode: {other} (expected auto, off, verify or share)"
+            )));
+        }
+    };
+    let cli_batch = match opts.agent_batch.as_deref() {
+        None => None,
+        Some("off") => Some("off"),
+        Some("on") => Some("on"),
+        Some("lookup") => Some("lookup"),
+        Some(other) => {
+            return Err(CliError::Validation(format!(
+                "Unsupported agent_batch mode: {other} (expected off, on or lookup)"
+            )));
+        }
+    };
+
+    let env_agents = match read_aliased_cli_env(
+        "TOKSPUR_AGENTS",
+        "TOKSPUR_PERF_AGENTS",
+        "conflicting TOKSPUR_AGENTS and TOKSPUR_PERF_AGENTS",
+        "TOKSPUR_AGENTS requires 1, 4 or 8",
+        &lookup,
+    )?
+    .as_deref()
+    {
+        None => None,
+        Some("1") => Some(1u32),
+        Some("4") => Some(4u32),
+        Some("8") => Some(8u32),
+        Some(_) => {
+            return Err(CliError::Validation(
+                "TOKSPUR_AGENTS requires 1, 4 or 8".to_owned(),
+            ));
+        }
+    };
+
+    let env_kv = match read_aliased_cli_env(
+        "TOKSPUR_KV_MODE",
+        "TOKSPUR_PERF_KV",
+        "conflicting TOKSPUR_KV_MODE and TOKSPUR_PERF_KV",
+        "TOKSPUR_KV_MODE requires auto, off, verify or share",
+        &lookup,
+    )?
+    .as_deref()
+    {
+        None => None,
+        Some("auto") => Some("auto"),
+        Some("off") => Some("off"),
+        Some("verify") => Some("verify"),
+        Some("share") => Some("share"),
+        Some(_) => {
+            return Err(CliError::Validation(
+                "TOKSPUR_KV_MODE requires auto, off, verify or share".to_owned(),
+            ));
+        }
+    };
+
+    let env_batch = match read_aliased_cli_env(
+        "TOKSPUR_AGENT_BATCH",
+        "TOKSPUR_PERF_BATCH",
+        "conflicting TOKSPUR_AGENT_BATCH and TOKSPUR_PERF_BATCH",
+        "TOKSPUR_AGENT_BATCH requires off, on, 0, 1 or lookup",
+        &lookup,
+    )?
+    .as_deref()
+    {
+        None => None,
+        Some("0") => Some(("off", "0")),
+        Some("off") => Some(("off", "off")),
+        Some("1") => Some(("on", "1")),
+        Some("on") => Some(("on", "on")),
+        Some("lookup") => Some(("lookup", "lookup")),
+        Some(_) => {
+            return Err(CliError::Validation(
+                "TOKSPUR_AGENT_BATCH requires off, on, 0, 1 or lookup".to_owned(),
+            ));
+        }
+    };
+
+    let qsa_range = match read_aliased_cli_env(
+        "TOKSPUR_QSA_RANGE",
+        "TOKSPUR_PERF_QSA_RANGE",
+        "conflicting TOKSPUR_QSA_RANGE and TOKSPUR_PERF_QSA_RANGE",
+        "TOKSPUR_QSA_RANGE requires 0, 1 or 2",
+        &lookup,
+    )?
+    .as_deref()
+    {
+        None => None,
+        Some("0") => Some("0"),
+        Some("1") => Some("1"),
+        Some("2") => Some("2"),
+        Some(_) => {
+            return Err(CliError::Validation(
+                "TOKSPUR_QSA_RANGE requires 0, 1 or 2".to_owned(),
+            ));
+        }
+    };
+
+    if let (Some(c), Some(e)) = (opts.agents, env_agents)
+        && c != e
+    {
+        return Err(CliError::Validation(
+            "conflicting --agents and TOKSPUR_AGENTS".to_owned(),
+        ));
+    }
+    let agents = opts.agents.or(env_agents).unwrap_or(1);
+    let agents_to_set = if opts.agents.is_some() || env_agents.is_some() {
+        Some(match agents {
+            1 => "1",
+            4 => "4",
+            _ => "8",
+        })
+    } else {
+        None
+    };
+
+    if let (Some(c), Some(e)) = (cli_kv, env_kv)
+        && c != e
+    {
+        return Err(CliError::Validation(
+            "conflicting --kv-mode and TOKSPUR_KV_MODE".to_owned(),
+        ));
+    }
+    let (kv_mode, kv_mode_to_set) = if let Some(c) = cli_kv {
+        (c, Some(c))
+    } else if let Some(e) = env_kv {
+        (e, Some(e))
+    } else if opts.agents.is_some_and(|n| n > 1) {
+        ("share", Some("share"))
+    } else {
+        ("auto", None)
+    };
+
+    if let (Some(c), Some((e_norm, _))) = (cli_batch, env_batch)
+        && c != e_norm
+    {
+        return Err(CliError::Validation(
+            "conflicting --agent-batch and TOKSPUR_AGENT_BATCH".to_owned(),
+        ));
+    }
+    let (agent_batch, agent_batch_to_set) = match (cli_batch, env_batch) {
+        (Some("off"), _) => ("off", Some("off")),
+        (Some("on"), _) => ("on", Some("1")),
+        (Some("lookup"), _) => ("lookup", Some("lookup")),
+        (None, Some((norm, wire))) => (norm, Some(wire)),
+        _ => ("off", None),
+    };
+
+    let shared_prefix = opts.shared_prefix_cache.unwrap_or(true);
+    let lane_parking = opts.parked_lanes_mib > 0;
+    let ssd_enabled = opts.checkpoint_cap_gib.unwrap_or(0.0) > 0.0;
+
+    if kv_mode == "verify"
+        && (!lane_parking
+            || opts.drafter == "off"
+            || (model != crate::layout::ModelProfile::Qwen4 && opts.drafter != "dflash2"))
+    {
+        return Err(CliError::Validation(
+            "transient verification requires parked Qwen4 or DFlash2 conversations".to_owned(),
+        ));
+    }
+    if kv_mode == "share"
+        && (opts.drafter != "dflash2" || !shared_prefix || !lane_parking || ssd_enabled)
+    {
+        return Err(CliError::Validation(
+            "shared KV requires --drafter dflash2, shared prefix cache and parked lanes without SSD checkpoints".to_owned(),
+        ));
+    }
+    if agents > 1
+        && (kv_mode != "share"
+            || opts.drafter != "dflash2"
+            || !shared_prefix
+            || !lane_parking
+            || ssd_enabled)
+    {
+        return Err(CliError::Validation(
+            "cooperative agents require --drafter dflash2, KV mode share, shared prefix cache and parked lanes without SSD checkpoints".to_owned(),
+        ));
+    }
+    if agent_batch != "off" && (agents <= 1 || opts.known_token_capacity < 512) {
+        return Err(CliError::Validation(
+            "batched agents require 4 or 8 cooperative agents (--agents 4|8 or TOKSPUR_AGENTS=4|8)"
+                .to_owned(),
+        ));
+    }
+
+    Ok(ResolvedPerfEnv {
+        agents,
+        agents_to_set,
+        kv_mode,
+        kv_mode_to_set,
+        agent_batch,
+        agent_batch_to_set,
+        qsa_range,
+    })
+}
+
+pub(crate) fn apply_perf_env(perf: &ResolvedPerfEnv, env: &mut BTreeMap<String, String>) {
+    if let Some(v) = perf.agents_to_set {
+        env.remove("TOKSPUR_PERF_AGENTS");
+        env.insert("TOKSPUR_AGENTS".to_owned(), v.to_owned());
+    }
+    if let Some(v) = perf.kv_mode_to_set {
+        env.remove("TOKSPUR_PERF_KV");
+        env.insert("TOKSPUR_KV_MODE".to_owned(), v.to_owned());
+    }
+    if let Some(v) = perf.agent_batch_to_set {
+        env.remove("TOKSPUR_PERF_BATCH");
+        env.insert("TOKSPUR_AGENT_BATCH".to_owned(), v.to_owned());
+    }
+    if let Some(v) = perf.qsa_range {
+        env.remove("TOKSPUR_PERF_QSA_RANGE");
+        env.insert("TOKSPUR_QSA_RANGE".to_owned(), v.to_owned());
+    }
+}
+
 /// Validates individual option bounds and cross-flag compatibility before launching `tokspur-server`.
 pub fn validate_serve_options(opts: &ServeOptions) -> Result<(), CliError> {
     validate_serve_options_for_model(opts, crate::layout::ModelProfile::FlashNext)
@@ -445,6 +747,17 @@ pub fn validate_serve_options_for_model(
     opts: &ServeOptions,
     model: crate::layout::ModelProfile,
 ) -> Result<(), CliError> {
+    validate_serve_options_for_model_with_env(opts, model, |k| std::env::var_os(k))
+}
+
+pub(crate) fn validate_serve_options_for_model_with_env<F>(
+    opts: &ServeOptions,
+    model: crate::layout::ModelProfile,
+    env_lookup: F,
+) -> Result<(), CliError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
     if opts.gdn_prefill_only {
         return Err(CliError::Validation(
             "--gdn-prefill-only was removed because its source could not be verified".to_owned(),
@@ -538,9 +851,25 @@ pub fn validate_serve_options_for_model(
             opts.known_token_capacity
         )));
     }
-    if !matches!(opts.context_length, 8_192 | 32_768 | 65_536 | 131_072) {
+    if extended_memory(opts.context_length).is_some() {
+        if opts.drafter == "mtp" {
+            return Err(CliError::Validation(
+                "The MTP sidecar supports up to 131072 tokens. Use DFlash2 for longer prompts."
+                    .to_owned(),
+            ));
+        }
+        if opts.drafter == "off" {
+            return Err(CliError::Validation(
+                "Contexts above 131072 tokens require --drafter dflash2.".to_owned(),
+            ));
+        }
+    }
+    if !matches!(
+        opts.context_length,
+        8_192 | 32_768 | 65_536 | 131_072 | 262_144 | 524_288 | 1_048_576
+    ) {
         return Err(CliError::Validation(format!(
-            "Unsupported context_length: {} (expected 8192, 32768, 65536 or 131072)",
+            "Unsupported context_length: {} (expected 8192, 32768, 65536, 131072, 262144, 524288 or 1048576)",
             opts.context_length
         )));
     }
@@ -712,7 +1041,7 @@ pub fn validate_serve_options_for_model(
     if let Some(ref vg) = opts.dflash2_vocab_gather {
         if !is_valid_dflash2_vocab_gather(vg, 248_320) {
             return Err(CliError::Validation(format!(
-                "Unsupported dflash2_vocab_gather: {vg} (expected control32k, qwen4-32k, qwen4-98k, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
+                "Unsupported dflash2_vocab_gather: {vg} (expected control32k, qwen4-32k, qwen4-98k, fr48k, fr48k-prompt, cjk48k, cjk64k, cjk80k, or ascending IDs/ranges multiple of 32 in 256..248319)"
             )));
         }
         if opts.dflash2_vocab_slice.is_some() {
@@ -877,12 +1206,83 @@ pub fn validate_serve_options_for_model(
                 .to_owned(),
         ));
     }
-    if let Some(mem_gib) = opts.native_memory_gib
-        && !(24..=96).contains(&mem_gib)
-    {
-        return Err(CliError::Validation(format!(
-            "Unsupported native_memory_gib: {mem_gib} (expected 24..96)"
-        )));
+    if model == crate::layout::ModelProfile::FlashNext && opts.context_length == 1_048_576 {
+        if opts.raw_gguf {
+            return Err(CliError::Validation(
+                "Flash-Next at 1048576 tokens requires Planar Pack v3 (--raw-gguf is unsupported)"
+                    .to_owned(),
+            ));
+        }
+        if opts
+            .derived_pack
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains("pack-v2"))
+        {
+            return Err(CliError::Validation(
+                "Flash-Next at 1048576 tokens requires Planar Pack v3".to_owned(),
+            ));
+        }
+        if !opts.qsa_prefill_fused {
+            return Err(CliError::Validation(
+                "Flash-Next at 1048576 tokens requires --qsa-prefill-fused".to_owned(),
+            ));
+        }
+        if opts.q8_tile64_cache == Some(false) {
+            return Err(CliError::Validation(
+                "Flash-Next at 1048576 tokens requires the Q8 Tile64 cache".to_owned(),
+            ));
+        }
+        if opts.prefill_dense != "nax"
+            && (opts.prefill_dense_explicit || opts.prefill_dense != "f32-staged")
+        {
+            return Err(CliError::Validation(
+                "Flash-Next at 1048576 tokens requires --prefill-dense nax".to_owned(),
+            ));
+        }
+        if opts.prefill_grouped != "nax"
+            && (opts.prefill_grouped_explicit || opts.prefill_grouped != "f32")
+        {
+            return Err(CliError::Validation(
+                "Flash-Next at 1048576 tokens requires --prefill-grouped nax".to_owned(),
+            ));
+        }
+        if opts.verify_nax_selection == Some(false) || opts.verify_nax_m8_selection == Some(false) {
+            return Err(CliError::Validation(
+                "Flash-Next at 1048576 tokens requires Metal 4 NAX verification".to_owned(),
+            ));
+        }
+    }
+    validate_worker_budget(opts, model).map_err(CliError::Validation)?;
+    resolve_perf_env_with(opts, model, env_lookup).map(|_| ())
+}
+
+// Enlarging the Flash-Next worker is an explicit, context-specific opt-in.
+// Validate the pair after argument parsing so flag order cannot affect it.
+pub(crate) fn validate_worker_budget(
+    opts: &ServeOptions,
+    model: crate::layout::ModelProfile,
+) -> Result<(), String> {
+    if model == crate::layout::ModelProfile::Qwen4 {
+        if opts
+            .native_memory_gib
+            .is_some_and(|gib| !(24..=96).contains(&gib))
+        {
+            return Err("Qwen4 requires a worker budget between 24 and 96 GiB".to_owned());
+        }
+    } else {
+        let required = match opts.context_length {
+            524_288 => 104,
+            1_048_576 => 116,
+            _ => 96,
+        };
+        if opts.native_memory_gib.unwrap_or(96) != required {
+            return Err(format!(
+                "Flash-Next at {} tokens requires --native-memory-gib {required}",
+                opts.context_length
+            ));
+        }
     }
     Ok(())
 }
@@ -940,13 +1340,25 @@ pub fn build_carrier_flags_with_metal4(
     host_metal4: bool,
 ) -> Result<Vec<String>, CliError> {
     let model_for_asset = match speculative_asset {
-        SpeculativeAsset::Qwen4Mtp(_) | SpeculativeAsset::Qwen4DFlash2(_) => {
-            crate::layout::ModelProfile::Qwen4
-        }
+        SpeculativeAsset::Qwen4Off
+        | SpeculativeAsset::Qwen4Mtp(_)
+        | SpeculativeAsset::Qwen4DFlash2(_) => crate::layout::ModelProfile::Qwen4,
         _ => crate::layout::ModelProfile::FlashNext,
     };
     validate_serve_options_for_model(opts, model_for_asset)?;
-    if opts.drafter == "off" && speculative_asset == SpeculativeAsset::Off {
+    let flash_1m = model_for_asset == crate::layout::ModelProfile::FlashNext
+        && opts.context_length == 1_048_576;
+    if flash_1m && !host_metal4 {
+        return Err(CliError::Validation(
+            "Flash-Next at 1048576 tokens requires Metal 4 NAX".to_owned(),
+        ));
+    }
+    if opts.drafter == "off"
+        && matches!(
+            speculative_asset,
+            SpeculativeAsset::Off | SpeculativeAsset::Qwen4Off
+        )
+    {
         let mut flags = vec![
             "--context-length".to_owned(),
             opts.context_length.to_string(),
@@ -985,6 +1397,7 @@ pub fn build_carrier_flags_with_metal4(
         if opts.repetition_guard {
             flags.extend(["--repetition-guard".to_owned(), "on".to_owned()]);
         }
+        checkpoint_flags(opts, state_dir, &mut flags)?;
         return Ok(flags);
     }
     if matches!(
@@ -1209,6 +1622,7 @@ pub fn build_carrier_flags_with_metal4(
         if opts.repetition_guard {
             flags.extend(["--repetition-guard".to_owned(), "on".to_owned()]);
         }
+        checkpoint_flags(opts, state_dir, &mut flags)?;
         return Ok(flags);
     }
     let speculative_flags: Vec<String> = match (opts.drafter.as_str(), speculative_asset) {
@@ -1281,8 +1695,29 @@ pub fn build_carrier_flags_with_metal4(
         }
     };
 
-    let staged_carrier = if matches!(opts.prefill_dense.as_str(), "f32-staged" | "nax")
-        && matches!(opts.prefill_grouped.as_str(), "f32" | "auto" | "nax")
+    let effective_prefill_dense = if flash_1m {
+        "nax"
+    } else {
+        opts.prefill_dense.as_str()
+    };
+    let effective_prefill_grouped = if flash_1m {
+        "nax"
+    } else {
+        opts.prefill_grouped.as_str()
+    };
+    let effective_verify_nax = flash_1m || opts.verify_nax || opts.verify_nax_m8;
+    let effective_verify_nax_m8 = flash_1m || opts.verify_nax_m8;
+    let effective_qsa_prefill_fused = flash_1m || opts.qsa_prefill_fused;
+    let effective_q8_tile64_cache = if flash_1m {
+        // Flash-Next enables Q8 Tile64 cache by default in `target.cpp` when omitted; passing
+        // `--native-q8-tile64-cache` on Flash-Next argv is rejected by `target.cpp`.
+        None
+    } else {
+        opts.q8_tile64_cache
+    };
+
+    let staged_carrier = if matches!(effective_prefill_dense, "f32-staged" | "nax")
+        && matches!(effective_prefill_grouped, "f32" | "auto" | "nax")
     {
         "on"
     } else {
@@ -1331,7 +1766,7 @@ pub fn build_carrier_flags_with_metal4(
         flags.push("on".to_owned());
     }
     for (flag, enabled) in [
-        ("--native-q8-tile64-cache", opts.q8_tile64_cache),
+        ("--native-q8-tile64-cache", effective_q8_tile64_cache),
         ("--native-host-logit-views", opts.host_logit_views),
         ("--native-logit-topk", opts.logit_topk),
         ("--native-ple-async-gather", opts.ple_async_gather),
@@ -1388,13 +1823,13 @@ pub fn build_carrier_flags_with_metal4(
     } else if opts.mtp_draft_slice_selection == Some(false) {
         flags.extend(["--native-mtp-draft-slice".to_owned(), "off".to_owned()]);
     }
-    if opts.verify_nax || opts.verify_nax_m8 {
+    if effective_verify_nax {
         flags.push("--native-verify-nax".to_owned());
         flags.push("on".to_owned());
     } else if opts.verify_nax_selection == Some(false) {
         flags.extend(["--native-verify-nax".to_owned(), "off".to_owned()]);
     }
-    if opts.verify_nax_m8 {
+    if effective_verify_nax_m8 {
         flags.push("--native-verify-nax-m8".to_owned());
         flags.push("on".to_owned());
     } else if opts.verify_nax_m8_selection == Some(false) {
@@ -1403,9 +1838,9 @@ pub fn build_carrier_flags_with_metal4(
     flags.extend(
         [
             "--native-prefill-dense",
-            opts.prefill_dense.as_str(),
+            effective_prefill_dense,
             "--native-prefill-grouped",
-            opts.prefill_grouped.as_str(),
+            effective_prefill_grouped,
             "--native-prefill-hc-rows",
             staged_carrier,
             "--native-prefill-router-window",
@@ -1442,7 +1877,7 @@ pub fn build_carrier_flags_with_metal4(
         flags.push("--native-prefill-swizzle".to_owned());
         flags.push("on".to_owned());
     }
-    if opts.qsa_prefill_fused {
+    if effective_qsa_prefill_fused {
         flags.push("--native-qsa-prefill-fused".to_owned());
         flags.push("on".to_owned());
     }
@@ -1504,35 +1939,7 @@ pub fn build_carrier_flags_with_metal4(
         flags.push("--repetition-guard".to_owned());
         flags.push("on".to_owned());
     }
-    let effective_checkpoint_cap = opts.checkpoint_cap_gib.unwrap_or(0.0);
-    if effective_checkpoint_cap > 0.0 {
-        let resolved_ckpt_dir = resolve_checkpoint_dir(opts.checkpoint_dir.as_deref(), state_dir)?;
-        if opts.checkpoint_dir.is_some() {
-            crate::layout::ensure_no_symlink_components(
-                &resolved_ckpt_dir,
-                "checkpoint directory",
-            )?;
-        }
-        let ckpt_dir_str = resolved_ckpt_dir.to_str().ok_or_else(|| {
-            CliError::Validation("checkpoint directory path is not valid UTF-8".to_owned())
-        })?;
-        flags.extend([
-            "--checkpoint-ssd".to_owned(),
-            "on".to_owned(),
-            "--checkpoint-cap-gib".to_owned(),
-            effective_checkpoint_cap.to_string(),
-            "--checkpoint-floor-gib".to_owned(),
-            opts.checkpoint_floor_gib
-                .unwrap_or(DEFAULT_CHECKPOINT_FLOOR_GIB)
-                .to_string(),
-            "--checkpoint-dir".to_owned(),
-            ckpt_dir_str.to_owned(),
-            "--checkpoint-policy".to_owned(),
-            opts.checkpoint_policy
-                .clone()
-                .unwrap_or_else(|| DEFAULT_CHECKPOINT_POLICY.to_owned()),
-        ]);
-    }
+    checkpoint_flags(opts, state_dir, &mut flags)?;
     if opts.overlap_prefill {
         flags.push("--overlap-prefill".to_owned());
         flags.push("on".to_owned());
@@ -2027,22 +2434,72 @@ pub(crate) fn check_serve_host_memory(
     }
 }
 
+// Profiles must opt in explicitly. A temporary allocation alone cannot
+// authorize writing a persistent prefix. An explicit CLI cap, including zero,
+// overrides the profile before directory and option validation.
+fn profile_checkpoint_cap(profile: &Json) -> Result<Option<f64>, CliError> {
+    if profile.find("persistent_cache").ok().flatten() != Some(&Json::Bool(true)) {
+        return Ok(None);
+    }
+    let cap = profile
+        .find("temporary_ssd_cache_gib")
+        .ok()
+        .flatten()
+        .and_then(|j| j.unsigned_integer().ok())
+        .filter(|n| (1..=32).contains(n))
+        .ok_or_else(|| {
+            CliError::Validation(
+                "persistent_cache requires temporary_ssd_cache_gib in 1..32".into(),
+            )
+        })?;
+    Ok(Some(cap as f64))
+}
+
+#[test]
+fn persistent_profiles_require_an_explicit_budget() {
+    let mut profile = Json::new_object([
+        ("temporary_ssd_cache_gib", Json::integer(2)),
+        ("persistent_cache", Json::Bool(false)),
+    ]);
+    assert_eq!(profile_checkpoint_cap(&profile).unwrap(), None);
+    profile = Json::new_object([
+        ("temporary_ssd_cache_gib", Json::integer(2)),
+        ("persistent_cache", Json::Bool(true)),
+    ]);
+    assert_eq!(profile_checkpoint_cap(&profile).unwrap(), Some(2.0));
+    let invalid = Json::new_object([("persistent_cache", Json::Bool(true))]);
+    assert!(profile_checkpoint_cap(&invalid).is_err());
+}
+
 /// Runs `tokspur serve [dir] [options]` and returns the process exit code (`0` on `SIGINT`/`SIGTERM` drain, otherwise the child's exit code).
 pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i32, CliError> {
-    {
-        let mut flag_probe = opts.clone();
-        if flag_probe.drafter == "dflash2" && flag_probe.dflash2_dir.is_none() {
-            flag_probe.dflash2_dir = Some(PathBuf::from("/__deferred_dflash2__"));
-        }
-        validate_serve_options_for_model(&flag_probe, layout.model())?;
-    }
-
     let tokspur_base = layout.tokspur_base()?;
     let total_mem = effective_host_memsize_bytes().map_err(|source| CliError::Io {
         context: "cannot query hw.memsize".to_owned(),
         source,
     })?;
     let hw_profile = read_json_file(&layout.hardware_profile_path_for_ram(total_mem))?;
+    let mut resolved = opts.clone();
+    if resolved.checkpoint_cap_gib.is_none() {
+        resolved.checkpoint_cap_gib = profile_checkpoint_cap(&hw_profile)?;
+    }
+    let opts = &resolved;
+    {
+        let mut flag_probe = opts.clone();
+        if flag_probe.drafter == "dflash2" && flag_probe.dflash2_dir.is_none() {
+            flag_probe.dflash2_dir = Some(PathBuf::from("/__deferred_dflash2__"));
+        }
+        validate_serve_options_for_model(&flag_probe, layout.model())?;
+        if layout.model() == crate::layout::ModelProfile::FlashNext
+            && flag_probe.context_length == 1_048_576
+            && !tokspur_sys::host::host_supports_metal4()
+        {
+            return Err(CliError::Validation(
+                "Flash-Next at 1048576 tokens requires Metal 4 NAX".to_owned(),
+            ));
+        }
+    }
+
     let required_gib = hw_profile
         .find("hardware")
         .ok()
@@ -2256,6 +2713,17 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         )));
     }
 
+    // Only Qwen4 selects a default budget from the requested long context.
+    if layout.model() == crate::layout::ModelProfile::Qwen4
+        && let Some((host, worker)) = extended_memory(effective_opts.context_length)
+        && (total_mem < u64::from(host) * (1u64 << 30)
+            || *effective_opts.native_memory_gib.get_or_insert(worker) < worker)
+    {
+        return Err(CliError::Validation(format!(
+            "Qwen4 {} context requires {host} GiB host memory and {worker} GiB worker memory",
+            effective_opts.context_length
+        )));
+    }
     if effective_opts.native_memory_gib.is_none()
         && layout.model() == crate::layout::ModelProfile::Qwen4
         && let Some(profile_native_gib) = hw_profile
@@ -2267,6 +2735,15 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
     {
         effective_opts.native_memory_gib = Some(profile_native_gib);
     }
+    if layout.model() == crate::layout::ModelProfile::Qwen4
+        && effective_opts.context_length > 65536
+        && (total_mem < 48 * (1u64 << 30)
+            || effective_opts.native_memory_gib.is_none_or(|g| g < 36))
+    {
+        return Err(CliError::Validation(
+            "Qwen4 131072 context requires 48 GiB host memory and 36 GiB worker memory".to_owned(),
+        ));
+    }
     if effective_opts.q8_tile64_cache.is_none()
         && layout.model() == crate::layout::ModelProfile::Qwen4
     {
@@ -2275,19 +2752,21 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
             .ok()
             .flatten()
             .and_then(|v| v.boolean().ok());
-        if profile_tile64 == Some(false)
-            || effective_opts.native_memory_gib.is_some_and(|g| g <= 26)
+        if profile_tile64 == Some(false) || effective_opts.native_memory_gib.is_some_and(|g| g < 36)
         {
             effective_opts.q8_tile64_cache = Some(false);
         }
     }
     let opts = &effective_opts;
 
+    let perf_env = resolve_perf_env_with(opts, layout.model(), |k| std::env::var_os(k))?;
+
     // Verify source/build/package provenance and exact launch targets before touching weights.
     let targets = verify_build(layout)?;
 
     // The server reads and checks state/api-key itself, so the key never enters its environment.
-    let env = isolated_environment(&tokspur_base)?;
+    let mut env = isolated_environment(&tokspur_base)?;
+    apply_perf_env(&perf_env, &mut env);
 
     let target_obj = adoption
         .find("target")
@@ -2356,6 +2835,9 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
 
     let (tokenizer, template) = resolve_tokenizer_and_template(&target_dir, &state, &configured);
 
+    let require_v3 = opts.pack_v3
+        || (layout.model() == crate::layout::ModelProfile::FlashNext
+            && opts.context_length == 1_048_576);
     let pack_file = match opts.derived_pack.as_ref() {
         Some(custom) if custom.is_absolute() => custom.clone(),
         Some(custom) => std::env::current_dir()
@@ -2365,8 +2847,19 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
             })?
             .join(custom),
         None => adopted_pack
-            .unwrap_or_else(|| resolve_derived_pack_path(&tokspur_base, opts.pack_v3, true)),
+            .unwrap_or_else(|| resolve_derived_pack_path(&tokspur_base, require_v3, true)),
     };
+    if require_v3
+        && !opts.raw_gguf
+        && pack_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains("pack-v2"))
+    {
+        return Err(CliError::Validation(
+            "Flash-Next at 1048576 tokens requires Planar Pack v3".to_owned(),
+        ));
+    }
     if !opts.raw_gguf && !pack_file.is_file() {
         return Err(CliError::Validation(format!(
             "Lossless derived weight pack not found at {}; run pack construction or pass --raw-gguf to allow raw GGUF fallback",
@@ -2377,7 +2870,11 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
 
     let speculative_path: PathBuf;
     let speculative_asset = if opts.drafter == "off" {
-        SpeculativeAsset::Off
+        if layout.model() == crate::layout::ModelProfile::Qwen4 {
+            SpeculativeAsset::Qwen4Off
+        } else {
+            SpeculativeAsset::Off
+        }
     } else if opts.drafter == "dflash2" {
         let cli_prefix = model_cli_prefix(layout.model());
         let raw_dflash2 = opts.dflash2_dir.as_deref().ok_or_else(|| {
@@ -2546,5 +3043,51 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
         Ok(0)
     } else {
         Ok(exit_status_code(final_status))
+    }
+}
+
+fn checkpoint_flags(
+    opts: &ServeOptions,
+    state_dir: &Path,
+    flags: &mut Vec<String>,
+) -> Result<(), CliError> {
+    let effective_checkpoint_cap = opts.checkpoint_cap_gib.unwrap_or(0.0);
+    if effective_checkpoint_cap > 0.0 {
+        let resolved_ckpt_dir = resolve_checkpoint_dir(opts.checkpoint_dir.as_deref(), state_dir)?;
+        if opts.checkpoint_dir.is_some() {
+            crate::layout::ensure_no_symlink_components(
+                &resolved_ckpt_dir,
+                "checkpoint directory",
+            )?;
+        }
+        let ckpt_dir_str = resolved_ckpt_dir.to_str().ok_or_else(|| {
+            CliError::Validation("checkpoint directory path is not valid UTF-8".to_owned())
+        })?;
+        flags.extend([
+            "--checkpoint-ssd".to_owned(),
+            "on".to_owned(),
+            "--checkpoint-cap-gib".to_owned(),
+            effective_checkpoint_cap.to_string(),
+            "--checkpoint-floor-gib".to_owned(),
+            opts.checkpoint_floor_gib
+                .unwrap_or(DEFAULT_CHECKPOINT_FLOOR_GIB)
+                .to_string(),
+            "--checkpoint-dir".to_owned(),
+            ckpt_dir_str.to_owned(),
+            "--checkpoint-policy".to_owned(),
+            opts.checkpoint_policy
+                .clone()
+                .unwrap_or_else(|| DEFAULT_CHECKPOINT_POLICY.to_owned()),
+        ]);
+    }
+    Ok(())
+}
+
+fn extended_memory(context: u32) -> Option<(u32, u32)> {
+    match context {
+        262_144 => Some((64, 48)),
+        524_288 => Some((96, 56)),
+        1_048_576 => Some((128, 72)),
+        _ => None,
     }
 }

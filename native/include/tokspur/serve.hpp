@@ -65,6 +65,9 @@ struct ContextRequestLimits {
         case 8192u: return ContextRequestLimits{256u * 1024u, 37500u};
         case 32768u: return ContextRequestLimits{512u * 1024u, 75000u};
         case 65536u: return ContextRequestLimits{1024u * 1024u, 150000u};
+        case 262144u:
+        case 524288u:
+        case 1048576u: return ContextRequestLimits{8u * 1024u * 1024u, 300000u};
         case 131072u: return ContextRequestLimits{4u * 1024u * 1024u, 300000u};
         default: return std::nullopt;
     }

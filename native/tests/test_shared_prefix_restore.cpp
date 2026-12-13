@@ -1,3 +1,4 @@
+#include "tokspur/resident_rows.hpp"
 #include "tokspur/shared_prefix_restore.hpp"
 
 #include <algorithm>
@@ -10,6 +11,48 @@ using namespace tokspur;
 namespace {
 unsigned checks = 0;
 void check(bool value, const char* why) { ++checks; if (!value) throw std::runtime_error(why); }
+
+void resident_lifetime() {
+    struct Lane {
+        uint64_t lineage = 0;
+        uint32_t resident = 0;
+        uint64_t ram_bytes() const { return 3; }
+    };
+    ResidentRows cache;
+    check(!cache.boundary(4096, true) && !cache.boundary(12288, false), "short prompt shared");
+    check(cache.boundary(8192, true) == 6144 && cache.boundary(8193, true) == 8192,
+          "no private tail at exact boundary");
+    std::vector<uint32_t> original(1048473, 110), sibling(original);
+    sibling[1048393] = 28;
+    check(cache.fork(original, sibling, true) == 1048393, "lost exact million-token fork");
+    check(cache.limit(1046528, 1945, 1048393) == 1865, "split missed the final partial chunk");
+    check(cache.limit(1048393, 80, 1048393) == 80, "fork lost progress");
+    check(cache.fork(original, original, true) == 0, "identical retry changed its boundary");
+    sibling[4095] = 31;
+    check(!cache.fork(original, sibling, true), "short prefix forked");
+    check(cache.limit(8192, 3, 8193) == 1, "single-row fork skipped");
+    Lane lane;
+    cache.begin(8192);
+    cache.tag(lane, 8193);
+    check(cache.valid(lane, 8193) && !cache.valid(lane, 8191), "resident prefix size mismatch");
+    std::vector<Lane> entries{{}, lane, lane};
+    uint64_t bytes = 9;
+    cache.extend(32768);
+    check(cache.valid(lane, 8193), "growing a branch lost its ancestor");
+    Lane child;
+    cache.tag(child, 33000);
+    entries.push_back(child);
+    bytes += 3;
+    cache.rewind(8192);
+    check(!cache.valid(child, 33000), "rewind kept a writable descendant");
+    cache.retire(entries, bytes, cache.rows);
+    check(entries.size() == 3 && bytes == 9, "prune retired ancestor");
+    cache.retire(entries, bytes);
+    cache.clear();
+    check(!cache.valid(lane, 8193) && bytes == 3 && entries.size() == 1, "incomplete retirement");
+    cache.begin(8192);
+    check(!cache.valid(lane, 8193) && cache.valid(entries.front(), 1), "stale lineage reused");
+}
 
 enum class Fault { none, refuse, exception };
 struct Store {
@@ -221,7 +264,7 @@ void short_prompts() {
 int main() {
     try {
         for (bool empty : {false, true}) for (bool fail_stack : {false, true}) for (Fault fault : {Fault::refuse, Fault::exception}) failed_restore(empty, fail_stack, fault);
-        rollback_failures(); refusal_and_success(); split_candidate_lcp(); sub2k_nax_slice_clamping_and_exact_lcp(); short_prompts();
+        resident_lifetime(); rollback_failures(); refusal_and_success(); split_candidate_lcp(); sub2k_nax_slice_clamping_and_exact_lcp(); short_prompts();
         std::cout << "Shared-prefix production transaction checks=" << checks << "; fault-injected checkpoint interfaces, no GPU state qualification\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

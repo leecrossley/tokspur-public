@@ -1,4 +1,7 @@
 #include "tokspur/prefill_attention.hpp"
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+#include "tokspur/verify_nax.hpp"
+#endif
 #include "tokspur/operator_checkpoints.hpp"
 #include "tokspur/gguf.hpp"
 #include <algorithm>
@@ -88,14 +91,117 @@ uint64_t attention_prefill_dispatches(const MetalGraph& g,const AttentionLayerWe
         prefill_residual_dispatches(g,w.ffn_read,shape.residual,n)+2ull*prefill_residual_write_dispatches(g,shape.residual,n)-hc_saved+
         moe_mm_many_dispatches(g,w.ffn,shape.moe,n);
 }
+namespace {
+// The ordinary QSA kernels read a contiguous cache. Reuse the physical rows
+// after the sealed prefix as a staging area, never copying the prefix itself.
+// Only complete compression blocks have index keys. A partial block lives
+// in the per-sequence FP32 sum, including any contribution from the prefix.
+void stage_tail(MetalGraph& g, const QsaCache& cache, const AttentionSequence& seq,
+                QsaShape shape, uint32_t base, bool save) {
+    const auto start = base + (save ? seq.previous : 0);
+    const auto end = base + seq.previous + (save ? seq.rows : 0);
+    const auto transfer = [&](GpuView shared, GpuView tail, uint64_t stride, uint32_t group) {
+        const auto length = (end / group - start / group) * stride;
+        if (!length) return;
+        const auto a = g.slice(shared, start / group * stride, length);
+        const auto b = g.slice(tail, (start / group - base / group) * stride, length);
+        if (save) g.copy_words(a, b);
+        else g.copy_words(b, a);
+    };
+    const uint64_t kv = shape.kv_row_bytes();
+    transfer(cache.keys, seq.tail.keys, kv, 1);
+    transfer(cache.values, seq.tail.values, kv, 1);
+    transfer(cache.index_keys, seq.tail.index_keys, uint64_t(shape.index_width) * 2, shape.compression);
+}
+GpuRowsF32 encode_sequences(MetalGraph& g, const QsaWeights& w, const QsaPrefillScratch& scratch,
+                            const QsaCache& cache, uint32_t base, uint32_t rows,
+                            QsaShape shape, QsaPolicy policy, std::span<const AttentionSequence> sequences) {
+    const auto q = shape.query_heads * shape.head_width;
+    need(!sequences.empty() && sequences.size()<=8, "invalid QSA branch count");
+    const auto pitch=sequences.front().pitch;
+    // A lookup step may contain four rows per client. Preserve the original
+    // co-operative matrix shape by scoring up to eight queries at a time.
+    const bool grouped=pitch && rows>1 && rows<=32 && base>=8;
+    uint32_t offset = 0, occupied = 0;
+    std::array<QsaBranches,4> tiles{};
+    for (const auto& seq : sequences) {
+        need(seq.rows && seq.rows <= rows - offset && base <= shape.capacity &&
+             seq.previous <= shape.capacity - base && seq.rows <= shape.capacity - base - seq.previous,
+             "invalid QSA sequence bounds");
+        const auto take = [&](GpuRowsF32& x) {
+            x.view = g.slice(x.view, x.stride_bytes * offset, x.stride_bytes * seq.rows);
+            x.rows = seq.rows;
+        };
+        auto s = scratch;
+        take(s.projected.packed); take(s.projected.key); take(s.projected.value);
+        take(s.projected.index_query); take(s.projected.index_key);
+        s.gated = g.slice(s.gated, uint64_t(offset) * q * 4, uint64_t(seq.rows) * q * 4);
+        need(seq.pitch==pitch, "inconsistent QSA slots");
+        QsaBranches branch;
+        if (pitch) {
+            need(seq.slot<8 && !(occupied & (1u<<seq.slot)) && pitch%4==0 &&
+                 seq.previous+seq.rows<=pitch && uint64_t(seq.slot+1)*pitch<=shape.capacity-base,
+                 "overlapping or oversized QSA branch");
+            occupied |= 1u<<seq.slot;
+            branch.root=base;
+            branch.count=1;
+            branch.end[0]=base+seq.previous+seq.rows;
+            branch.shift[0]=pitch*seq.slot;
+            if (grouped) {
+                const auto cut=[&](GpuView& v,uint32_t width) {
+                    v=g.slice(v,uint64_t(offset)*width*4,uint64_t(seq.rows)*width*4);
+                };
+                cut(s.rotary_query,q);
+                cut(s.rotary_index_query,shape.index_heads*shape.index_width);
+                cut(s.gate,q);
+                for (uint32_t i=0;i<seq.rows;++i) {
+                    auto& tile=tiles[(offset+i)/8];
+                    tile.root=base;
+                    tile.end[tile.count]=base+seq.previous+i+1;
+                    tile.shift[tile.count++]=branch.shift[0];
+                }
+            }
+        } else stage_tail(g, cache, seq, shape, base, false);
+        encode_qsa_prefill_projected(g, w, s, cache, seq.accepted, seq.candidate,
+                                     base + seq.previous, seq.rows, shape, policy, branch, grouped);
+        if (!pitch) stage_tail(g, cache, seq, shape, base, true);
+        offset += seq.rows;
+    }
+    need(offset == rows, "incomplete QSA sequence batch");
+    if (grouped && shape.query_heads == 24 && rows > 8 && base >= shape.token_budget) {
+        const auto active = std::span(tiles).first((rows + 7) / 8);
+        uint32_t maximum = 0;
+        for (const auto& tile : active)
+            maximum = std::max(maximum, *std::max_element(tile.end.begin(), tile.end.begin() + tile.count));
+        encode_qsa_branches(g, scratch, cache, maximum - rows, rows, shape, active);
+    } else if (grouped) {
+        for (uint32_t first=0; first<rows; first+=8) {
+            const auto& tile=tiles[first/8];
+            const auto maximum=*std::max_element(tile.end.begin(), tile.end.begin()+tile.count);
+            auto s=scratch;
+            const auto cut=[&](GpuView& view,uint32_t width) {
+                view=g.slice(view,uint64_t(first)*width*4,uint64_t(tile.count)*width*4);
+            };
+            cut(s.rotary_query,q);
+            cut(s.rotary_index_query,shape.index_heads*shape.index_width);
+            cut(s.gate,q);
+            cut(s.gated,q);
+            encode_qsa_branches(g,s,cache,maximum-tile.count,tile.count,shape,std::span(&tile,1));
+        }
+    }
+    return {scratch.gated, rows, q, uint64_t(q) * 4};
+}
+}
 void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const PrefillLayerScratch& layer,const QsaPrefillScratch& qsa,
     const MoeMmManyScratch& moe,const QsaCache& cache,GpuView accepted,GpuView candidate,GpuRowsF32 input,GpuRowsF32 output,
-    uint32_t base,AttentionLayerShape shape,QsaPolicy policy,RouterMode mode,bool normalise,AttentionPrefillLayouts l,GpuView work_sum){
+    uint32_t base,AttentionLayerShape shape,QsaPolicy policy,RouterMode mode,bool normalise,AttentionPrefillLayouts l,GpuView work_sum,
+    std::span<const AttentionSequence> sequences){
     try{
-        const auto n=input.rows;geometry(g,shape,base,n);validate_qsa_policy(policy);need(uint32_t(mode)<=1,"attention prefill router mode");
+        const auto n=input.rows;geometry(g,shape,sequences.empty()?base:0,n);validate_qsa_policy(policy);need(uint32_t(mode)<=1,"attention prefill router mode");
         const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
         need(n<=layer.residual.capacity && qsa.capacity==std::min(layer.residual.capacity,slice_cap) && moe.capacity > 0,"attention prefill shared scratch capacity");
         const uint32_t num_slices=(n+slice_cap-1)/slice_cap;
+        need(sequences.empty() || (num_slices==1 && sequences.size()<=8), "QSA batch exceeds one tile");
         need(num_slices==1 || work_sum.owner,"multi-slice attention prefill requires temporary index sum workspace");
         const auto width=shape.residual.branches*shape.residual.channels,c=shape.residual.channels;
         row_extent(input,n,width);row_extent(output,n,width);weights(g,w,shape,l);
@@ -120,6 +226,13 @@ void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const
             const auto x=rows(g.slice(x_all.view,uint64_t(offset)*c*4,uint64_t(chunk)*c*4),chunk,c);
             const auto attn_out_slice=rows(g.slice(layer.attention_output,uint64_t(offset)*c*4,uint64_t(chunk)*c*4),chunk,c);
             const auto p=qsa_prefill_projection_rows(qsa,chunk);
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+            if (!sequences.empty() && g.verify_nax_active() && verify_nax_dense_q8_seg3_supported(g,
+                w.attention.query_gate,w.attention.key,w.attention.value,c,p.packed.columns,p.key.columns,p.value.columns,chunk)) {
+                encode_verify_nax_dense_q8_seg3(g,w.attention.query_gate,w.attention.key,w.attention.value,x.view,
+                    p.packed.view,p.key.view,p.value.view,c,p.packed.columns,p.key.columns,p.value.columns,chunk);
+            } else
+#endif
             if (g.can_dense_mm_q8_multiseg({l.query_gate,l.key,l.value},chunk)) {
                 g.dense_mm_q8_multiseg3(l.query_gate,w.attention.query_gate.view,l.key,w.attention.key.view,l.value,w.attention.value.view,x,p.packed,p.key,p.value);
                 TOKSPUR_OPERATOR_CHECKPOINT(g,"dense_q8","qsa_qkv_multiseg3",{chunk,x.columns,p.packed.columns+p.key.columns+p.value.columns,8});
@@ -133,9 +246,16 @@ void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const
             }
             encode_qsa_prefill_indexers(g,w.attention,qsa,x,shape.attention);
             TOKSPUR_OPERATOR_CHECKPOINT(g,"qsa","bf16_indexers",{chunk,x.columns,shape.attention.index_heads,shape.attention.index_width});
-            const auto gated=encode_qsa_prefill_projected(g,w.attention,qsa,cache,in_sum,out_sum,base+offset,chunk,shape.attention,policy);
+            const auto gated = !sequences.empty()
+                ? encode_sequences(g,w.attention,qsa,cache,base,chunk,shape.attention,policy,sequences)
+                : encode_qsa_prefill_projected(g,w.attention,qsa,cache,in_sum,out_sum,base+offset,chunk,shape.attention,policy);
             TOKSPUR_OPERATOR_CHECKPOINT(g,"qsa","core_including_norm_rotary_append_index_selection_attention_gate",{chunk,base+offset,shape.attention.query_heads,shape.attention.head_width});
-            g.dense_mm_q8(l.output,w.attention.output.view,gated,attn_out_slice);
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+            if (!sequences.empty() && g.verify_nax_active())
+                encode_verify_nax_projection(g, w.attention.output, gated.view, attn_out_slice.view, gated.columns, c, chunk);
+            else
+#endif
+                g.dense_mm_q8(l.output,w.attention.output.view,gated,attn_out_slice);
             TOKSPUR_OPERATOR_CHECKPOINT(g,"dense_q8","qsa_output",{chunk,gated.columns,attn_out_slice.columns,8});
         }
         encode_prefill_residual_write_and_read(g,w.ffn_read,layer.residual,input,attention_output,intermediate,shape.residual,policy.rms_epsilon);

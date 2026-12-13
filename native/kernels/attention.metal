@@ -1,3 +1,4 @@
+#include "qsa_kv.h"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -160,15 +161,28 @@ kernel void qsa_attention(device const float* query [[buffer(0)]], device const 
             if (id >= blocks || (blocks > p.y && slot && id <= ids[slot - 1])) { atomic_fetch_or_explicit(error, 4u, memory_order_relaxed); return; }
             token = id * s.w + item % s.w;
         } else token = blocks * s.w + item - selected * s.w;
-        const uint base = token * row_width + key_head * s.z;
+        const ulong base = ulong(token) * row_width + key_head * s.z;
         float dot = 0;
-        for (uint d = lane; d < s.z; d += 32) dot += query[head * s.z + d] * qsa_bf16(keys[base + d]);
+        for (uint d = lane; d < s.z; d += 32) dot += query[head * s.z + d] * qsa_bf16(qsa_kv::read(keys, base + d, p.z != 0));
         const float score = simd_sum(dot) * rsqrt(float(s.z));
         if (!isfinite(score)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
         const float next_max = max(maximum, score), old_scale = exp(maximum - next_max), scale = exp(score - next_max);
         denominator = denominator * old_scale + scale;
-        for (uint c = 0, d = lane; d < s.z; ++c, d += 32) sum[c] = sum[c] * old_scale + scale * qsa_bf16(values[base + d]);
+        for (uint c = 0, d = lane; d < s.z; ++c, d += 32) sum[c] = sum[c] * old_scale + scale * qsa_bf16(qsa_kv::read(values, base + d, p.z != 0));
         maximum = next_max;
     }
     for (uint c = 0, d = lane; d < s.z; ++c, d += 32) qsa_store(output, head * s.z + d, sum[c] / denominator, error);
+}
+
+// Each SIMD group owns a row. Exponents outside the 15-value window
+// retain their full original bits. Never round or clip to make a row fit.
+kernel void qsa_pack_kv(device const ushort* keys [[buffer(0)]], device const ushort* values [[buffer(1)]],
+                        device ushort* packed_k [[buffer(2)]], device ushort* packed_v [[buffer(3)]],
+                        device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    device const ushort* src = (group.y ? values : keys) + ulong(group.x) * 512ul;
+    device ushort* dst = (group.y ? packed_v : packed_k) + ulong(group.x) * 400ul;
+    ushort data[16];
+    for (uint i = 0; i < 16; ++i) data[i] = src[lane * 16 + i];
+    qsa_kv::pack(data, dst, error, lane);
 }

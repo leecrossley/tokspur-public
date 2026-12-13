@@ -508,7 +508,10 @@ fn ready_context_limit(v: &Json) -> Result<u32> {
     if let Some(field) = v.find("context_length")? {
         let ctx = field.unsigned_integer()?;
         need(
-            matches!(ctx, 8_192 | 32_768 | 65_536 | 131_072),
+            matches!(
+                ctx,
+                8_192 | 32_768 | 65_536 | 131_072 | 262_144 | 524_288 | 1_048_576
+            ),
             "private V8 capability",
         )?;
         if let Some(hist) = v.find("lookup_history_tokens")? {
@@ -521,7 +524,10 @@ fn ready_context_limit(v: &Json) -> Result<u32> {
         let h = hist.unsigned_integer()?;
         if h != 0 {
             need(
-                matches!(h, 8_192 | 32_768 | 65_536 | 131_072),
+                matches!(
+                    h,
+                    8_192 | 32_768 | 65_536 | 131_072 | 262_144 | 524_288 | 1_048_576
+                ),
                 "private V8 capability",
             )?;
             return Ok(h as u32);
@@ -598,7 +604,10 @@ fn ready(v: &Json, branch8: bool) -> Result<()> {
     let context_limit = u64::from(ready_context_limit(v)?);
     need(
         integer(v, "lookup_match_tokens")? == 16
-            && matches!(history_tokens, 8_192 | 32_768 | 65_536 | 131_072)
+            && matches!(
+                history_tokens,
+                8_192 | 32_768 | 65_536 | 131_072 | 262_144 | 524_288 | 1_048_576
+            )
             && history_tokens == context_limit
             && integer(v, "lookup_proposal_tokens")? == 7
             && integer(v, "lookup_verification_budget_bytes")? == (128 << 20),
@@ -812,7 +821,7 @@ mod branch {
         fast_metadata(state)?;
         let prefix = integer(state, "committed_prefix")?;
         need(
-            prefix <= 131072 && integer(state, "lookup_history_epoch")? != 0,
+            prefix <= 1_048_576 && integer(state, "lookup_history_epoch")? != 0,
             "private branch8 state prefix/epoch",
         )?;
         for name in COST_FIELDS {

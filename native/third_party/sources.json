@@ -343,7 +343,7 @@
     },
     {
       "path": "native/kernels/qsa_prefill.metal",
-      "sha256": "b96ee425de7427602d2d6950de5bde58df1715913fb9217e62bd7ea460b43f33",
+      "sha256": "106f17053c275ecc00e99c0ae30e0dc2edf1f72da730e96c16b988a016a6469d",
       "sources": [
         "llama.cpp"
       ],
@@ -351,11 +351,11 @@
         "kernel_mul_mm_id tile and quantisation adaptation"
       ],
       "status": "recorded-adaptation",
-      "lines": 635
+      "lines": 730
     },
     {
       "path": "native/kernels/qsa_prefill_nax.metal",
-      "sha256": "9ebb144f098ed70e5a04ccd7c1e0183406d3ab65433c50ba08b91e39f75cbcb0",
+      "sha256": "a3393d3f80128a2ad6126753b8dc6d73c35abbbdfe344a25d97b47aee82da596",
       "sources": [
         "llama.cpp"
       ],
@@ -363,11 +363,11 @@
         "kernel_mul_mm_id tile and quantisation adaptation"
       ],
       "status": "recorded-adaptation",
-      "lines": 129
+      "lines": 139
     },
     {
       "path": "native/kernels/nax_prefill.metal",
-      "sha256": "36f399452e0eb6132a3278be6470efdaa77ea14243cca9ed4c7a462b93703a78",
+      "sha256": "73131215ed0ea1e3d1a9002ec6498fca3eb1542e64b9c64e9ae232268977b87c",
       "sources": [
         "llama.cpp",
         "Splash"
@@ -378,7 +378,7 @@
         "shared/gguf_float.metal three-part BF16 weight split and plane matmul"
       ],
       "status": "recorded-adaptation",
-      "lines": 10754
+      "lines": 10760
     },
     {
       "path": "native/kernels/verify_hc_gdn_fused.metal",
@@ -394,7 +394,7 @@
     },
     {
       "path": "native/kernels/raw_decode.metal",
-      "sha256": "9655a57c9ef3b23f89966933ce6e4a0cabe29c2447b600625e8204e41dcff049",
+      "sha256": "5254505f928d60d83f1f6120f8f46da076710204cedd5dc0609ca1afb216eaf1",
       "sources": [
         "llama.cpp"
       ],
@@ -403,7 +403,7 @@
         "row-batched Q4_K expert gate, up and down projections"
       ],
       "status": "recorded-adaptation",
-      "lines": 404
+      "lines": 406
     },
     {
       "path": "native/src/raw_decode_component.cpp",
@@ -419,7 +419,7 @@
     },
     {
       "path": "native/kernels/gdn_chunk.metal",
-      "sha256": "2ff66cc971be73427ee8991dd2820e74d75459ffe8f30c45d782609abd5da0e3",
+      "sha256": "7671a778b05406b0ecbfef0cab5d0ba7309675e9ec5ffce93c24157a10edb3bd",
       "sources": [
         "llama.cpp"
       ],
@@ -427,7 +427,7 @@
         "CS64 delta-net algebra from src/models/delta-net-base.cpp"
       ],
       "status": "recorded-adaptation",
-      "lines": 696
+      "lines": 774
     },
     {
       "path": "native/src/gdn_chunk_math.cpp",
@@ -479,7 +479,7 @@
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "dbbcd0513b3e15ad0623c76e8b73a599c8bcb8cb332eae164799e6f7c5609637",
+      "sha256": "6c3af7df344b15743822991f40da451c025781a72ce932d561f9207189dad498",
       "sources": [
         "Splash"
       ],
@@ -491,7 +491,7 @@
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "555f3aa6b5d930cdc980441ac4a8a9ecd1e97ffec11f5c2c6af8dbca3a0423ff",
+      "sha256": "5d4792e09333af6132800fdbef1358b95baffee79196a397deec1d921fe228d1",
       "sources": [
         "Splash"
       ],
@@ -513,13 +513,13 @@
     },
     {
       "path": "native/kernels/expert_lanes.metal",
-      "sha256": "8419bb5c1b14a355bb278c1dffbd6e8de0cb94470fec35085a324f7eb62bbee6",
+      "sha256": "5e1934ab2fb4e619f08c92a3da162af61a2781d45336122effbee6bde6ec1ffd",
       "sources": [],
       "routines": [
         "Expert lane kernels"
       ],
       "status": "reviewed-baseline",
-      "lines": 526
+      "lines": 549
     },
     {
       "path": "native/kernels/q8_three_rows.metal",

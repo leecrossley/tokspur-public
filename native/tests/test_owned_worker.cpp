@@ -36,10 +36,22 @@ Json broker_storage(Json value) {
     fields.emplace_back("checkpoint_host_bytes", Json::integer(512)); fields.emplace_back("checkpoint_store_host_bytes", Json::integer(256));
     fields.emplace_back("checkpoint_gpu_bytes", Json::integer(1024)); return Json(std::move(fields));
 }
-Json ready_fixture(std::string_view execution = "direct", bool broker = false) {
+Json ready_fixture(std::string_view execution = "direct", bool broker = false, uint32_t context_length = 65536,
+                   std::optional<uint32_t> native_memory_gib = std::nullopt, std::string_view mode = "") {
     Json::Object ready{{"event", Json("ready")}, {"pid", Json::integer(getpid())}, {"guardian_pid", Json::integer(getppid())},
         {"group", Json::integer(getpgrp())}, {"session", Json::integer(getsid(0))}, {"small_gemv_column_splits", Json::integer(16)},
         {"block_gemv_formats", Json::integer(3)}, {"stack_execution", Json(std::string(execution))}, {"maximum_generated_tokens", Json::integer(4096)}};
+    if (context_length != 65536) ready.emplace_back("context_length", Json::integer(context_length));
+    if (native_memory_gib) ready.emplace_back("native_limit_bytes", Json::integer(uint64_t(*native_memory_gib) << 30));
+    if (context_length > 262144 && mode != "missing-yarn") {
+        ready.emplace_back("flash_next_yarn_factor", Json::integer(mode == "bad-yarn" ? 2 : 4));
+    } else if (mode == "unexpected-yarn") {
+        ready.emplace_back("flash_next_yarn_factor", Json::integer(4));
+    }
+    for (const auto* env_name : {"TOKSPUR_KV_MODE", "TOKSPUR_AGENT_BATCH", "TOKSPUR_QSA_RANGE",
+                                 "TOKSPUR_PERF_KV", "TOKSPUR_PERF_BATCH", "TOKSPUR_PERF_QSA_RANGE", "HF_TOKEN"}) {
+        if (const char* v = std::getenv(env_name)) ready.emplace_back(std::string("env_") + env_name, Json(std::string(v)));
+    }
     if (execution == "recurrent-replay") {
         ready.emplace_back("replay_prepared", Json(true));
         ready.emplace_back("recurrent_replay_captures", Json::integer(24));
@@ -56,10 +68,14 @@ void emit(const Json& value, bool fragment) {
 int fake_worker(int argc, char** argv) {
     std::filesystem::path policy;
     std::string_view execution; size_t selections = 0; bool broker = false;
+    uint32_t context_length = 65536;
+    std::optional<uint32_t> native_memory_gib;
     for (int i = 2; i + 1 < argc; ++i) {
         if (std::string_view(argv[i]) == "--policy") policy = argv[i + 1];
         if (std::string_view(argv[i]) == "--stack-execution") { execution = argv[i + 1]; ++selections; }
         if (std::string_view(argv[i]) == "--worker-broker") broker = std::string_view(argv[i + 1]) == "true";
+        if (std::string_view(argv[i]) == "--context-length") context_length = uint32_t(std::stoul(argv[i + 1]));
+        if (std::string_view(argv[i]) == "--native-memory-gib") native_memory_gib = uint32_t(std::stoul(argv[i + 1]));
     }
     if (policy.empty() || selections != 1 || (execution != "direct" && execution != "recurrent-replay")) return 91;
     const auto mode = policy.filename().string(); const bool fragment = mode == "fragment";
@@ -68,7 +84,8 @@ int fake_worker(int argc, char** argv) {
     if (mode == "eof-ready") return 0;
     if (mode == "bad-ready") { write_all(STDOUT_FILENO, "{invalid}\n"); return 0; }
     if (mode == "huge-ready") { write_all(STDOUT_FILENO, std::string(1024 * 1024 + 1, 'x')); for (;;) pause(); }
-    emit(ready_fixture(execution, broker), fragment);
+    emit(ready_fixture(execution, broker, context_length, native_memory_gib, mode), fragment);
+    if (mode == "stall-before-read") for (;;) pause();
     uint32_t prefix = 0;
     uint64_t seed = 0; Json sampling(Json::Object{{"temperature", Json::integer(0)}, {"top_k", Json::integer(0)}, {"top_p", Json::integer(1)}, {"min_p", Json::integer(0)}});
     std::string line;
@@ -79,7 +96,7 @@ int fake_worker(int argc, char** argv) {
         if (mode == "bad-command") { write_all(STDOUT_FILENO, "{invalid}\n"); continue; }
         if (mode == "stderr-stall") for (unsigned i = 0; i < 64; ++i) write_all(STDERR_FILENO, std::string(4096, 'e'));
         if (mode == "stall" || mode == "stderr-stall") for (;;) pause();
-        const auto body = parse_json(line);
+        const auto body = parse_json(line, {16 * 1024 * 1024, 1100000, 32});
         const auto sampled = [&] {
             auto fields = sampling.object(); fields.emplace_back("valid", Json(true)); fields.emplace_back("entropy_prefix", Json::integer(prefix));
             fields.emplace_back("seed", Json::integer(seed)); return Json(std::move(fields));
@@ -332,6 +349,127 @@ void broker_cases(const std::filesystem::path& executable) {
         check(!worker.alive(), "ambiguous control reply retained worker admission"); worker.close();
     }
 }
+void extended_startup_and_large_write_cases(const std::filesystem::path& executable) {
+    // 1. Pre-fork validation: MTP sidecar forbidden above 131072, and native_memory_gib bounds.
+    {
+        Fixture fixture(executable, "normal");
+        auto bad = fixture.options;
+        bad.context_length = 262144;
+        bad.mtp_sidecar = fixture.options.policy;
+        refuses([&] { OwnedWorker invalid(bad); });
+        check(!std::filesystem::exists(fixture.directory / "worker.pid"), "extended context with MTP sidecar forked a child");
+
+        for (const uint32_t invalid_gib : {0u, 23u, 97u, 103u, 105u, 115u, 117u}) {
+            auto mem_bad = fixture.options;
+            mem_bad.qwen4 = true;
+            mem_bad.native_memory_gib = invalid_gib;
+            refuses([&] { OwnedWorker invalid(mem_bad); });
+        }
+        {
+            auto flash_bad = fixture.options;
+            flash_bad.qwen4 = false;
+            flash_bad.context_length = 524288;
+            flash_bad.native_memory_gib = 96;
+            refuses([&] { OwnedWorker invalid(flash_bad); });
+        }
+        {
+            auto flash_1m_bad = fixture.options;
+            flash_1m_bad.qwen4 = false;
+            flash_1m_bad.context_length = 1048576;
+            flash_1m_bad.native_memory_gib = 104;
+            refuses([&] { OwnedWorker invalid(flash_1m_bad); });
+        }
+    }
+
+    // 2. Flash-Next 512K and 1M readiness checks (flash_next_yarn_factor == 4 and native_limit_bytes), plus env filter.
+    {
+        setenv("TOKSPUR_KV_MODE", "share", 1);
+        setenv("TOKSPUR_AGENT_BATCH", "lookup", 1);
+        setenv("TOKSPUR_QSA_RANGE", "2", 1);
+        setenv("HF_TOKEN", "secret-must-not-leak", 1);
+        struct EnvGuard {
+            ~EnvGuard() {
+                unsetenv("TOKSPUR_KV_MODE");
+                unsetenv("TOKSPUR_AGENT_BATCH");
+                unsetenv("TOKSPUR_QSA_RANGE");
+                unsetenv("HF_TOKEN");
+            }
+        } env_guard;
+
+        Fixture ok_1m(executable, "normal");
+        ok_1m.options.qwen4 = false;
+        ok_1m.options.context_length = 1048576;
+        ok_1m.options.native_memory_gib = 116;
+        OwnedWorker worker(ok_1m.options);
+        const auto& r = worker.ready();
+        check(r.find("flash_next_yarn_factor")->unsigned_integer() == 4, "1M Flash-Next missing YaRN factor 4");
+        check(r.find("native_limit_bytes")->unsigned_integer() == (116ull << 30), "1M Flash-Next memory limit mismatch");
+        check(r.find("env_TOKSPUR_KV_MODE") && r.find("env_TOKSPUR_KV_MODE")->string() == "share", "TOKSPUR_KV_MODE was stripped");
+        check(r.find("env_TOKSPUR_AGENT_BATCH") && r.find("env_TOKSPUR_AGENT_BATCH")->string() == "lookup", "TOKSPUR_AGENT_BATCH was stripped");
+        check(r.find("env_TOKSPUR_QSA_RANGE") && r.find("env_TOKSPUR_QSA_RANGE")->string() == "2", "TOKSPUR_QSA_RANGE was stripped");
+        check(!r.find("env_HF_TOKEN"), "non-allowlisted secret env leaked to child");
+        worker.close();
+
+        for (const auto* bad_mode : {"missing-yarn", "bad-yarn"}) {
+            Fixture bad_yarn(executable, bad_mode);
+            bad_yarn.options.qwen4 = false;
+            bad_yarn.options.context_length = 524288;
+            bad_yarn.options.native_memory_gib = 104;
+            refuses([&] { OwnedWorker invalid(bad_yarn.options); });
+        }
+        {
+            Fixture unexpected_yarn(executable, "unexpected-yarn");
+            unexpected_yarn.options.qwen4 = true;
+            unexpected_yarn.options.context_length = 262144;
+            unexpected_yarn.options.native_memory_gib = 64;
+            refuses([&] { OwnedWorker invalid(unexpected_yarn.options); });
+        }
+    }
+
+    // 3. Multi-chunk POLLOUT submission (>1 MB prompt_ids) and bounded partial-write cancellation drain.
+    {
+        Json::Array large_prompt;
+        large_prompt.reserve(220000);
+        for (uint32_t i = 0; i < 220000; ++i) large_prompt.push_back(Json::integer(1000 + (i % 9000)));
+        const Json large_begin(Json::Object{
+            {"op", Json("branch_begin")},
+            {"prompt_ids", Json(std::move(large_prompt))},
+            {"generation_requested", Json(true)},
+            {"allow_restore", Json(false)},
+            {"seed", Json::integer(7)},
+            {"sampling", Json(Json::Object{{"temperature", Json::integer(0)}, {"top_k", Json::integer(0)}, {"top_p", Json::integer(1)}, {"min_p", Json::integer(0)}})},
+        });
+
+        Fixture ok_large(executable, "broker-normal");
+        ok_large.options.context_length = 262144;
+        ok_large.options.checkpoint_slots = 2;
+        ok_large.options.checkpoint_budget_bytes = 1 << 20;
+        OwnedWorker worker(ok_large.options);
+        const auto started = Clock::now();
+        const auto done = worker.request(large_begin, started + 10s, [] { return false; });
+        check(done.find("event")->string() == "control_done", "large POLLOUT branch_begin failed");
+        worker.close();
+
+        Fixture stalled_large(executable, "stall-before-read");
+        stalled_large.options.context_length = 262144;
+        stalled_large.options.checkpoint_slots = 2;
+        stalled_large.options.checkpoint_budget_bytes = 1 << 20;
+        stalled_large.options.step_timeout = 30s;
+        stalled_large.options.drain_timeout = 80ms;
+        OwnedWorker stalled(stalled_large.options);
+        size_t polls = 0;
+        const auto cancel_started = Clock::now();
+        refuses([&] {
+            static_cast<void>(stalled.request(large_begin, cancel_started + 30s, [&] {
+                ++polls;
+                return polls >= 2;
+            }));
+        });
+        check(Clock::now() - cancel_started < 3s && !stalled.alive(),
+            "partial-write cancellation did not clamp write wait to drain_timeout");
+        stalled.close();
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -344,6 +482,7 @@ int main(int argc, char** argv) {
         guardian_killed_before_arming(executable);
         parent_death(executable, false); parent_death(executable, true);
         broker_cases(executable);
+        extended_startup_and_large_write_cases(executable);
         std::cout << "Owned worker CPU fixture checks passed: " << checks << '\n';
     } catch (const std::exception& error) { std::cerr << "Owned worker check failed: " << error.what() << '\n'; return 1; }
 }

@@ -17,7 +17,7 @@ void validate(const LookupConfig& c) {
     require(c.proposal_tokens >= 1 && c.proposal_tokens <= maximum_proposal_tokens,
             "prompt lookup proposal width outside [1, 16]");
     require(c.history_tokens > c.match_tokens && c.history_tokens <= maximum_history_tokens,
-            "prompt lookup history must exceed the match width and fit 131,072 tokens");
+            "prompt lookup history must exceed the match width and fit 1,048,576 tokens");
     require(c.token_limit >= 2, "prompt lookup token limit must admit at least two token IDs");
     require(c.work_limit >= 1 && c.work_limit <= maximum_lookup_work,
             "prompt lookup work limit outside [1, 2^20]");
@@ -37,7 +37,7 @@ uint32_t resolve_buckets(const LookupConfig& c) {
 
 uint64_t prompt_lookup_bytes(const LookupConfig& config) {
     validate(config);
-    // Bounded by validation: at most 65,536 slots of four words and 2^22 heads.
+    // Bounded by validation: at most 1,048,576 slots of four words and 2^22 heads.
     return uint64_t(sizeof(PromptLookup)) +
            uint64_t(config.history_tokens) * 4 * sizeof(uint32_t) +
            uint64_t(resolve_buckets(config)) * sizeof(uint32_t);

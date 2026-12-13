@@ -80,7 +80,7 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
     const GdnChunkScratch& core, const MoeMmManyScratch& moe, const GdnState& accepted, const GdnState& candidate,
     GpuRowsF32 input, GpuRowsF32 output, RecurrentShape shape, GdnPolicy policy,
     RouterMode router, bool normalize, GdnChunkMode mode, GdnPrefillLayouts p, bool legacy_order,
-    const GdnState* work_state, GpuRowsF32 mixed_tap) {
+    const GdnState* work_state, GpuRowsF32 mixed_tap, std::span<const GdnSequence> sequences) {
     try {
         validate_recurrent_shape(shape); check_layouts(g, w, p); const auto n = input.rows, c = shape.residual.channels, width = shape.residual.branches * c;
         const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
@@ -90,6 +90,7 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
             s.attention_output.bytes == uint64_t(s.residual.capacity) * c * 4 && s.ffn_output.bytes == s.attention_output.bytes,
             "GDN prefill layer scratch or row geometry");
         const uint32_t num_slices = (n + slice_cap - 1) / slice_cap;
+        need(sequences.empty() || num_slices == 1, "GDN sequence batch exceeds one tile");
         need(num_slices == 1 || (work_state && work_state->matrix.owner && work_state->convolution.owner),
             "multi-slice GDN prefill requires temporary state workspace");
         std::array<GpuView, 28> reads{input.view, accepted.matrix, accepted.convolution}; const auto wv = weights(w);
@@ -112,7 +113,7 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
             const GdnState& out_state = (rem % 2 == 1) ? *work_state : candidate;
             const auto in_slice = rows(g.slice(res_in.view, uint64_t(offset) * c * 4, uint64_t(chunk) * c * 4), chunk, c);
             const auto out_slice = rows(g.slice(s.attention_output, uint64_t(offset) * c * 4, uint64_t(chunk) * c * 4), chunk, c);
-            encode_gdn_prefill_chunk(g, w.attention, core, in_state, out_state, in_slice, out_slice, shape.gdn, policy, mode, project, legacy_order, true);
+            encode_gdn_prefill_chunk(g, w.attention, core, in_state, out_state, in_slice, out_slice, shape.gdn, policy, mode, project, legacy_order, true, sequences);
         }
         encode_prefill_residual_write_and_read(g, w.ffn_read, s.residual, input, attention, intermediate, shape.residual, policy.rms_epsilon);
         encode_moe_mm_many(g, w.ffn, moe, prefill_residual_input(s.residual, shape.residual, n), ffn,

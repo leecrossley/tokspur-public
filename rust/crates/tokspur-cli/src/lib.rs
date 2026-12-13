@@ -473,7 +473,7 @@ options:
   --corpus <path>             Reference file or directory for search_corpus and lookup_reference
                               On --resume, update an existing corpus and recheck affected ledger notes
   --rubric <file>             Domain review rubric JSON policy (role, introduction, required_checks, acronyms, guards)
-  --evidence-ledger           Explicit opt-in to compact evidence-ledger review at session start
+  --verify-claims[=auto|audit]  Check findings after drafting (auto tries inline, audit skips repairs)\n  --evidence-ledger           Explicit opt-in to compact evidence-ledger review at session start
   --no-evidence-ledger        Explicitly select stock review mode at session start
   --legacy-history <file>     Import an archived stock chat-completion request JSON into --session
   --language <mode>           Review output language: japanese, bilingual or english (default: auto)
@@ -516,7 +516,8 @@ options:
   --prefill-dense {f32-staged,nax,f32,f16}    Dense Q8 prefill kernel mode (default: f32-staged)
   --prefill-grouped {f32,auto,serial,nax}     Grouped MoE prefill kernel mode (default: f32)
   --known-token-capacity {512,1024,2048}           Known-token IPC packet capacity (default: 2048)
-  --context-length {8192,32768,65536,131072}  Active prompt and generation context length (default: 65536)
+  --context-length {8192,32768,65536,131072,262144,524288,1048576}  Prompt and generation limit (default: 65536)
+  --native-memory-gib {96,104,116}  Flash-Next uses 96 GiB through 262144 tokens. Experimental 4x YaRN requires 104 for 524288 or 116 for 1048576.
   --native-verify-early-commit {0,2,4,8}      Verifier early command-buffer commit boundary (default: 2)
   --native-host-logit-views {off,on}          Opt-in native host logit views (default: off)
   --native-logit-topk {off,on}                Opt-in GPU two-stage logit top-k verification (default: off)
@@ -571,12 +572,15 @@ options:
   --private-prefix-trace                      Opt-in private prefix reuse trace telemetry
   --telemetry-stdout                          Opt-in structured JSONL telemetry on stdout
   --diagnostic-errors, --no-diagnostic-errors Emit diagnostic error details in HTTP/SSE responses (default: off)
-  --repetition-guard, --no-repetition-guard   Abort degenerate repetitive token loops during generation (default: off)
+  --repetition-guard, --no-repetition-guard   Stop repetitive generation (on by default with Qwen4 --speed-preset)
   --checkpoint-cap-gib, --checkpoint-ssd-budget-gib <gib> SSD checkpoint capacity budget in GiB (0.0..32.0, default: 0.0, opt in with 8.0)
   --checkpoint-dir, --checkpoint-ssd-dir <dir> Custom SSD checkpoint directory (default: .tokspur/state/checkpoints; needs a capacity above 0)
   --checkpoint-floor-gib, --checkpoint-ssd-floor-gib <gib> APFS free space floor in GiB (0.0..100.0, default: 20.0; needs a capacity above 0)
   --checkpoint-policy {recompute-cost,lru}    Eviction priority policy (default: recompute-cost; needs a capacity above 0)
   --overlap-prefill                           Enable 16-token overlap background prefill with boundary protection
+  --agents {1,4,8}                            Cooperative multi-agent slots (4 or 8 defaults TOKSPUR_KV_MODE=share)
+  --agent-batch {off,on,lookup}               Batched multi-agent decode (on or lookup requires 4 or 8 cooperative agents)
+  --kv-mode {auto,off,verify,share}           Explicit KV sharing and transient verification mode
   --drain-timeouts-ms <ms,ms,ms,ms>           Graceful drain timeouts in milliseconds
   -h, --help                                  Show this help message and exit
 ";
@@ -631,7 +635,7 @@ impl HelpTopic {
             Self::VerifyBuild => VERIFY_BUILD_HELP_TEXT,
             Self::Serve => SERVE_HELP_TEXT,
             Self::ServeQwen4 => {
-                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072] [--native-memory-gib 24..96] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prefill-swizzle|--no-prefill-swizzle] [--qsa-prefill-fused|--no-qsa-prefill-fused] [--private-prefix-trace] [--diagnostic-errors|--no-diagnostic-errors] [--repetition-guard|--no-repetition-guard] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
+                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072|262144|524288|1048576] [--native-memory-gib 24..96] [--checkpoint-cap-gib 0..32] [--checkpoint-dir <dir>] [--checkpoint-floor-gib 0..100] [--checkpoint-policy recompute-cost|lru] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prefill-swizzle|--no-prefill-swizzle] [--qsa-prefill-fused|--no-qsa-prefill-fused] [--agents 1|4|8] [--agent-batch off|on|lookup] [--kv-mode auto|off|verify|share] [--private-prefix-trace] [--diagnostic-errors|--no-diagnostic-errors] [--repetition-guard|--no-repetition-guard] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
             }
             Self::Review => REVIEW_HELP_TEXT,
             Self::Pack => PACK_HELP_TEXT,
@@ -1169,6 +1173,7 @@ where
             let mut tool_enum_explicit = false;
             let mut tool_arg_explicit = false;
             let mut drafter_explicit = false;
+            let mut repetition_guard_explicit = false;
             let mut i = 0;
             while i < rest.len() {
                 let (flag, inline_val) = split_inline_value(&rest[i]);
@@ -1212,6 +1217,13 @@ where
                             | "--verify-nax-m8"
                             | "--no-verify-nax-m8"
                             | "--native-verify-nax-m8"
+                            | "--checkpoint-cap-gib"
+                            | "--checkpoint-ssd-budget-gib"
+                            | "--checkpoint-dir"
+                            | "--checkpoint-ssd-dir"
+                            | "--checkpoint-floor-gib"
+                            | "--checkpoint-ssd-floor-gib"
+                            | "--checkpoint-policy"
                             | "--native-memory-gib"
                             | "--memory-budget-gib"
                             | "--request-timeout-seconds"
@@ -1248,6 +1260,9 @@ where
                             | "--shared-prefix-cache"
                             | "--no-shared-prefix-cache"
                             | "--parked-lanes-mib"
+                            | "--agents"
+                            | "--agent-batch"
+                            | "--kv-mode"
                             | "--output-packet"
                             | "--first-output-packet"
                             | "--speed-preset"
@@ -1349,6 +1364,7 @@ where
                             )));
                         }
                         opts.prefill_dense = val;
+                        opts.prefill_dense_explicit = true;
                         prefill_dense_explicit = true;
                     }
                     "--prefill-grouped" => {
@@ -1364,6 +1380,7 @@ where
                             )));
                         }
                         opts.prefill_grouped = val;
+                        opts.prefill_grouped_explicit = true;
                         prefill_grouped_explicit = true;
                     }
                     "--known-token-capacity" => {
@@ -1385,14 +1402,17 @@ where
                             flag,
                             inline_val,
                             &mut i,
-                            "requires 8192, 32768, 65536 or 131072",
+                            "requires 8192, 32768, 65536, 131072, 262144, 524288 or 1048576",
                         )?;
                         let ctx = val.parse::<u32>().map_err(|_| {
                             CliError::Usage(format!("invalid {flag} integer: {val}"))
                         })?;
-                        if !matches!(ctx, 8_192 | 32_768 | 65_536 | 131_072) {
+                        if !matches!(
+                            ctx,
+                            8_192 | 32_768 | 65_536 | 131_072 | 262_144 | 524_288 | 1_048_576
+                        ) {
                             return Err(CliError::Usage(format!(
-                                "invalid {flag} '{ctx}' (expected 8192, 32768, 65536 or 131072)"
+                                "invalid {flag} '{ctx}' (expected 8192, 32768, 65536, 131072, 262144, 524288 or 1048576)"
                             )));
                         }
                         opts.context_length = ctx;
@@ -1588,19 +1608,16 @@ where
                         opts.speed_preset = true;
                     }
                     "--native-memory-gib" | "--memory-budget-gib" => {
-                        let val = take_val(flag, inline_val, &mut i, "requires 24..96")?;
+                        let val =
+                            take_val(flag, inline_val, &mut i, "requires a memory budget in GiB")?;
                         let mem_gib = val.parse::<u32>().map_err(|_| {
                             CliError::Usage(format!("invalid {flag} integer: {val}"))
                         })?;
-                        if !(24..=96).contains(&mem_gib) {
-                            return Err(CliError::Usage(format!(
-                                "invalid {flag} '{mem_gib}' (expected 24..96)"
-                            )));
-                        }
-                        if model == layout::ModelProfile::FlashNext && mem_gib != 96 {
-                            return Err(CliError::Usage(
-                                "Flash-Next requires --native-memory-gib 96".to_owned(),
-                            ));
+                        if !(24..=96).contains(&mem_gib)
+                            && !(model == layout::ModelProfile::FlashNext
+                                && matches!(mem_gib, 104 | 116))
+                        {
+                            return Err(CliError::Usage(format!("unsupported {flag} '{mem_gib}'")));
                         }
                         opts.native_memory_gib = Some(mem_gib);
                     }
@@ -1925,10 +1942,12 @@ where
                     "--repetition-guard" => {
                         forbid_val(flag, inline_val)?;
                         opts.repetition_guard = true;
+                        repetition_guard_explicit = true;
                     }
                     "--no-repetition-guard" => {
                         forbid_val(flag, inline_val)?;
                         opts.repetition_guard = false;
+                        repetition_guard_explicit = true;
                     }
                     "--checkpoint-dir" | "--checkpoint-ssd-dir" => {
                         let val = take_val(flag, inline_val, &mut i, "requires a directory path")?;
@@ -1974,6 +1993,41 @@ where
                     "--overlap-prefill" => {
                         forbid_val(flag, inline_val)?;
                         opts.overlap_prefill = true;
+                    }
+                    "--agents" => {
+                        let val = take_val(flag, inline_val, &mut i, "requires 1, 4 or 8")?;
+                        let n = val.parse::<u32>().map_err(|_| {
+                            CliError::Usage(format!("invalid --agents integer: {val}"))
+                        })?;
+                        if !matches!(n, 1 | 4 | 8) {
+                            return Err(CliError::Usage(format!(
+                                "invalid --agents '{n}' (expected 1, 4 or 8)"
+                            )));
+                        }
+                        opts.agents = Some(n);
+                    }
+                    "--agent-batch" => {
+                        let val = take_val(flag, inline_val, &mut i, "requires off, on or lookup")?;
+                        if !matches!(val.as_str(), "off" | "on" | "lookup") {
+                            return Err(CliError::Usage(format!(
+                                "invalid --agent-batch '{val}' (expected off, on or lookup)"
+                            )));
+                        }
+                        opts.agent_batch = Some(val);
+                    }
+                    "--kv-mode" => {
+                        let val = take_val(
+                            flag,
+                            inline_val,
+                            &mut i,
+                            "requires auto, off, verify or share",
+                        )?;
+                        if !matches!(val.as_str(), "auto" | "off" | "verify" | "share") {
+                            return Err(CliError::Usage(format!(
+                                "invalid --kv-mode '{val}' (expected auto, off, verify or share)"
+                            )));
+                        }
+                        opts.kv_mode = Some(val);
                     }
                     "--drain-timeouts-ms" => {
                         let val = take_val(
@@ -2026,6 +2080,9 @@ where
             }
             if opts.speed_preset {
                 if model == layout::ModelProfile::Qwen4 {
+                    if !repetition_guard_explicit {
+                        opts.repetition_guard = true;
+                    }
                     if !drafter_explicit {
                         opts.drafter = "dflash2".to_owned();
                     }
@@ -2169,6 +2226,7 @@ where
             if !parked_lanes_explicit && opts.shared_prefix_cache.unwrap_or(true) {
                 opts.parked_lanes_mib = SPEED_PRESET_PARKED_LANES_MIB;
             }
+            serve::validate_worker_budget(&opts, model).map_err(CliError::Usage)?;
             Command::Serve(Box::new(opts))
         }
         "review" => {
@@ -2228,6 +2286,21 @@ where
                             ));
                         }
                         opts.legacy_history_path = Some(PathBuf::from(v));
+                    }
+                    "--verify-claims" => {
+                        opts.verify_claims = Some(
+                            match inline_val {
+                                None => "deferred",
+                                Some("auto") => "auto",
+                                Some("audit") => "audit",
+                                _ => {
+                                    return Err(CliError::Usage(
+                                        "use --verify-claims, --verify-claims=auto or --verify-claims=audit".into(),
+                                    ));
+                                }
+                            }
+                            .into(),
+                        );
                     }
                     "--evidence-ledger" if inline_val.is_none() => {
                         if opts.explicit_mode == Some(review::session::ReviewMode::Stock) {
@@ -3117,7 +3190,31 @@ mod tests {
                 .is_ok()
             );
         }
-        assert!(parse_args(["--model", "qwen4", "serve", "--checkpoint-cap-gib", "8.0"]).is_err());
+        let Command::Serve(ssd) =
+            parse_args(["--model", "qwen4", "serve", "--checkpoint-cap-gib", "8.0"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected serve")
+        };
+        for asset in [
+            serve::SpeculativeAsset::Off,
+            serve::SpeculativeAsset::Qwen4DFlash2(std::path::Path::new("/tmp/df")),
+        ] {
+            let mut opts = (*ssd).clone();
+            if asset != serve::SpeculativeAsset::Off {
+                opts.drafter = "dflash2".into();
+                opts.dflash2_dir = Some("/tmp/df".into());
+            }
+            let flags =
+                serve::build_carrier_flags(&opts, asset, std::path::Path::new("/tmp/state"))
+                    .unwrap();
+            assert!(
+                flags
+                    .windows(2)
+                    .any(|pair| pair == ["--checkpoint-cap-gib", "8"])
+            );
+        }
         assert!(parse_args(["--model", "qwen4", "serve", "--speed-preset"]).is_ok());
         assert!(parse_args(["--model", "qwen4", "serve", "--drafter", "dflash2"]).is_ok());
         assert!(
@@ -4003,6 +4100,31 @@ mod tests {
     }
 
     #[test]
+    fn speed_preset_repetition_guard_is_qwen4_only_and_respects_explicit_values() {
+        for (model, flags, expected) in [
+            ("qwen4", vec!["--speed-preset"], true),
+            (
+                "qwen4",
+                vec!["--no-repetition-guard", "--speed-preset"],
+                false,
+            ),
+            (
+                "qwen4",
+                vec!["--speed-preset", "--no-repetition-guard"],
+                false,
+            ),
+            ("flash-next", vec!["--speed-preset"], false),
+        ] {
+            let mut args = vec!["--model", model, "serve"];
+            args.extend(flags);
+            let Command::Serve(opts) = parse_args(args).unwrap().command else {
+                panic!("expected serve");
+            };
+            assert_eq!(opts.repetition_guard, expected);
+        }
+    }
+
+    #[test]
     fn speed_preset_preserves_explicit_packet_overrides_in_either_order() {
         use crate::serve::build_carrier_flags;
         let Command::Serve(defaults) = parse_args(["serve"]).unwrap().command else {
@@ -4695,18 +4817,43 @@ mod tests {
         assert!(!ctx64_flags.iter().any(|arg| arg == "--context-length"));
 
         for flag in ["--context-length", "--native-context-length"] {
-            for (raw, expected) in [("8192", 8_192), ("32768", 32_768), ("131072", 131_072)] {
-                let Command::Serve(ctx_opts) = parse_args(["serve", flag, raw]).unwrap().command
-                else {
+            for (raw, expected) in [
+                ("8192", 8_192),
+                ("32768", 32_768),
+                ("131072", 131_072),
+                ("262144", 262_144),
+                ("524288", 524_288),
+                ("1048576", 1_048_576),
+            ] {
+                let args = if expected > 131_072 {
+                    parse_args([
+                        "--model",
+                        "qwen4",
+                        "serve",
+                        "--drafter",
+                        "dflash2",
+                        "--dflash2-dir",
+                        "/tmp/dflash2",
+                        flag,
+                        raw,
+                    ])
+                } else {
+                    parse_args(["serve", flag, raw])
+                };
+                let Command::Serve(ctx_opts) = args.unwrap().command else {
                     panic!("expected Serve");
                 };
                 assert_eq!(ctx_opts.context_length, expected);
                 let ctx_flags = build_carrier_flags(
                     &ctx_opts,
-                    SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf")),
+                    if expected > 131_072 {
+                        SpeculativeAsset::Qwen4DFlash2(Path::new("/tmp/dflash2"))
+                    } else {
+                        SpeculativeAsset::MtpSidecar(Path::new("/tmp/mtp.gguf"))
+                    },
                     Path::new("/tmp/state"),
                 )
-                .unwrap();
+                .unwrap_or_else(|e| panic!("context {expected}: {e}"));
                 assert!(
                     ctx_flags
                         .windows(2)
@@ -4714,7 +4861,98 @@ mod tests {
                 );
             }
         }
-        for bad in ["0", "4096", "16384", "100000", "262144", "abc"] {
+        for bad in ["16384", "262145", "1048577", "4294967296"] {
+            assert!(parse_args(["--model", "qwen4", "serve", "--context-length", bad]).is_err());
+        }
+        let Command::Serve(flash) = parse_args([
+            "serve",
+            "--drafter",
+            "dflash2",
+            "--dflash2-dir",
+            "/tmp/dflash2",
+            "--context-length",
+            "262144",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve")
+        };
+        let flash_flags = build_carrier_flags(
+            &flash,
+            SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+            Path::new("/tmp/state"),
+        )
+        .unwrap();
+        assert!(
+            flash_flags
+                .windows(2)
+                .any(|pair| pair == ["--context-length", "262144"])
+        );
+        for (ctx, budget) in [("524288", "104"), ("1048576", "116")] {
+            let Command::Serve(opts) = parse_args([
+                "serve",
+                "--native-memory-gib",
+                budget,
+                "--drafter",
+                "dflash2",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+                "--context-length",
+                ctx,
+            ])
+            .unwrap()
+            .command
+            else {
+                panic!("expected Serve")
+            };
+            let flags = serve::build_carrier_flags_with_metal4(
+                &opts,
+                SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+                Path::new("/tmp/state"),
+                true,
+            )
+            .unwrap();
+            for (flag, value) in [("--context-length", ctx), ("--native-memory-gib", budget)] {
+                assert!(flags.windows(2).any(|pair| pair == [flag, value]));
+            }
+            assert!(parse_args(["serve", "--native-memory-gib", budget]).is_err());
+            assert!(
+                parse_args([
+                    "serve",
+                    "--context-length",
+                    ctx,
+                    "--native-memory-gib",
+                    "96"
+                ])
+                .is_err()
+            );
+            assert!(
+                parse_args([
+                    "--model",
+                    "qwen4",
+                    "serve",
+                    "--context-length",
+                    ctx,
+                    "--native-memory-gib",
+                    budget
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            parse_args([
+                "serve",
+                "--context-length",
+                "524288",
+                "--native-memory-gib",
+                "116"
+            ])
+            .is_err()
+        );
+        for bad in [
+            "0", "4096", "16384", "100000", "262145", "524288", "1048576", "abc",
+        ] {
             assert!(parse_args(["serve", "--context-length", bad]).is_err());
         }
 
@@ -5698,8 +5936,8 @@ mod tests {
             );
         }
 
-        // 4. Qwen4 direct mode (--drafter off) also forwards --diagnostic-errors and --repetition-guard.
-        let Command::Serve(qwen_direct) = parse_args([
+        // 4. Qwen4 direct mode (--drafter off) forwards --diagnostic-errors and --repetition-guard across Qwen4 memory tiers without triggering Flash-Next's 96 GiB gate.
+        let Command::Serve(mut qwen_direct) = parse_args([
             "--model",
             "qwen4",
             "serve",
@@ -5713,18 +5951,328 @@ mod tests {
         else {
             panic!("expected Serve");
         };
-        let qwen_direct_flags =
-            serve::build_carrier_flags(&qwen_direct, serve::SpeculativeAsset::Off, state_dir)
+        for budget in [None, Some(25), Some(27), Some(36), Some(48)] {
+            qwen_direct.native_memory_gib = budget;
+            let qwen_direct_flags = serve::build_carrier_flags(
+                &qwen_direct,
+                serve::SpeculativeAsset::Qwen4Off,
+                state_dir,
+            )
+            .unwrap();
+            assert!(
+                qwen_direct_flags
+                    .windows(2)
+                    .any(|w| w == ["--diagnostic-errors", "on"])
+            );
+            assert!(
+                qwen_direct_flags
+                    .windows(2)
+                    .any(|w| w == ["--repetition-guard", "on"])
+            );
+        }
+    }
+
+    #[test]
+    fn multi_agent_cli_flags_and_ambient_perf_env_validate_before_weight_load() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+
+        let env_from = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, OsString)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), OsString::from(*v)))
+                .collect();
+            move |key: &str| -> Option<OsString> {
+                owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+            }
+        };
+
+        // 1. Both Flash-Next and Qwen4 `--help` advertise `--agents`, `--agent-batch`, and `--kv-mode`.
+        for help_args in [
+            &["serve", "--help"][..],
+            &["--model", "qwen4", "serve", "--help"][..],
+        ] {
+            let Command::PrintHelp(topic) = parse_args(help_args.iter().copied()).unwrap().command
+            else {
+                panic!("expected PrintHelp");
+            };
+            let text = topic.text();
+            assert!(text.contains("--agents"), "{text}");
+            assert!(text.contains("--agent-batch"), "{text}");
+            assert!(text.contains("--kv-mode"), "{text}");
+        }
+
+        // 2. `--agents 8 --agent-batch lookup` defaults `TOKSPUR_KV_MODE=share` and sets `TOKSPUR_AGENT_BATCH=lookup`.
+        let Command::Serve(mut qwen_agents) = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--speed-preset",
+            "--agents",
+            "8",
+            "--agent-batch",
+            "lookup",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        qwen_agents.dflash2_dir = Some(PathBuf::from("/tmp/dflash2"));
+        assert_eq!(qwen_agents.agents, Some(8));
+        assert_eq!(qwen_agents.agent_batch.as_deref(), Some("lookup"));
+        assert_eq!(qwen_agents.kv_mode, None);
+
+        let resolved =
+            serve::resolve_perf_env_with(&qwen_agents, layout::ModelProfile::Qwen4, env_from(&[]))
                 .unwrap();
-        assert!(
-            qwen_direct_flags
-                .windows(2)
-                .any(|w| w == ["--diagnostic-errors", "on"])
+        assert_eq!(resolved.agents, 8);
+        assert_eq!(resolved.kv_mode, "share");
+        assert_eq!(resolved.agent_batch, "lookup");
+        let mut server_env = BTreeMap::from([
+            ("TOKSPUR_PERF_BATCH".to_owned(), "lookup".to_owned()),
+            ("TOKSPUR_PERF_KV".to_owned(), "share".to_owned()),
+        ]);
+        serve::apply_perf_env(&resolved, &mut server_env);
+        assert_eq!(
+            server_env.get("TOKSPUR_AGENTS").map(String::as_str),
+            Some("8")
         );
+        assert_eq!(
+            server_env.get("TOKSPUR_KV_MODE").map(String::as_str),
+            Some("share")
+        );
+        assert_eq!(
+            server_env.get("TOKSPUR_AGENT_BATCH").map(String::as_str),
+            Some("lookup")
+        );
+        assert!(!server_env.contains_key("TOKSPUR_PERF_BATCH"));
+        assert!(!server_env.contains_key("TOKSPUR_PERF_KV"));
+
+        // 3. `--agent-batch on` maps to `TOKSPUR_AGENT_BATCH=1` and accepts `TOKSPUR_AGENTS=4` from ambient env.
+        let Command::Serve(mut batch_via_env) = parse_args([
+            "--model",
+            "qwen4",
+            "serve",
+            "--speed-preset",
+            "--agent-batch",
+            "on",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        batch_via_env.dflash2_dir = Some(PathBuf::from("/tmp/dflash2"));
+        // Without `--agents 4|8` or `TOKSPUR_AGENTS=4|8`, `--agent-batch on` is rejected up front.
         assert!(
-            qwen_direct_flags
-                .windows(2)
-                .any(|w| w == ["--repetition-guard", "on"])
+            serve::validate_serve_options_for_model_with_env(
+                &batch_via_env,
+                layout::ModelProfile::Qwen4,
+                env_from(&[]),
+            )
+            .is_err()
+        );
+        // With `TOKSPUR_AGENTS=4` + `TOKSPUR_KV_MODE=share`, it succeeds and normalises to `"1"`.
+        let resolved_on = serve::resolve_perf_env_with(
+            &batch_via_env,
+            layout::ModelProfile::Qwen4,
+            env_from(&[("TOKSPUR_AGENTS", "4"), ("TOKSPUR_KV_MODE", "share")]),
+        )
+        .unwrap();
+        assert_eq!(resolved_on.agent_batch_to_set, Some("1"));
+
+        // 4. Invalid CLI values, conflicting CLI/env or primary/alias env vars, and incompatible serving flags fail closed.
+        for bad_cli in [
+            &["serve", "--agents", "2"][..],
+            &["serve", "--agent-batch", "auto"][..],
+            &["serve", "--kv-mode", "transient"][..],
+        ] {
+            assert!(parse_args(bad_cli.iter().copied()).is_err(), "{bad_cli:?}");
+        }
+
+        // Conflicting `--agents 8` with `TOKSPUR_AGENTS=4` or `TOKSPUR_KV_MODE=off`, or primary vs `TOKSPUR_PERF_*` mismatch:
+        for bad_env in [
+            &[("TOKSPUR_AGENTS", "4")][..],
+            &[("TOKSPUR_KV_MODE", "off")][..],
+            &[("TOKSPUR_AGENT_BATCH", "off")][..],
+            &[("TOKSPUR_QSA_RANGE", "9")][..],
+            &[("TOKSPUR_QSA_RANGE", "1"), ("TOKSPUR_PERF_QSA_RANGE", "2")][..],
+        ] {
+            assert!(
+                serve::validate_serve_options_for_model_with_env(
+                    &qwen_agents,
+                    layout::ModelProfile::Qwen4,
+                    env_from(bad_env),
+                )
+                .is_err(),
+                "expected refusal for {bad_env:?}"
+            );
+        }
+
+        // Incompatible flags with `share` / `agents > 1`:
+        // `--checkpoint-cap-gib > 0`, `--drafter != dflash2`, `--no-shared-prefix-cache`, `--parked-lanes-mib 0`.
+        for mutate in [
+            |o: &mut ServeOptions| o.checkpoint_cap_gib = Some(4.0),
+            |o: &mut ServeOptions| {
+                o.drafter = "mtp".to_owned();
+                o.dflash2_dir = None;
+                o.dflash2_vocab_gather = None;
+                o.dflash2_proposal_schedule = None;
+                o.dflash2_max_drafts = None;
+                o.dflash2_defer_context = None;
+                o.dflash2_lookup = "off".to_owned();
+            },
+            |o: &mut ServeOptions| {
+                o.shared_prefix_cache = Some(false);
+                o.parked_lanes_mib = 0;
+            },
+            |o: &mut ServeOptions| o.parked_lanes_mib = 0,
+        ] {
+            let mut broken = (*qwen_agents).clone();
+            mutate(&mut broken);
+            assert!(
+                serve::validate_serve_options_for_model_with_env(
+                    &broken,
+                    layout::ModelProfile::Qwen4,
+                    env_from(&[]),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn extended_context_and_flash_next_1m_cli_guards_and_nax_promotions() {
+        // 1. Extended contexts (>131,072) reject BOTH `drafter == "mtp"` AND `drafter == "off"`.
+        for ctx in [262_144u32, 524_288, 1_048_576] {
+            let mut mtp_opts = ServeOptions {
+                context_length: ctx,
+                drafter: "mtp".to_owned(),
+                ..ServeOptions::default()
+            };
+            let mtp_err =
+                serve::validate_serve_options_for_model(&mtp_opts, layout::ModelProfile::Qwen4)
+                    .unwrap_err();
+            assert_eq!(
+                mtp_err.to_string(),
+                "The MTP sidecar supports up to 131072 tokens. Use DFlash2 for longer prompts."
+            );
+
+            mtp_opts.drafter = "off".to_owned();
+            let off_err =
+                serve::validate_serve_options_for_model(&mtp_opts, layout::ModelProfile::Qwen4)
+                    .unwrap_err();
+            assert_eq!(
+                off_err.to_string(),
+                "Contexts above 131072 tokens require --drafter dflash2."
+            );
+        }
+
+        // 2. Flash-Next at 1,048,576 tokens promotes NAX prefill + NAX/M8 verification + fused QSA without `--speed-preset`
+        //    when `host_metal4 == true`, and refuses `!host_metal4`.
+        let Command::Serve(mut flash_1m) = parse_args_with_metal4(
+            [
+                "serve",
+                "--drafter",
+                "dflash2",
+                "--context-length",
+                "1048576",
+                "--native-memory-gib",
+                "116",
+            ],
+            true,
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected Serve");
+        };
+        flash_1m.dflash2_dir = Some(PathBuf::from("/tmp/dflash2"));
+        assert!(!flash_1m.speed_preset);
+        assert!(!flash_1m.prefill_dense_explicit);
+        assert!(!flash_1m.prefill_grouped_explicit);
+
+        let no_metal4_err = serve::build_carrier_flags_with_metal4(
+            &flash_1m,
+            SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+            Path::new("/tmp/state"),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            no_metal4_err.to_string(),
+            "Flash-Next at 1048576 tokens requires Metal 4 NAX"
+        );
+
+        let promoted = serve::build_carrier_flags_with_metal4(
+            &flash_1m,
+            SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+            Path::new("/tmp/state"),
+            true,
+        )
+        .unwrap();
+        for expected_pair in [
+            ["--context-length", "1048576"],
+            ["--native-memory-gib", "116"],
+            ["--native-prefill-dense", "nax"],
+            ["--native-prefill-grouped", "nax"],
+            ["--native-prefill-hc-rows", "on"],
+            ["--native-verify-nax", "on"],
+            ["--native-verify-nax-m8", "on"],
+            ["--native-qsa-prefill-fused", "on"],
+        ] {
+            assert!(
+                promoted.windows(2).any(|w| w == expected_pair),
+                "missing {expected_pair:?} in {promoted:?}"
+            );
+        }
+        // Flash-Next must NOT pass `--native-q8-tile64-cache` on argv (enabled by default in `target.cpp`).
+        assert!(!promoted.iter().any(|f| f == "--native-q8-tile64-cache"));
+
+        // 3. Explicit incompatible Flash-Next 1M flags are rejected up front.
+        for bad_extra in [
+            &["--raw-gguf"][..],
+            &["--derived-pack", "/tmp/tokspur-pack-v2.asa.gguf"][..],
+            &["--no-qsa-prefill-fused"][..],
+            &["--prefill-dense", "f32-staged"][..],
+            &["--prefill-grouped", "f32"][..],
+            &["--no-verify-nax"][..],
+            &["--no-verify-nax-m8"][..],
+        ] {
+            let mut argv = vec![
+                "serve",
+                "--drafter",
+                "dflash2",
+                "--dflash2-dir",
+                "/tmp/dflash2",
+                "--context-length",
+                "1048576",
+                "--native-memory-gib",
+                "116",
+            ];
+            argv.extend_from_slice(bad_extra);
+            let Command::Serve(bad_opts) = parse_args_with_metal4(argv, true).unwrap().command
+            else {
+                panic!("expected Serve");
+            };
+            assert!(
+                serve::build_carrier_flags_with_metal4(
+                    &bad_opts,
+                    SpeculativeAsset::DFlash2Dir(Path::new("/tmp/dflash2")),
+                    Path::new("/tmp/state"),
+                    true,
+                )
+                .is_err(),
+                "expected Flash-Next 1M refusal for {bad_extra:?}"
+            );
+        }
+
+        let mut tile64_off = (*flash_1m).clone();
+        tile64_off.q8_tile64_cache = Some(false);
+        assert!(
+            serve::validate_serve_options_for_model(&tile64_off, layout::ModelProfile::FlashNext)
+                .is_err()
         );
     }
 }

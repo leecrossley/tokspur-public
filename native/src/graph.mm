@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "tokspur/context_length.hpp"
 #include "tokspur/carrier_phase.hpp"
 #include "tokspur/graph.hpp"
 #include "tokspur/gguf.hpp"
@@ -59,6 +60,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <sys/sysctl.h>
 #include <cmath>
 #include <cstdio>
@@ -231,6 +233,8 @@ bool planar_v3_kernel(const char* name) {
                     std::strcmp(name, "planar_moe_down_m16") == 0 ||
                     std::strcmp(name, "planar_q4k_gate_up_swiglu_rows") == 0 ||
                     std::strcmp(name, "planar_q4k_down_rows") == 0 ||
+                    std::strcmp(name, "planar_q4k_ordered_gate_up_swiglu_rows") == 0 ||
+                    std::strcmp(name, "planar_q4k_ordered_down_rows") == 0 ||
                     std::strcmp(name, "nax_grouped_moe_gate_up_swiglu_v3") == 0 ||
                     std::strcmp(name, "nax_grouped_moe_down_v3") == 0 ||
                     std::strcmp(name, "planar_grouped_moe_gate_up_swiglu_v3_m32") == 0 ||
@@ -243,6 +247,7 @@ NSUInteger planar_v3_weight_binding_limit(const char* name) {
         std::strcmp(name, "planar_moe_gate_up_swiglu_m8") == 0 ||
         std::strcmp(name, "planar_moe_gate_up_swiglu_m16") == 0 ||
         std::strcmp(name, "planar_q4k_gate_up_swiglu_rows") == 0 ||
+        std::strcmp(name, "planar_q4k_ordered_gate_up_swiglu_rows") == 0 ||
         std::strcmp(name, "nax_grouped_moe_gate_up_swiglu_v3") == 0 ||
         std::strcmp(name, "planar_grouped_moe_gate_up_swiglu_v3_m32") == 0) return 2;
     if (std::strcmp(name, "planar_moe_down_m1") == 0 ||
@@ -250,6 +255,7 @@ NSUInteger planar_v3_weight_binding_limit(const char* name) {
         std::strcmp(name, "planar_moe_down_m8") == 0 ||
         std::strcmp(name, "planar_moe_down_m16") == 0 ||
         std::strcmp(name, "planar_q4k_down_rows") == 0 ||
+        std::strcmp(name, "planar_q4k_ordered_down_rows") == 0 ||
         std::strcmp(name, "nax_grouped_moe_down_v3") == 0 ||
         std::strcmp(name, "planar_grouped_moe_down_v3_m32") == 0) return 1;
     return 0;
@@ -433,6 +439,8 @@ struct MetalGraph::Impl {
         uint64_t source_file_offset = 0;
         // Declared last so aliases die before the buffer and its mapped source.
         std::map<std::pair<uint64_t, uint64_t>, BindingAlias> capture_aliases;
+        bool separate_q8 = false;
+        bool tile_only = false;
     };
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -879,6 +887,7 @@ struct MetalGraph::Impl {
     bool q8_tile64_cache = q8_tile64_cache_enabled;
     bool q8_tile64_cache_configured = false;
     bool q8_tile64_ready = false;
+    bool compact_q8 = false;
 #ifdef TOKSPUR_PRIVATE_Q8_MPP
     std::set<Q8MppLayout> q8_mpp_prepared;
 #endif
@@ -1376,7 +1385,7 @@ struct MetalGraph::Impl {
         thread_check();
         require(view.owner == owner && view.slot < allocations.size(), "foreign or invalid GPU view");
         const auto& result = allocations[view.slot];
-        require(result.buffer && view.offset <= result.requested && view.bytes && view.bytes <= result.requested - view.offset, "released or out-of-bounds GPU view");
+        require((result.buffer || result.tile_only) && view.offset <= result.requested && view.bytes && view.bytes <= result.requested - view.offset, "released or out-of-bounds GPU view");
         require(!writable || !result.immutable, "immutable GPU allocation cannot be an output");
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
         if (writable && grouped_routes_active) for (const auto& route : grouped_routes_views)
@@ -1564,6 +1573,7 @@ struct MetalGraph::Impl {
     void bind(GpuView view, NSUInteger index, bool output = false) {
         TOKSPUR_CARRIER_PHASE(encoding);
         const auto& item = allocation(view, output);
+        if (item.tile_only) throw FormatError("raw binding of a Tile64-only matrix in " + std::string(selected.kernel));
         if (output && !recording) {
             record_gpu_write_span(view.slot, view.offset, checked_add(view.offset, view.bytes));
         }
@@ -1764,6 +1774,7 @@ struct MetalGraph::Impl {
                 std::strcmp(name, "planar_moe_build_union_m16") == 0 ||
                 std::strcmp(name, "verify_fused_hc_write_rms_rows") == 0 ||
                 std::strcmp(name, "graph_route_batch") == 0))
+            || (minimum_threads == 32 && std::strcmp(name, "qsa_pack_kv") == 0)
             , "unsupported threadgroup capability for the selected kernel");
 #if !defined(TOKSPUR_PRIVATE_PIPELINE_LOOKUP) || !TOKSPUR_PRIVATE_PIPELINE_LOOKUP || defined(TOKSPUR_PRIVATE_DISPATCH_GRAPH)
         const auto text_key = [&] {
@@ -2508,9 +2519,51 @@ struct MetalGraph::Impl {
     }
 };
 
+const char* read_env_with_alias(const char* primary, const char* legacy_alias) {
+    const char* a = std::getenv(primary);
+    const char* b = std::getenv(legacy_alias);
+    if (a && b && std::string_view(a) != std::string_view(b)) {
+        throw FormatError(std::string(primary) + " conflicts with " + legacy_alias);
+    }
+    return a ? a : b;
+}
+
+namespace {
+bool metal4_allowed() {
+    const char* value = std::getenv("TOKSPUR_FORCE_METAL32");
+    if (!value) return true;
+    require(std::strcmp(value, "0") == 0 || std::strcmp(value, "1") == 0, "TOKSPUR_FORCE_METAL32 must be 0 or 1");
+    return std::strcmp(value, "0") == 0;
+}
+
+std::optional<std::filesystem::path> nax_library_path(id<MTLDevice> device, const std::filesystem::path& owned) {
+    if (@available(macOS 26.0, *)) {
+        if (device && [device supportsFamily:MTLGPUFamilyMetal4] &&
+            [device supportsFamily:static_cast<MTLGPUFamily>(1010)] && // Apple10 (M5+ NAX)
+            owned.filename() == "tokspur-owned.metallib") {
+            const auto path = owned.parent_path() / "tokspur-nax.metallib";
+            std::error_code ec;
+            if (std::filesystem::exists(path, ec) && !ec) return path;
+        }
+    }
+    return std::nullopt;
+}
+} // namespace
+
+bool MetalGraph::metal4_available(const std::filesystem::path& owned_library) {
+    @autoreleasepool {
+        return metal4_allowed() && nax_library_path(MTLCreateSystemDefaultDevice(), owned_library).has_value();
+    }
+}
+
 MetalGraph::MetalGraph(const std::filesystem::path& owned_library, uint64_t byte_budget) : impl_(std::make_unique<Impl>()) {
     @autoreleasepool {
         auto& p = *impl_;
+        if (const char* value = read_env_with_alias("TOKSPUR_QSA_RANGE", "TOKSPUR_PERF_QSA_RANGE")) {
+            const std::string_view mode(value);
+            require(mode == "0" || mode == "1" || mode == "2", "TOKSPUR_QSA_RANGE requires 0, 1 or 2");
+            qsa_range_mode_ = mode == "2" ? 2u : (mode == "1" ? 1u : 0u);
+        }
         if (const char* value = std::getenv("TOKSPUR_DUMP_PLANAR_UNION_PROFILE")) {
             require(std::strcmp(value, "0") == 0 || std::strcmp(value, "1") == 0, "planar union diagnostic selector must be 0 or 1");
             p.planar_union_profile_enabled = std::strcmp(value, "1") == 0;
@@ -2518,10 +2571,7 @@ MetalGraph::MetalGraph(const std::filesystem::path& owned_library, uint64_t byte
             require(!p.planar_union_profile_enabled, "planar union diagnostic requires the NAX carrier build");
 #endif
         }
-        if (const char* value = std::getenv("TOKSPUR_FORCE_METAL32")) {
-            require(std::strcmp(value, "0") == 0 || std::strcmp(value, "1") == 0, "TOKSPUR_FORCE_METAL32 must be 0 or 1");
-            if (std::strcmp(value, "1") == 0) p.allow_metal4 = false;
-        }
+        p.allow_metal4 = metal4_allowed();
         p.device = MTLCreateSystemDefaultDevice();
         if (!p.device) throw FormatError("no Metal device for owned graph");
         p.ledger.budget = byte_budget;
@@ -2538,26 +2588,18 @@ MetalGraph::MetalGraph(const std::filesystem::path& owned_library, uint64_t byte
             "diagnostic metallib is refused by serving graphs");
 #endif
         if (!p.library) throw metal_error("loading owned graph library", error);
-        bool gpu_supports_nax = false;
-        if (@available(macOS 26.0, *)) {
-            gpu_supports_nax = [p.device supportsFamily:MTLGPUFamilyMetal4] &&
-                [p.device supportsFamily:static_cast<MTLGPUFamily>(1010)]; // MTLGPUFamilyApple10 (M5+ NAX)
-        }
-        if (gpu_supports_nax && owned_library.filename() == "tokspur-owned.metallib") {
-            const auto nax_path = owned_library.parent_path() / "tokspur-nax.metallib";
-            std::error_code ec;
-            if (std::filesystem::exists(nax_path, ec) && !ec) {
-                NSError* nax_error = nil;
-                p.nax_library = [p.device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:nax_path.c_str()]] error:&nax_error];
-                require(!p.nax_library || [p.nax_library newFunctionWithName:@"probe_unchecked"] == nil,
-                    "probe-only metallib is refused by serving graphs");
+        if (const auto path = nax_library_path(p.device, owned_library)) {
+            const auto& nax_path = *path;
+            NSError* nax_error = nil;
+            p.nax_library = [p.device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:nax_path.c_str()]] error:&nax_error];
+            require(!p.nax_library || [p.nax_library newFunctionWithName:@"probe_unchecked"] == nil,
+                "probe-only metallib is refused by serving graphs");
 #ifndef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
-                require(!p.nax_library || [p.nax_library newFunctionWithName:@"graph_capture_routes"] == nil,
-                    "diagnostic metallib is refused by serving graphs");
+            require(!p.nax_library || [p.nax_library newFunctionWithName:@"graph_capture_routes"] == nil,
+                "diagnostic metallib is refused by serving graphs");
 #endif
-                if (!p.nax_library) throw metal_error("loading owned NAX graph library", nax_error);
-                p.device_supports_metal4 = true;
-            }
+            if (!p.nax_library) throw metal_error("loading owned NAX graph library", nax_error);
+            p.device_supports_metal4 = true;
         }
         const uint64_t flag_bytes = std::min(uint64_t(65536), byte_budget);
         p.error_flag = [p.device newBufferWithLength:flag_bytes options:MTLResourceStorageModeShared];
@@ -2716,13 +2758,16 @@ ImportedWeights MetalGraph::import_weights(std::shared_ptr<const ModelFiles> sou
         // Keep dense Q8 preparation from making adjacent expert weights resident through a shared Metal buffer.
         dense_q8 = tensor.type == 8 && tensor.dimensions.size() == 2;
 #endif
+        if (p.compact_q8 && slice.name.starts_with("blk.") && tensor.type == 8 && tensor.dimensions.size() == 2 &&
+            slice.offset == 0 && bytes == tensor.bytes && !slice.name.ends_with("_down.weight") &&
+            !slice.name.ends_with("_down_inject.weight")) dense_q8 = true;
         parts.push_back({location->second.shard, begin, bytes, dense_q8});
         ranges.push_back({location->second.shard, first, last, {}, dense_q8});
     }
     std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.shard == b.shard ? a.begin < b.begin : a.shard < b.shard; });
     std::vector<Region> merged; merged.reserve(ranges.size());
     for (auto r : ranges) {
-        if (!merged.empty() && r.shard == merged.back().shard && r.dense_q8 == merged.back().dense_q8 && r.begin <= merged.back().end &&
+        if (!merged.empty() && !(r.dense_q8 && p.compact_q8) && r.shard == merged.back().shard && r.dense_q8 == merged.back().dense_q8 && r.begin <= merged.back().end &&
             (!maximum_region_bytes || std::max(r.end, merged.back().end) - merged.back().begin <= maximum_region_bytes))
             merged.back().end = std::max(merged.back().end, r.end);
         else merged.push_back(r);
@@ -2752,6 +2797,7 @@ ImportedWeights MetalGraph::import_weights(std::shared_ptr<const ModelFiles> sou
 #ifdef TOKSPUR_PRIVATE_DISPATCH_GRAPH
             p.trace_allocation(slot, "owned immutable mapped weights", "import", false);
 #endif
+            p.allocations.back().separate_q8 = r.dense_q8 && p.compact_q8;
             p.ledger.live_bytes += charge; p.ledger.imported_backing_bytes += length;
             p.ledger.peak_bytes = std::max(p.ledger.peak_bytes, p.ledger.live_bytes); ++p.ledger.allocations;
             r.view = {p.owner, slot, 0, length}; result.regions.push_back(r.view);
@@ -2793,6 +2839,23 @@ GpuView MetalGraph::suballocate_draft_output_slice(GpuView output_weight_view, u
     if (impl_->q8_tile64_ready) impl_->refresh_draft_output_tile64_alias();
     return impl_->draft_output_slice_;
 }
+// Only the mutable delta is refreshed. It deliberately has no Tile64 alias.
+void MetalGraph::refresh_draft_rows(GpuView parent, GpuView delta, std::span<const uint32_t> ids, uint32_t channels) {
+    auto& p = *impl_; p.idle();
+    const auto src = p.allocation(parent).buffer;
+    const auto dst = p.allocation(delta, true).buffer;
+    require(src != dst && src.storageMode == MTLStorageModeShared && dst.storageMode == MTLStorageModeShared &&
+        src.contents && dst.contents && !p.ledger.live_captures && prefill_weight_layout(parent) == PrefillWeightLayout::gguf &&
+        channels >= 32 && channels <= 65536 && channels % 32 == 0, "prompt delta requires shared GGUF Q8 rows");
+    const uint64_t bytes = uint64_t(channels / 32) * 34;
+    require(ids.size() <= 4096 && ids.size() <= delta.bytes / bytes && parent.bytes % bytes == 0, "invalid prompt delta shape");
+    for (size_t i = 0; i < ids.size(); ++i) {
+        require(ids[i] < parent.bytes / bytes, "prompt token outside vocabulary");
+        std::memcpy(static_cast<std::byte*>(dst.contents) + delta.offset + i * bytes,
+            static_cast<const std::byte*>(src.contents) + parent.offset + uint64_t(ids[i]) * bytes, bytes);
+    }
+}
+
 GpuView MetalGraph::gather_draft_output_slice(GpuView output_weight_view, std::span<const uint32_t> token_ids, uint32_t channels) {
     auto& p = *impl_; p.idle();
     // Hold the buffer itself, not a reference into p.allocations: the allocate() below can grow that vector and move its elements.
@@ -2989,6 +3052,7 @@ std::vector<std::byte> MetalGraph::read(GpuView source) const {
     }
 #endif
     const auto& item = impl_->allocation(source);
+    require(item.buffer.storageMode == MTLStorageModeShared && item.buffer.contents, "GPU readback requires shared storage");
     const auto* first = static_cast<const std::byte*>(item.buffer.contents) + source.offset;
 #ifdef TOKSPUR_PRIVATE_DISPATCH_GRAPH
     impl_->trace_view("host_read", source, first);
@@ -3186,23 +3250,47 @@ void MetalGraph::release(GpuView full_buffer) {
     }
     impl_->allocations[full_buffer.slot].capture_aliases.clear();
     impl_->ledger.live_bytes -= item.charged;
-    if (item.source) {
+    if (item.source && !item.tile_only) {
         impl_->mapped_weight_residency.reset();
         impl_->ledger.imported_backing_bytes -= item.requested;
     }
+    impl_->allocations[full_buffer.slot].tile_only = false;
     impl_->allocations[full_buffer.slot].buffer = nil;
     impl_->allocations[full_buffer.slot].keepalive.reset();
     impl_->allocations[full_buffer.slot].source.reset();
     for (const auto& owned_alloc : owned_t64_to_release) release(owned_alloc);
 }
 GraphMemory MetalGraph::memory() const { impl_->thread_check(); return impl_->ledger; }
-void MetalGraph::configure_q8_tile64_cache(bool enabled) {
+void MetalGraph::configure_q8_tile64_cache(bool enabled, bool compact) {
     auto& p = *impl_; p.idle();
     require(!p.q8_tile64_cache_configured && !p.q8_tile64_ready && p.q8_tile64_entries.empty(),
         "Q8 Tile64 cache policy must be configured once before matrix preparation");
     require(!enabled || q8_tile64_cache_enabled, "Q8 Tile64 cache disabled at compile time");
+    require(!compact || enabled, "compact Q8 storage requires Tile64");
+    p.compact_q8 = compact;
     p.q8_tile64_cache = enabled;
     p.q8_tile64_cache_configured = true;
+}
+void MetalGraph::finish_compact_q8() {
+    auto& p = *impl_; p.idle();
+    require(p.compact_q8 && !p.mapped_weight_residency && !p.ledger.live_captures,
+        "compact Q8 preparation must precede captures and residency");
+    p.ensure_q8_tile64_all();
+    static_cast<void>(p.pipeline("dense_tile64_q8"));
+    for (const auto& [key, info] : p.q8_matrices) {
+        const auto [slot, offset, bytes] = key;
+        auto& a = p.allocations.at(slot);
+        if (!a.separate_q8 || !a.buffer || !info.src_layout) continue;
+        const auto* e = p.q8_tile64_entry({p.owner,slot,offset,bytes}, info.columns, info.rows);
+        if (!e || e->is_alias) continue;
+        require(a.source && a.immutable && a.capture_aliases.empty(), "expected isolated mapped Q8 input");
+        // Keep the identity used for view checks, with only the validated tile planes bound to Metal.
+        p.ledger.live_bytes -= a.charged;
+        p.ledger.imported_backing_bytes -= a.requested;
+        a.charged = 0;
+        a.tile_only = true;
+        a.buffer = nil;
+    }
 }
 bool MetalGraph::q8_tile64_cache() const {
     impl_->thread_check();
@@ -3215,7 +3303,7 @@ Q8Tile64CacheStats MetalGraph::q8_tile64_cache_stats() const {
     candidates.reserve(p.q8_matrices.size()); entries.reserve(p.q8_tile64_entries.size());
     for (const auto& [key, info] : p.q8_matrices) {
         const auto [slot, offset, bytes] = key;
-        if (slot >= p.allocations.size() || !p.allocations[slot].buffer) continue;
+        if (slot >= p.allocations.size() || (!p.allocations[slot].buffer && !p.allocations[slot].tile_only)) continue;
         Q8Tile64CacheCandidate candidate{bytes, q8_tile64_repack_bytes(info.columns, info.rows), std::nullopt};
         if (const auto* entry = p.q8_tile64_entry({p.owner, slot, offset, bytes}, info.columns, info.rows))
             candidate.cached_allocation_slot = entry->plane0.slot;
@@ -3532,7 +3620,7 @@ void MetalGraph::read_carrier_state_segments(std::span<const CarrierStateRead> r
     }
     uint64_t cursor = 0;
     for (const auto& read : reads) {
-        static_cast<void>(p.allocation(read.storage));
+        require(p.allocation(read.storage).buffer != nil, "state readback requires live storage");
         require(!overlaps(read.storage, p.carrier_readback_staging) && read.bytes && read.source_offset <= read.storage.bytes &&
             read.bytes <= read.storage.bytes - read.source_offset && read.output_offset == cursor &&
             read.bytes <= destination.size() - cursor, "invalid or incomplete state-readback range");
@@ -5418,6 +5506,14 @@ void MetalGraph::gemv(uint32_t type, GpuView matrix, GpuView input, GpuView outp
     if (const auto* lane = p.lane_shape(matrix)) {
         require(lane->encoding == type && type == 8 && lane->columns == columns && lane->rows == rows && lane->experts == 1,
             "lane dense consumer shape mismatch");
+        if (p.allocations.at(matrix.slot).tile_only) {
+            const auto* tile = p.q8_tile64_entry(matrix, columns, rows);
+            require(tile, "missing sole Q8 projection storage");
+            p.select("dense_tile64_q8", uint32_t(-1), {columns, rows, 0, 0});
+            p.bind(tile->plane0, 0); p.bind(input, 1); p.bind(output, 2, true); p.bind(tile->meta, 4);
+            p.parameter(std::array<uint32_t, 4>{columns, rows, static_cast<uint32_t>(row_bytes), 1}, 3);
+            p.groups(MTLSizeMake((rows + 3) / 4, 1, 1)); return;
+        }
         if (rg4_eligible(true)) {
             require(p.q8_gemv_rg4_pending[1] < UINT64_MAX - p.q8_gemv_rg4_completed[1], "multi-SG lane Q8 GEMV route overflow");
             p.select("dense_lanes_q8_rg4", uint32_t(-1), {columns, rows, 0, 0}, 256);
@@ -8757,12 +8853,65 @@ void MetalGraph::dense_mm_q8_multiseg3(PrefillWeightLayout l0, GpuView w0, Prefi
 void MetalGraph::prepare_gdn_chunk() {
     auto& p = *impl_; p.idle();
     for (const auto* name : gdn_chunk_kernel_names) static_cast<void>(p.pipeline(name));
+    static_cast<void>(p.pipeline("gdn_chunk_conv_silu_prepare_agents"));
+    static_cast<void>(p.pipeline("gdn_chunk_fused_agents"));
     if (p.prefill_dense_nax || p.prefill_grouped_nax || p.verify_nax) {
         for (const auto* name : {"gdn_chunk_f32_nax", "gdn_chunk_rms_gate_nax", "gdn_chunk_rms_rows_nax", "gdn_chunk_rms_rows_fast"})
             static_cast<void>(p.pipeline(name));
     }
     if (p.prefill_dense_nax) static_cast<void>(p.pipeline("nax_gdn_proj_gates_f32"));
     p.gdn_chunk_prepared = true;
+}
+void MetalGraph::gdn_sequences(const GdnChunkDispatch& d, std::span<const GdnSequence> runs) {
+    auto& p = *impl_;
+    p.active();
+    const bool conv = d.op == GdnChunkOp::conv_silu_prepare;
+    require(!p.recording && !p.compatible_pipelines && p.gdn_chunk_prepared && d.params.mode == 1 &&
+        !runs.empty() && runs.size() <= 8 && (conv || d.op == GdnChunkOp::fused), "invalid GDN agent dispatch");
+    validate_gdn_chunk_dispatch(d, p.prefill_dense_nax);
+    const auto spec = gdn_chunk_spec(d);
+    const auto slots = conv ? std::array{1,2,4,5,6,-1} : std::array{1,2,3,4,5,8};
+    std::array<std::array<uint32_t,2>,8> spans{};
+    std::array<GpuView,14> inputs{}, outputs{};
+    size_t reads = 0, writes = 0;
+    uint32_t rows = 0;
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const auto& run = runs[i];
+        require(run.rows && run.rows <= d.params.rows - rows, "invalid GDN sequence extent");
+        spans[i] = {rows, run.rows};
+        rows += run.rows;
+        const auto src = conv ? run.accepted.convolution : run.accepted.matrix;
+        const auto dst = conv ? run.candidate.convolution : run.candidate.matrix;
+        require(src.bytes == d.buffers[0].bytes && dst.bytes == src.bytes &&
+            !(src.offset % 4 || dst.offset % 4), "GDN agent state extent");
+        inputs[reads++] = src;
+        outputs[writes++] = dst;
+    }
+    require(rows == d.params.rows, "incomplete GDN agent dispatch");
+    for (const int slot : slots) if (slot >= 0) {
+        if (spec.writes & (1u << slot)) outputs[writes++] = d.buffers[slot];
+        else inputs[reads++] = d.buffers[slot];
+    }
+    validate_disjoint(std::span(inputs).first(reads), std::span(outputs).first(writes));
+    p.select(conv ? "gdn_chunk_conv_silu_prepare_agents" : "gdn_chunk_fused_agents",
+        uint32_t(-1), {rows, uint32_t(runs.size()), d.params.heads, d.params.value_width});
+    for (size_t i = 0; i < slots.size(); ++i) if (slots[i] >= 0)
+        p.bind(d.buffers[slots[i]], i, spec.writes & (1u << slots[i]));
+    p.parameter(d.params, 6);
+    // Metal requires all eight pairs to be bound. Inactive pairs have no grid row.
+    for (size_t i = 0; i < 8; ++i) {
+        const auto lane = std::min(i, runs.size() - 1);
+        p.bind(inputs[lane], 8+i);
+        p.bind(outputs[lane], 16+i, true);
+    }
+    p.parameter(spans, 24);
+    uint32_t groups = spec.groups[0];
+    if (conv) {
+        uint32_t longest = 0;
+        for (const auto& run : runs) longest = std::max(longest, run.rows);
+        groups = (longest * d.params.key_heads + 3u) / 4u;
+    }
+    p.groups(MTLSizeMake(groups, runs.size(), 1));
 }
 void MetalGraph::gdn_chunk(const GdnChunkDispatch& dispatch) {
     auto& p = *impl_; p.active();
@@ -9163,7 +9312,32 @@ void MetalGraph::prepare_qsa_prefill() {
     }
     p.qsa_prefill_prepared = true;
 }
+namespace {
+void check_qsa_branches(const QsaBranches& b, uint32_t base, uint32_t rows, QsaShape shape) {
+    if (!b.count) {
+        require(!b.shift[0] && !b.root, "invalid contiguous QSA layout");
+        return;
+    }
+    require(b.root && b.count <= 8 && (b.count == 1 || b.count == rows) &&
+        (shape.query_heads == 16 || shape.query_heads == 24) && shape.kv_heads == 2 && shape.head_width == 256 &&
+        shape.index_heads == 4 && shape.index_width == 128 && shape.compression == 4 &&
+        base < shape.capacity && rows && rows <= shape.capacity - base, "invalid QSA branch dimensions");
+    uint32_t maximum = 0;
+    for (uint32_t i = 0; i < b.count; ++i) {
+        const uint32_t end = b.end[i];
+        require(end > b.root && end <= shape.capacity && b.shift[i] % 4u == 0 &&
+            b.shift[i] <= shape.capacity - end && (b.count > 1 || base >= b.root),
+            "invalid QSA branch range");
+        maximum = std::max(maximum, end);
+    }
+    require(maximum == base + rows, "incorrect QSA branch maximum");
+}
+}
 void MetalGraph::qsa_prefill_dispatch(QsaPrefillOp op, std::span<const GpuView> buffers, const std::array<uint32_t, 16>& parameters) {
+    qsa_dispatch(op, buffers, parameters, {});
+}
+void MetalGraph::qsa_dispatch(QsaPrefillOp op, std::span<const GpuView> buffers, const std::array<uint32_t,16>& parameters,
+                              const QsaBranches& branches) {
     auto& p = *impl_; p.active();
     require(!p.recording && !p.compatible_pipelines && p.qsa_prefill_prepared, "QSA prefill requires idle preparation and direct batches");
     validate_qsa_prefill_dispatch(op, buffers, parameters, p.prefill_dense_nax);
@@ -9173,14 +9347,31 @@ void MetalGraph::qsa_prefill_dispatch(QsaPrefillOp op, std::span<const GpuView> 
     if (use_nax_idx && op == QsaPrefillOp::index_scores &&
         parameters[2] == 4u && parameters[3] == 128u && (parameters[1] + parameters[0]) / 4u > parameters[6]) {
         spec.kernel = "nax_qsa_index_scores";
-        spec.groups = {((parameters[1] + parameters[0]) / 4u + 31u) / 32u, (parameters[0] + 7u) / 8u, 1u};
+        const uint32_t groups = ((parameters[1] + parameters[0]) / 4u + 31u) / 32u;
+        // A 128-group slab reuses 1 MiB of pooled keys across query tiles.
+        // Keep the original grid for short prefixes and single query tiles.
+        const auto width = qsa_range_mode() && parameters[0] > 8 && groups >= 256 ? 128u : groups;
+        spec.groups = {width, (parameters[0] + 7u) / 8u, (groups + width - 1u) / width};
+        if (branches.count > 1) {
+            const auto shared = branches.root / 128u;
+            spec.groups = {shared + (groups - shared) * branches.count, 1u, 1u};
+        }
     }
     require(spec.kernel && buffers.size() == spec.buffers && spec.threads[1] == 1 && spec.threads[2] == 1 &&
         (spec.threads[0] == 32 || spec.threads[0] == 128), "invalid QSA prefill binding specification");
     for (size_t i = 0; i < buffers.size(); ++i) static_cast<void>(p.allocation(buffers[i], spec.writable_mask & (1u << i)));
     p.select(spec.kernel, uint32_t(-1), {parameters[0], parameters[1], parameters[2], parameters[3]}, spec.threads[0]);
     for (size_t i = 0; i < buffers.size(); ++i) p.bind(buffers[i], i, spec.writable_mask & (1u << i));
-    p.parameter(parameters, 6);
+    static_assert(sizeof(QsaBranches) == 18 * sizeof(uint32_t));
+    auto args = parameters;
+    if (op == QsaPrefillOp::index_scores && use_nax_idx) {
+        p.parameter(branches, 5);
+    } else if (branches.count > 1) {
+        // The three existing selection kernels use only words 0..4.
+        std::copy_n(branches.end.begin(), branches.count, args.begin() + 7);
+        args[15] = branches.count;
+    }
+    p.parameter(args, 6);
     p.dispatch(true, MTLSizeMake(spec.groups[0], spec.groups[1], spec.groups[2]), MTLSizeMake(spec.threads[0], 1, 1));
 }
 bool MetalGraph::nax_qsa_attention_supported(QsaShape shape) const {
@@ -9203,8 +9394,11 @@ bool MetalGraph::verify_nax_qsa_attention_supported(QsaShape shape, uint32_t bas
         shape.token_budget && shape.token_budget % 4 == 0 && shape.token_budget / 4 <= 512;
 }
 void MetalGraph::nax_qsa_select_blocks(GpuView rotary_index_query, GpuView bf16_index_keys, GpuView selected_ids,
-    uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget) {
+    uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget, const QsaBranches& branches) {
     auto& p = *impl_; p.active();
+    check_qsa_branches(branches, base, rows, shape);
+    if (branches.count) require(bf16_index_keys.bytes >= uint64_t(shape.capacity / 4) * 128 * 2,
+        "undersized QSA branch index cache");
     require(!p.recording && !p.compatible_pipelines && p.qsa_prefill_prepared && nax_qsa_attention_supported(shape),
         "NAX QSA block selection requires prepared NAX QSA prefill and direct batches");
     require(rows && rows <= 2048 && base < shape.capacity && rows <= shape.capacity - base &&
@@ -9215,6 +9409,7 @@ void MetalGraph::nax_qsa_select_blocks(GpuView rotary_index_query, GpuView bf16_
     const uint32_t score_stride = ((chunk_max_blocks + 31u) / 32u) * 32u;
     const uint32_t sel_stride = ((score_stride + 511u) / 512u) * block_budget;
     const uint32_t idx_stripe = qsa_nax_indexer_stripe(base, rows, block_budget);
+    require(branches.count <= 1 || rows <= idx_stripe, "QSA branch stripe exceeds scratch");
     const uint64_t scores_bytes = uint64_t(idx_stripe) * score_stride * 4ull;
     const uint64_t sel_bytes = uint64_t(idx_stripe) * sel_stride * 4ull;
     require(p.nax_bf16_scratch.bytes >= scores_bytes + 4ull * sel_bytes, "NAX QSA indexer scratch too small");
@@ -9232,36 +9427,58 @@ void MetalGraph::nax_qsa_select_blocks(GpuView rotary_index_query, GpuView bf16_
         const auto iq_slice = slice(rotary_index_query, uint64_t(first) * iq * 4ull, uint64_t(sn) * iq * 4ull);
         const auto id_slice = slice(selected_ids, uint64_t(first) * block_budget * 4ull, uint64_t(sn) * block_budget * 4ull);
         const std::array<GpuView, 3> b_scores{iq_slice, bf16_index_keys, scores};
-        qsa_prefill_dispatch(QsaPrefillOp::index_scores, b_scores,
-            {sn, sb, shape.index_heads, shape.index_width, score_stride, iq, block_budget});
+        qsa_dispatch(QsaPrefillOp::index_scores, b_scores,
+            {sn, sb, shape.index_heads, shape.index_width, score_stride, iq, block_budget}, branches);
         const std::array<GpuView, 3> b_sort{scores, score_a, id_a};
-        qsa_prefill_dispatch(QsaPrefillOp::select_sort, b_sort,
-            {sn, sb, score_stride, sel_stride, block_budget});
+        qsa_dispatch(QsaPrefillOp::select_sort, b_sort,
+            {sn, sb, score_stride, sel_stride, block_budget}, branches);
         GpuView in_scores = score_a, in_ids = id_a, out_scores = score_b, out_ids = id_b;
         for (uint32_t span = 512u; span < max_blocks; span *= 2u) {
             const std::array<GpuView, 4> b_merge{in_scores, in_ids, out_scores, out_ids};
-            qsa_prefill_dispatch(QsaPrefillOp::select_merge, b_merge,
-                {sn, sb, sel_stride, block_budget, span});
+            qsa_dispatch(QsaPrefillOp::select_merge, b_merge,
+                {sn, sb, sel_stride, block_budget, span, uint32_t(shape.compact_kv)}, branches);
             std::swap(in_scores, out_scores);
             std::swap(in_ids, out_ids);
         }
         const std::array<GpuView, 2> b_ids{in_ids, id_slice};
-        qsa_prefill_dispatch(QsaPrefillOp::select_ids, b_ids,
-            {sn, sb, sel_stride, block_budget, block_budget});
+        qsa_dispatch(QsaPrefillOp::select_ids, b_ids,
+            {sn, sb, sel_stride, block_budget, block_budget}, branches);
     }
 }
 void MetalGraph::nax_qsa_attention(GpuView query, GpuView bf16_keys, GpuView bf16_values, GpuView selected_ids,
-    GpuView output, uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget, GpuView gate) {
+    GpuView output, uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget, GpuView gate,
+    std::span<const QsaBranches> tiles) {
+    const QsaBranches branches = tiles.empty() ? QsaBranches{} : tiles.front();
+    if (tiles.size() <= 1) {
+        check_qsa_branches(branches, base, rows, shape);
+    } else {
+        static_assert(sizeof(QsaBranches) == 18 * sizeof(uint32_t), "NAX QSA branch tile ABI");
+        require(shape.query_heads == 24 && rows > 8 && rows <= 32 && tiles.size() == (rows + 7) / 8 &&
+            base < shape.capacity && rows <= shape.capacity - base, "invalid Flash-Next QSA tile count");
+        uint32_t maximum = 0;
+        for (size_t t = 0; t < tiles.size(); ++t) {
+            const auto& tile = tiles[t];
+            const auto n = std::min(8u, rows - uint32_t(t) * 8);
+            require(tile.root == branches.root && tile.count == n, "inconsistent Flash-Next QSA row layout");
+            const auto end = *std::max_element(tile.end.begin(), tile.end.begin() + n);
+            require(end >= n, "invalid Flash-Next QSA tile end");
+            check_qsa_branches(tile, end - n, n, shape);
+            maximum = std::max(maximum, end);
+        }
+        require(maximum == base + rows, "incorrect Flash-Next QSA batch maximum");
+    }
+    if (branches.count) require(bf16_keys.bytes >= uint64_t(shape.capacity) * shape.kv_row_bytes() &&
+        bf16_values.bytes >= uint64_t(shape.capacity) * shape.kv_row_bytes(), "undersized QSA branch cache");
     struct NaxQsaAttentionArgs {
         uint32_t rows, base, query_heads, kv_heads;
-        uint32_t head_width, block_budget, q_stride, id_stride;
+        uint32_t head_width, block_budget, q_stride, id_stride, compact_kv;
     };
     struct NaxQsaG12Args {
         uint32_t rows, base, query_heads, kv_heads;
-        uint32_t head_width, block_budget, q_stride, id_stride;
+        uint32_t head_width, block_budget, q_stride, id_stride, compact_kv;
         uint32_t num_tiles, list_stride, splits, sparse_mode;
     };
-    static_assert(sizeof(NaxQsaAttentionArgs) == 32 && sizeof(NaxQsaG12Args) == 48, "NAX QSA attention ABI");
+    static_assert(sizeof(NaxQsaAttentionArgs) == 36 && sizeof(NaxQsaG12Args) == 52, "NAX QSA attention ABI");
     auto& p = *impl_; p.active();
     const bool allow_prefill = nax_qsa_attention_supported(shape);
     const bool allow_verify = p.verify_nax_prepared && p.verify_nax_scope && verify_nax_qsa_attention_supported(shape, base);
@@ -9271,7 +9488,7 @@ void MetalGraph::nax_qsa_attention(GpuView query, GpuView bf16_keys, GpuView bf1
     require(rows && rows <= max_rows && base < shape.capacity && rows <= shape.capacity - base &&
         block_budget == shape.token_budget / 4, "NAX QSA attention row/budget geometry");
     const uint32_t q_width = shape.query_heads * 256u;
-    const uint64_t kv_bytes = uint64_t(base + rows) * shape.kv_heads * 256u * 2u;
+    const uint64_t kv_bytes = uint64_t(base + rows) * shape.kv_row_bytes();
     const uint64_t q_bytes = uint64_t(rows) * q_width * 4u;
     const uint64_t id_bytes = uint64_t(rows) * block_budget * 4u;
     static_cast<void>(p.allocation(query)); static_cast<void>(p.allocation(bf16_keys));
@@ -9283,7 +9500,9 @@ void MetalGraph::nax_qsa_attention(GpuView query, GpuView bf16_keys, GpuView bf1
         bf16_values.offset % 2 == 0 && selected_ids.offset % 4 == 0,
         "NAX QSA attention buffer extent/alignment");
     validate_disjoint(std::array{query, bf16_keys, bf16_values, selected_ids}, std::array{output});
-    if (shape.query_heads == shape.kv_heads * 12u && shape.kv_heads <= 2u) {
+    // The G12 tile list assumes consecutive rows. For independent tails use
+    // the per-row kernel, which handles up to 16 query heads per KV head.
+    if (!branches.count && shape.query_heads == shape.kv_heads * 12u && shape.kv_heads <= 2u) {
         validate_disjoint(std::array{query, bf16_keys, bf16_values, selected_ids, output}, std::array{p.nax_bf16_scratch});
         p.nax_dense_bf16_valid = false;
         const bool sparse_mode = (base + rows) / 4u > block_budget;
@@ -9307,7 +9526,7 @@ void MetalGraph::nax_qsa_attention(GpuView query, GpuView bf16_keys, GpuView bf1
         const auto partials = slice(p.nax_bf16_scratch, q_bf16_bytes + lists_bytes + counts_bytes, partials_bytes);
         const auto stats = slice(p.nax_bf16_scratch, q_bf16_bytes + lists_bytes + counts_bytes + partials_bytes, stats_bytes);
         const NaxQsaG12Args g12_args{
-            rows, base, shape.query_heads, shape.kv_heads, shape.head_width, block_budget, q_width, block_budget,
+            rows, base, shape.query_heads, shape.kv_heads, shape.head_width, block_budget, q_width, block_budget, shape.compact_kv,
             num_tiles, list_stride, splits, sparse_mode ? 1u : 0u
         };
         const uint32_t total_vec4 = shape.kv_heads * num_tiles * m_tile * 64u;
@@ -9350,11 +9569,21 @@ void MetalGraph::nax_qsa_attention(GpuView query, GpuView bf16_keys, GpuView bf1
         validate_disjoint(std::array{query, bf16_keys, bf16_values, selected_ids, output}, std::array{attention_output});
         p.nax_gathered_broadcast_valid = false;
     }
-    const NaxQsaAttentionArgs args{rows, base, shape.query_heads, shape.kv_heads, shape.head_width, block_budget, q_width, block_budget};
+    const NaxQsaAttentionArgs args{rows, base, shape.query_heads, shape.kv_heads, shape.head_width, block_budget, q_width, block_budget, shape.compact_kv};
     p.select("nax_qsa_attention", uint32_t(-1), {base, rows, shape.query_heads, shape.kv_heads}, 128);
     p.bind(query, 0); p.bind(bf16_keys, 1); p.bind(bf16_values, 2); p.bind(selected_ids, 3); p.bind(attention_output, 4, true);
     p.parameter(args, 5);
-    p.dispatch(true, MTLSizeMake(shape.kv_heads, rows, splits), MTLSizeMake(128, 1, 1));
+    if (tiles.size() > 1) {
+        std::array<QsaBranches,4> batch{};
+        std::copy(tiles.begin(), tiles.end(), batch.begin());
+        p.parameter(batch, 6);
+    } else p.parameter(branches, 6);
+    // Adjacent query groups visit the same KV head. The selected sparse
+    // IDs and the reduction order within each row stay unchanged.
+    const bool head_major = splits == 1 && shape.query_heads == 16 && shape.kv_heads == 2 &&
+        rows > 8 && base >= 32768 && qsa_range_mode() == 2;
+    const auto grid = head_major ? MTLSizeMake(rows, shape.kv_heads, 1) : MTLSizeMake(shape.kv_heads, rows, splits);
+    p.dispatch(true, grid, MTLSizeMake(128, 1, 1));
     if (splits > 1u) {
         const bool has_gate = gate.owner != 0;
         if (has_gate) {
@@ -9671,6 +9900,15 @@ void MetalGraph::rms_sigmoid_gate(GpuView input, GpuView gains, GpuView gate, Gp
     p.select("graph_rms_sigmoid_gate"); p.bind(input, 0); p.bind(gains, 1); p.bind(gate, 2); p.bind(output, 3, true);
     p.parameter(std::array<uint32_t, 4>{count, group_width, gains.bytes == uint64_t(group_width) * 4, 0}, 4); p.parameter(epsilon, 5);
     p.groups(MTLSizeMake((count / group_width + 3) / 4, 1, 1));
+}
+void MetalGraph::copy_words(GpuView source, GpuView destination) {
+    auto& p = *impl_;
+    p.active();
+    const auto count = p.floats(source);
+    require(count && count == p.floats(destination, true), "cache copy word count");
+    separate(destination, {source});
+    p.select("graph_copy_words"); p.bind(source, 0); p.bind(destination, 1, true);
+    p.parameter(count, 2); p.threads(count);
 }
 void MetalGraph::activate(GpuView input, GpuView output, Activation kind, float scale) {
     auto& p = *impl_;
@@ -10433,11 +10671,47 @@ void MetalGraph::split_query_gate(GpuView packed, GpuView query, GpuView gate, u
 void MetalGraph::rotary(GpuView input, GpuView frequencies, GpuView output, uint32_t heads, uint32_t width, uint32_t position, RotaryPairs pairs) {
     auto& p = *impl_; p.active();
     const auto half = p.floats(frequencies);
-    require(heads && heads <= 64 && width && width <= 256 && half * 2 <= width && position < 131072 && uint32_t(pairs) <= 1 &&
+    require(heads && heads <= 64 && width && width <= 256 && half * 2 <= width && position < maximum_qwen4_context && uint32_t(pairs) <= 1 &&
         p.floats(input) == heads * width && p.floats(output, true) == heads * width, "rotary GPU shape mismatch");
     validate_disjoint(std::array{input, frequencies}, std::array{output});
     p.select("qsa_rotary"); p.bind(input, 0); p.bind(frequencies, 1); p.bind(output, 2, true);
     p.parameter(std::array<uint32_t, 4>{heads, width, half, position}, 3); p.parameter(uint32_t(pairs), 4); p.threads(heads * width);
+}
+void MetalGraph::agent_argmax(GpuView logits, GpuView winners, uint32_t rows, uint32_t vocab) {
+    auto& p = *impl_; p.active();
+    require(rows && rows <= 32 && vocab && vocab <= (1u << 20) &&
+        logits.bytes == uint64_t(rows) * vocab * 4 && logits.offset % 4 == 0 &&
+        winners.bytes == uint64_t(rows) * agent_stripes * 8 && winners.offset % 8 == 0, "invalid agent argmax geometry");
+    validate_disjoint(std::array{logits}, std::array{winners});
+    p.select("graph_agent_argmax", uint32_t(-1), {rows, vocab, agent_stripes, 0});
+    p.bind(logits, 0); p.bind(winners, 1, true);
+    p.parameter(std::array<uint32_t, 2>{vocab, agent_stripes}, 2);
+    p.dispatch(true, MTLSizeMake(agent_stripes / 4, rows, 1), MTLSizeMake(128, 1, 1));
+}
+void MetalGraph::read_agent_argmax(GpuView winners, uint32_t vocab, std::span<uint32_t> ids) const {
+    require(!ids.empty() && ids.size() <= 32 && vocab && vocab <= (1u << 20) &&
+        winners.bytes == ids.size() * agent_stripes * 8, "invalid agent argmax read");
+    struct Winner { uint32_t rank, token; };
+    static_assert(sizeof(Winner) == 8);
+    std::array<Winner, 32 * agent_stripes> buffer;
+    read(winners, std::as_writable_bytes(std::span(buffer).first(ids.size() * agent_stripes)));
+    for (size_t i = 0; i < ids.size(); ++i) {
+        Winner best{0, UINT32_MAX};
+        for (const auto w : std::span(buffer).subspan(i * agent_stripes, agent_stripes))
+            if (w.rank > best.rank || (w.rank == best.rank && w.token < best.token)) best = w;
+        require(best.token < vocab && best.rank, "invalid agent argmax result");
+        ids[i] = best.token;
+    }
+}
+void MetalGraph::pack_qsa_kv(GpuView keys, GpuView values, GpuView packed_keys, GpuView packed_values) {
+    auto& p = *impl_; p.active();
+    const uint64_t rows = keys.bytes / 1024;
+    require(rows && rows <= 2048 && keys.bytes == rows * 1024 && values.bytes == keys.bytes &&
+        packed_keys.bytes == rows * 800 && packed_values.bytes == packed_keys.bytes, "invalid compact KV append");
+    validate_disjoint(std::array{keys, values}, std::array{packed_keys, packed_values});
+    p.select("qsa_pack_kv", uint32_t(-1), {}, 32);
+    p.bind(keys, 0); p.bind(values, 1); p.bind(packed_keys, 2, true); p.bind(packed_values, 3, true);
+    p.dispatch(true, MTLSizeMake(rows, 2, 1), MTLSizeMake(32, 1, 1));
 }
 void MetalGraph::store_bf16(GpuView input, GpuView row) {
     auto& p = *impl_; p.active();
@@ -10559,7 +10833,7 @@ void MetalGraph::mtp_rope_store_kv_bf16(GpuView norm_key, GpuView raw_value, Gpu
     static_cast<void>(p.allocation(bf16_keys, true)); static_cast<void>(p.allocation(bf16_values, true));
     require(!p.recording && !p.compatible_pipelines && p.mtp_head_prepared && p.prefill_dense_nax &&
         rows && rows <= 512 && kv_heads && kv_heads <= 64 && head_width && head_width <= 256 && half * 2 <= head_width &&
-        first_position + rows <= 131072 && uint32_t(pairs) <= 1 &&
+        uint64_t(first_position) + rows <= maximum_qwen4_context && uint32_t(pairs) <= 1 &&
         p.floats(norm_key) == kv_elems && p.floats(raw_value) == kv_elems &&
         bf16_keys.bytes >= kv_elems * 2 && bf16_values.bytes >= kv_elems * 2 &&
         bf16_keys.offset % 2 == 0 && bf16_values.offset % 2 == 0,
@@ -10612,14 +10886,14 @@ void MetalGraph::index_accumulate(GpuView sum, GpuView key, GpuView next, GpuVie
     auto& p = *impl_; p.active();
     const auto width = p.floats(sum);
     require(width <= 256 && p.floats(key) == width && p.floats(next, true) == width && p.floats(pooled, true) == width &&
-        position < 131072 && compression && compression <= 16, "index pooling GPU shape mismatch");
+        position < maximum_qwen4_context && compression && compression <= 16, "index pooling GPU shape mismatch");
     validate_disjoint(std::array{sum, key}, std::array{next, pooled});
     p.select("qsa_index_accumulate"); p.bind(sum, 0); p.bind(key, 1); p.bind(next, 2, true); p.bind(pooled, 3, true);
     p.parameter(std::array<uint32_t, 4>{width, (position + 1) % compression == 0, compression, 0}, 4); p.threads(width);
 }
 void MetalGraph::index_scores(GpuView query, GpuView keys, GpuView scores, uint32_t heads, uint32_t width, uint32_t blocks) {
     auto& p = *impl_; p.active();
-    require(heads && heads <= 8 && width && width <= 256 && blocks && blocks <= 65536 && p.floats(query) == heads * width &&
+    require(heads && heads <= 8 && width && width <= 256 && blocks && blocks <= maximum_qsa_blocks && p.floats(query) == heads * width &&
         keys.bytes >= uint64_t(blocks) * width * 2 && p.floats(scores, true) >= blocks, "index scoring GPU shape mismatch");
     validate_disjoint(std::array{query, keys}, std::array{scores});
     p.select("qsa_index_scores"); p.bind(query, 0); p.bind(keys, 1); p.bind(scores, 2, true);
@@ -10628,7 +10902,7 @@ void MetalGraph::index_scores(GpuView query, GpuView keys, GpuView scores, uint3
 }
 void MetalGraph::select_blocks(GpuView scores, GpuView ids, SelectionScratch s, uint32_t blocks, uint32_t budget) {
     auto& p = *impl_; p.active();
-    require(blocks && blocks <= 65536 && budget && budget <= 512 && p.floats(scores) >= blocks && p.floats(ids, true) == budget, "sparse selection GPU shape mismatch");
+    require(blocks && blocks <= maximum_qsa_blocks && budget && budget <= 512 && p.floats(scores) >= blocks && p.floats(ids, true) == budget, "sparse selection GPU shape mismatch");
     const auto chunks = (blocks + 511) / 512, slots = chunks * budget;
     for (const auto v : {s.scores_a, s.ids_a, s.scores_b, s.ids_b}) require(p.floats(v, true) >= slots, "sparse selection workspace too short");
     validate_disjoint(std::array{scores}, std::array{ids, s.scores_a, s.ids_a, s.scores_b, s.ids_b});
@@ -10654,11 +10928,11 @@ void MetalGraph::sparse_attention(GpuView query, GpuView keys, GpuView values, G
     }
 #endif
     require(prefix && prefix <= s.capacity && p.floats(query) == s.query_heads * s.head_width && p.floats(output, true) == p.floats(query) &&
-        keys.bytes >= uint64_t(prefix) * s.kv_heads * s.head_width * 2 && values.bytes >= uint64_t(prefix) * s.kv_heads * s.head_width * 2 &&
+        keys.bytes >= uint64_t(prefix) * s.kv_row_bytes() && values.bytes >= uint64_t(prefix) * s.kv_row_bytes() &&
         p.floats(ids) == qsa_block_budget(s), "sparse attention GPU buffers/prefix mismatch");
     validate_disjoint(std::array{query, keys, values, ids}, std::array{output});
 #ifdef TOKSPUR_PRIVATE_QSA_SPARSE
-    if (Impl::qwen4_attention(s) && prefix >= 32 && !p.recording && !p.compatible_pipelines) {
+    if (!s.compact_kv && Impl::qwen4_attention(s) && prefix >= 32 && !p.recording && !p.compatible_pipelines) {
         constexpr uint32_t threads = 32 * 8;
         p.select("qsa_sparse_attention_bn8", uint32_t(-1), {prefix, s.query_heads, s.head_width, 0}, threads);
         p.bind(query, 0); p.bind(keys, 1); p.bind(values, 2); p.bind(ids, 3); p.bind(output, 4, true);
@@ -10670,7 +10944,7 @@ void MetalGraph::sparse_attention(GpuView query, GpuView keys, GpuView values, G
 #endif
     p.select("qsa_attention"); p.bind(query, 0); p.bind(keys, 1); p.bind(values, 2); p.bind(ids, 3); p.bind(output, 4, true);
     p.parameter(std::array<uint32_t, 4>{s.query_heads, s.kv_heads, s.head_width, s.compression}, 5);
-    p.parameter(std::array<uint32_t, 4>{prefix, qsa_block_budget(s), 0, 0}, 6);
+    p.parameter(std::array<uint32_t, 4>{prefix, qsa_block_budget(s), s.compact_kv, 0}, 6);
     p.groups(MTLSizeMake((s.query_heads + 3) / 4, 1, 1));
 }
 
@@ -10691,7 +10965,7 @@ void MetalGraph::sparse_attention_stage_v8(GpuView query, GpuView keys, GpuView 
     auto& p = *impl_; p.active(); const auto b = qsa_stage_v8_bytes(prefix, s);
     require(!p.recording && !p.compatible_pipelines, "QSA score staging requires an ordinary direct batch");
     require(p.qsa_score_stage_prepared, "both QSA score-stage pipelines must be prepared idle");
-    const uint64_t row_bytes = uint64_t(s.kv_heads) * s.head_width * 2;
+    const uint64_t row_bytes = s.kv_row_bytes();
     require(p.floats(query) == s.query_heads * s.head_width && p.floats(output, true) == p.floats(query) &&
         keys.bytes == values.bytes && keys.bytes >= uint64_t(prefix) * row_bytes &&
         keys.bytes <= uint64_t(s.capacity) * row_bytes && keys.bytes % row_bytes == 0 &&
@@ -10716,6 +10990,7 @@ void MetalGraph::sparse_attention_stage_v8(GpuView query, GpuView keys, GpuView 
             false;
 #endif
         if (p.qwen4_dflash2_verify && !p.qsa_sparse_enabled && !qsa_route_shadow) {
+            require(!s.compact_kv, "sparse variant requires unpacked KV");
             require(!p.profiling_active() || p.dispatches < p.profile_capacity, "sparse QSA requires one available profiling slot");
             const uint32_t bn = p.target_qsa_partitions(s, b.attended_tokens);
             const uint32_t threads = 32u * bn;
@@ -10731,6 +11006,7 @@ void MetalGraph::sparse_attention_stage_v8(GpuView query, GpuView keys, GpuView 
             return;
         }
         if (p.qsa_sparse_enabled || qsa_route_shadow) {
+            require(!s.compact_kv, "sparse variant requires unpacked KV");
             require(p.qsa_sparse_configured, "sparse QSA requires startup configuration");
             const char* sparse_kernel = p.qsa_sparse_decode_kernel();
             const uint32_t sparse_threads = p.qsa_sparse_active_decode_threads();
@@ -10764,7 +11040,7 @@ void MetalGraph::sparse_attention_stage_v8(GpuView query, GpuView keys, GpuView 
     require(!p.profiling_active() || (p.dispatches <= p.profile_capacity && p.profile_capacity - p.dispatches >= 2),
         "QSA score staging requires two available profiling slots");
     const std::array<uint32_t, 4> shape{s.query_heads, s.kv_heads, s.head_width, s.compression};
-    const std::array<uint32_t, 4> plan{prefix, qsa_block_budget(s), 0, 0};
+    const std::array<uint32_t, 4> plan{prefix, qsa_block_budget(s), s.compact_kv, 0};
     Impl::QsaStageErrorScope qsa_error_scope(p);
     p.select("qsa_score_stage", uint32_t(-1), {prefix, b.attended_tokens, s.query_heads, s.head_width});
     p.bind(query, 0); p.bind(keys, 1); p.bind(ids, 2); p.bind(scores, 3, true); p.parameter(shape, 5); p.parameter(plan, 6);
@@ -10778,7 +11054,7 @@ void MetalGraph::sparse_attention_stage_v8(GpuView query, GpuView keys, GpuView 
         if (p.kernel_search_sink && (prefix == 4096 || prefix == 4097) && (p.operator_tag.layer == 3 || p.operator_tag.layer == 7)) {
             KernelSearchCaptureRecord record; record.kind = 2; record.dimensions = {s.query_heads, s.kv_heads, s.head_width, s.compression, prefix, qsa_block_budget(s), b.attended_tokens, 0};
             record.parameter_bytes = 32; std::memcpy(record.parameters.data(), shape.data(), 16); std::memcpy(record.parameters.data() + 4, plan.data(), 16);
-            record.views = {factors, slice(values, 0, uint64_t(prefix) * s.kv_heads * s.head_width * 2), slice(ids, 0, uint64_t(qsa_block_budget(s)) * 4), {}, {}, {}};
+            record.views = {factors, slice(values, 0, uint64_t(prefix) * s.kv_row_bytes()), slice(ids, 0, uint64_t(qsa_block_budget(s)) * 4), {}, {}, {}};
             kernel_search_capture(record, 1u << (4 + uint32_t(p.operator_tag.layer == 7) * 2 + uint32_t(prefix == 4097)));
         }
 #endif
@@ -10833,7 +11109,7 @@ void MetalGraph::sparse_attention_rows_chronological(GpuView queries, GpuView ke
     require(p.qsa_rows_prepared && p.qsa_channel.prepared && p.qsa_channel.enabled && !p.recording &&
         !p.compatible_pipelines && p.fixed_route_profile_allowed() && p.captures.empty(),
         "QSA row core requires its prepared fixed direct unprofiled policy");
-    const uint64_t kv_row = uint64_t(shape.kv_heads) * shape.head_width * 2;
+    const uint64_t kv_row = shape.kv_row_bytes();
     const uint32_t capacity = queries.bytes == 2 * tile_rows * plan.vector_row_bytes ? 2 * tile_rows : tile_rows;
     require(rows <= capacity && rows <= shape.capacity - base &&
         queries.bytes == capacity * plan.vector_row_bytes && outputs.bytes == queries.bytes &&
@@ -10863,6 +11139,7 @@ void MetalGraph::sparse_attention_rows_chronological(GpuView queries, GpuView ke
         false;
 #endif
     if (p.qwen4_dflash2_verify && !p.qsa_sparse_enabled && !qsa_route_shadow) {
+        require(!shape.compact_kv, "sparse variant requires unpacked KV");
         const QsaVerifyRowsRoutes delta{1, rows, 0, 0, 0};
         for (size_t i = 0; i < delta.size(); ++i) require(p.qsa_rows_completed[i] <= UINT64_MAX - delta[i] &&
             p.qsa_rows_pending[i] <= UINT64_MAX - delta[i] - p.qsa_rows_completed[i], "QSA row route counter overflow");
@@ -10882,6 +11159,7 @@ void MetalGraph::sparse_attention_rows_chronological(GpuView queries, GpuView ke
         return;
     }
     if (p.qsa_sparse_enabled || qsa_route_shadow) {
+        require(!shape.compact_kv, "sparse rows variant requires unpacked KV");
         require(p.qsa_sparse_configured, "sparse QSA rows require startup configuration");
         const QsaVerifyRowsRoutes delta{1, rows, 0, 0, 0};
         if (!qsa_route_shadow) {
@@ -10910,7 +11188,7 @@ void MetalGraph::sparse_attention_rows_chronological(GpuView queries, GpuView ke
     const QsaVerifyRowsRoutes delta{1, rows, 1, 1, 1};
     for (size_t i = 0; i < delta.size(); ++i) require(p.qsa_rows_completed[i] <= UINT64_MAX - delta[i] &&
         p.qsa_rows_pending[i] <= UINT64_MAX - delta[i] - p.qsa_rows_completed[i], "QSA row route counter overflow");
-    const std::array<uint32_t, 4> geometry{shape.query_heads, shape.kv_heads, shape.head_width, shape.compression};
+    const std::array<uint32_t, 4> geometry{shape.query_heads, shape.kv_heads | (uint32_t(shape.compact_kv) << 16), shape.head_width, shape.compression};
     const std::array<uint32_t, 4> tile{base, qsa_block_budget(shape), rows, qsa_verify_rows_stride};
     Impl::QsaStageErrorScope qsa_error_scope(p);
     p.select("qsa_verify_rows_score", uint32_t(-1), {base, rows, plan.maximum_attended, shape.head_width});
@@ -11790,9 +12068,11 @@ void MetalGraph::prepare_planar_moe_v3(uint32_t gate_up_encoding, uint32_t down_
     }
     if (gate_up_encoding == 12) {
         static_cast<void>(p.pipeline("planar_q4k_gate_up_swiglu_rows", 12, 64));
+        static_cast<void>(p.pipeline("planar_q4k_ordered_gate_up_swiglu_rows", 12));
     }
     if (down_encoding == 12) {
         static_cast<void>(p.pipeline("planar_q4k_down_rows", 12, 64));
+        static_cast<void>(p.pipeline("planar_q4k_ordered_down_rows", 12));
     }
     if (p.planar_union_meta.bytes < 20480ull) {
         if (p.planar_union_meta.owner) release(p.planar_union_meta);
@@ -12022,7 +12302,7 @@ void MetalGraph::planar_moe_routed_m8(GpuView pair_lo, GpuView pair_hi, GpuView 
 
 void MetalGraph::planar_moe_q4k_direct_m8(GpuView pair_lo, GpuView pair_hi, GpuView down_weights, GpuView indices,
     GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down,
-    uint32_t experts, uint32_t selected) {
+    uint32_t experts, uint32_t selected, RawQ4kReduction reduction) {
     struct PlanarSmallMoeArgs {
         uint32_t columns, rows, experts, selected;
         uint32_t tokens, use_union, r0, r1;
@@ -12074,28 +12354,34 @@ void MetalGraph::planar_moe_q4k_direct_m8(GpuView pair_lo, GpuView pair_hi, GpuV
     separate(expert_down.view, {expert_hidden.view});
     p.discharge_routes(indices, tokens * selected, experts);
 
+    const bool ordered = reduction == RawQ4kReduction::scalar_gemv;
+    const uint32_t gu_threads = ordered ? 128u : 64u;
+    const uint32_t gu_rows_per_tg = ordered ? 8u : 4u;
+    const char* gu_kernel = ordered ? "planar_q4k_ordered_gate_up_swiglu_rows" : "planar_q4k_gate_up_swiglu_rows";
     const auto gu_spec = planar_v3::make_expert_spec(12u, lo_s->columns, lo_s->rows);
     const PlanarSmallMoeArgs gu_args{
         lo_s->columns, lo_s->rows, experts, selected, tokens, 0u, 0u, 0u,
         gu_spec.planar_expert_bytes, gu_spec.qs_offset, gu_spec.qh_offset, gu_spec.sm_offset, gu_spec.dm_offset,
         input.stride_bytes, expert_hidden.stride_bytes
     };
-    p.select("planar_q4k_gate_up_swiglu_rows", 12u, {lo_s->columns, lo_s->rows, selected, tokens}, 64);
+    p.select(gu_kernel, 12u, {lo_s->columns, lo_s->rows, selected, tokens}, gu_threads);
     p.bind(pair_lo, 0); p.bind(pair_hi, 1); p.bind(input.view, 2); p.bind(expert_hidden.view, 3, true);
     p.bind(indices, 4); p.parameter(gu_args, 5);
-    p.dispatch(true, MTLSizeMake((lo_s->rows + 3u) / 4u, selected, tokens), MTLSizeMake(64, 1, 1));
+    p.dispatch(true, MTLSizeMake((lo_s->rows + gu_rows_per_tg - 1u) / gu_rows_per_tg, selected, tokens), MTLSizeMake(gu_threads, 1, 1));
 
+    const uint32_t dn_threads = ordered ? 128u : 64u;
+    const uint32_t dn_rows_per_tg = ordered ? 8u : ((dn_s->columns == 512u) ? 16u : 4u);
+    const char* dn_kernel = ordered ? "planar_q4k_ordered_down_rows" : "planar_q4k_down_rows";
     const auto dn_spec = planar_v3::make_expert_spec(12u, dn_s->columns, dn_s->rows);
     const PlanarSmallMoeArgs dn_args{
         dn_s->columns, dn_s->rows, experts, selected, tokens, 0u, 0u, 0u,
         dn_spec.planar_expert_bytes, dn_spec.qs_offset, dn_spec.qh_offset, dn_spec.sm_offset, dn_spec.dm_offset,
         expert_hidden.stride_bytes, expert_down.stride_bytes
     };
-    const uint32_t dn_rows_per_tg = (dn_s->columns == 512u) ? 16u : 4u;
-    p.select("planar_q4k_down_rows", 12u, {dn_s->columns, dn_s->rows, selected, tokens}, 64);
+    p.select(dn_kernel, 12u, {dn_s->columns, dn_s->rows, selected, tokens}, dn_threads);
     p.bind(down_weights, 0); p.bind(expert_hidden.view, 1); p.bind(expert_down.view, 2, true);
     p.bind(indices, 3); p.parameter(dn_args, 4);
-    p.dispatch(true, MTLSizeMake((dn_s->rows + dn_rows_per_tg - 1u) / dn_rows_per_tg, selected, tokens), MTLSizeMake(64, 1, 1));
+    p.dispatch(true, MTLSizeMake((dn_s->rows + dn_rows_per_tg - 1u) / dn_rows_per_tg, selected, tokens), MTLSizeMake(dn_threads, 1, 1));
 }
 
 void MetalGraph::planar_nax_grouped_moe(GpuView pair_lo, GpuView pair_hi, GpuView down_weights, GpuView indices,
@@ -12937,7 +13223,7 @@ void MetalGraph::verify_fused_qsa_prep_qwen4(GpuView packed, GpuView raw_key, Gp
         a.head_width >= 32u && a.head_width <= 256u &&
         a.index_heads >= 1u && a.index_heads <= 8u && ik >= 32u && ik <= 128u &&
         pairs >= 1u && 2u * pairs <= std::min(a.head_width, ik) &&
-        base < 131072u && steps <= 131072u - base && pool_count <= 4u &&
+        base < maximum_qwen4_context && steps <= maximum_qwen4_context - base && pool_count <= 4u &&
         std::isfinite(policy.rms_epsilon) && policy.rms_epsilon > 0.0f,
         "fused verify QSA prep geometry mismatch");
     require(p.floats(packed) >= uint64_t(steps) * 2ull * q &&

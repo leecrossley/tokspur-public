@@ -1,3 +1,4 @@
+#include "tokspur/context_length.hpp"
 #include "tokspur/qsa_prefill_plan.hpp"
 #include "tokspur/gguf.hpp"
 #include <algorithm>
@@ -14,7 +15,8 @@ QsaPrefillPlan qsa_prefill_plan(uint32_t base, uint32_t rows, uint32_t capacity,
         s.index_heads * s.index_width <= 512 &&
         s.rotary_width && s.rotary_width % 2 == 0 && s.rotary_width <= std::min(s.head_width,s.index_width) &&
         s.compression == 4 && s.token_budget && s.token_budget % 4 == 0 && s.token_budget / 4 <= 512 &&
-        s.capacity && s.capacity <= 131072, "unsupported batched QSA geometry");
+        (!s.compact_kv || (s.kv_heads == 2 && s.head_width == 256)) &&
+        s.capacity && (s.capacity <= 131072 || extended_context(s.capacity)), "unsupported batched QSA geometry");
     const uint32_t max_cap = allow_nax_2k ? 2048u : qsa_prefill_capacity;
     need(capacity && capacity <= max_cap && rows && rows <= capacity && base < s.capacity &&
         rows <= s.capacity - base, "batched QSA rows exceed the accepted cache frontier");
@@ -24,7 +26,7 @@ QsaPrefillPlan qsa_prefill_plan(uint32_t base, uint32_t rows, uint32_t capacity,
     const uint32_t tokens = std::min(s.token_budget + 3, base + rows);
     const uint32_t tiles = (tokens + qsa_prefill_token_tile - 1) / qsa_prefill_token_tile;
     const uint32_t stripe = std::min(rows,qsa_prefill_query_stripe);
-    const uint64_t kv_stride = uint64_t(s.kv_heads) * s.head_width * 2;
+    const uint64_t kv_stride = s.kv_row_bytes();
     QsaPrefillPlan out{base,rows,capacity,base/4,(base+rows)/4-base/4,(base+rows)%4,
         blocks,budget,selected_stride,tokens,tiles,stripe,
         uint64_t(base)*kv_stride,uint64_t(rows)*kv_stride,
@@ -43,7 +45,9 @@ uint32_t qsa_nax_indexer_stripe(uint32_t base, uint32_t rows, uint32_t block_bud
     const uint32_t sel_stride = ((score_stride + 511u) / 512u) * block_budget;
     const uint64_t row_bytes = uint64_t(score_stride + 4u * sel_stride) * 4ull;
     const uint32_t fit = uint32_t(41'943'040ull / row_bytes);
-    return std::clamp((fit / 32u) * 32u, 32u, 2048u);
+    // NAX scores eight queries at a time. At 1M a 32-query stripe would
+    // consume 160 MiB, four times the guaranteed indexer scratch.
+    return fit < 32u ? std::max(8u, (fit / 8u) * 8u) : std::min((fit / 32u) * 32u, 2048u);
 }
 uint32_t qsa_verify_attention_splits(uint32_t base, QsaShape shape) {
     // Split the 2K-token scan across more workgroups when only a few query rows are active.
@@ -63,7 +67,7 @@ uint64_t qsa_prefill_projected_dispatches(uint32_t base, uint32_t rows, QsaShape
     const auto p=qsa_prefill_plan(base,rows,rows,shape,allow_nax_2k);
     // Split, three RMS, three RoPE, two BF16 stores, pool, and final sigmoid multiply (or 4 fused prep dispatches + final sigmoid multiply).
     const uint64_t mul_dispatches = nax_qsa ? ((uint64_t(rows) * shape.query_heads * shape.head_width + 16'777'215ull) / 16'777'216ull) : 1ull;
-    uint64_t count = (fused_prep ? 4ull : (10ull + (p.pool_count ? 3ull : 0ull))) + mul_dispatches;
+    uint64_t count = (fused_prep ? 4ull : (10ull + (p.pool_count ? 3ull : 0ull))) + mul_dispatches + (shape.compact_kv && !fused_prep);
     if (nax_qsa) {
         const uint32_t idx_stripe = qsa_nax_indexer_stripe(base, rows, p.block_budget);
         for (uint32_t first = 0; first < rows; first += idx_stripe) {

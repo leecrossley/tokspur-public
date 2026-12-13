@@ -37,10 +37,33 @@ std::array<GpuView, 43> AttentionLayerScratch::views() const {
 }
 QsaCache allocate_qsa_cache(MetalGraph& g, QsaShape s) {
     validate_qsa_shape(s);
-    const uint64_t kv = uint64_t(s.capacity) * s.kv_heads * s.head_width, index = uint64_t(qsa_block_capacity(s)) * s.index_width;
+    const uint64_t kv = uint64_t(s.capacity) * s.kv_row_bytes() / 2, index = uint64_t(qsa_block_capacity(s)) * s.index_width;
+    if (s.compact_kv) {
+        const uint64_t temp = uint64_t(std::min(2048u, s.capacity)) * 512;
+        const auto v = allocate(g, std::array{kv, kv, index, temp, temp}, 2);
+        return {v[0], v[1], v[2], {v[3], v[4]}};
+    }
     const auto v = allocate(g, std::array{kv, kv, index}, 2); return {v[0], v[1], v[2]};
 }
-void release_qsa_cache(MetalGraph& g, const QsaCache& c) { for (const auto v : c.views()) g.release(v); }
+void release_qsa_cache(MetalGraph& g, const QsaCache& c) {
+    for (const auto v : c.views()) g.release(v);
+    for (const auto v : c.staging) if (v.owner) g.release(v);
+}
+std::array<GpuView, 2> QsaCache::append(MetalGraph& g, QsaShape s, uint32_t base, uint32_t rows) const {
+    if (!rows || base >= s.capacity || rows > s.capacity - base) throw FormatError("KV append exceeds capacity");
+    if (s.compact_kv) {
+        const uint64_t bytes = uint64_t(rows) * 1024;
+        return {g.slice(staging[0], 0, bytes), g.slice(staging[1], 0, bytes)};
+    }
+    const auto offset = base * s.kv_row_bytes(), bytes = rows * s.kv_row_bytes();
+    return {g.slice(keys, offset, bytes), g.slice(values, offset, bytes)};
+}
+void QsaCache::publish(MetalGraph& g, QsaShape s, uint32_t base, uint32_t rows) const {
+    if (!s.compact_kv) return;
+    const auto raw = append(g, s, base, rows);
+    const auto offset = base * s.kv_row_bytes(), bytes = rows * s.kv_row_bytes();
+    g.pack_qsa_kv(raw[0], raw[1], g.slice(keys, offset, bytes), g.slice(values, offset, bytes));
+}
 QsaScratch allocate_qsa_scratch(MetalGraph& g, QsaShape s) {
     validate_qsa_shape(s);
     const uint64_t q = s.query_heads * s.head_width, k = s.kv_heads * s.head_width, iq = s.index_heads * s.index_width, ik = s.index_width;
@@ -54,7 +77,7 @@ void encode_qsa(MetalGraph& g, const QsaWeights& w, const QsaScratch& s, const Q
                  GpuView sum, GpuView next_sum, GpuView input, GpuView output, uint32_t position, QsaShape shape, QsaPolicy p) {
     try {
         validate_qsa_shape(shape); validate_qsa_policy(p);
-        if (position >= shape.capacity || c.keys.bytes != uint64_t(shape.capacity) * shape.kv_heads * shape.head_width * 2 ||
+        if (position >= shape.capacity || c.keys.bytes != uint64_t(shape.capacity) * shape.kv_row_bytes() ||
             c.values.bytes != c.keys.bytes || c.index_keys.bytes != uint64_t(qsa_block_capacity(shape)) * shape.index_width * 2 ||
             sum.bytes != uint64_t(shape.index_width) * 4 || next_sum.bytes != sum.bytes || w.frequencies.bytes != uint64_t(shape.rotary_width) * 2) throw FormatError("sparse cache/prefix geometry mismatch");
         std::array<GpuView, 13> reads{input, sum}; const auto wv = weights(w); std::copy(wv.begin(), wv.end(), reads.begin() + 2);
@@ -76,8 +99,10 @@ void encode_qsa(MetalGraph& g, const QsaWeights& w, const QsaScratch& s, const Q
         g.rotary(s.normalized_query, w.frequencies, s.rotary_query, shape.query_heads, shape.head_width, position, p.rotary_pairs);
         g.rotary(s.normalized_key, w.frequencies, s.rotary_key, shape.kv_heads, shape.head_width, position, p.rotary_pairs);
         g.rotary(s.normalized_index_query, w.frequencies, s.rotary_index_query, shape.index_heads, shape.index_width, position, p.rotary_pairs);
-        g.store_bf16(s.rotary_key, g.slice(c.keys, uint64_t(position) * k * 2, k * 2));
-        g.store_bf16(s.raw_value, g.slice(c.values, uint64_t(position) * k * 2, k * 2));
+        const auto rows = c.append(g, shape, position, 1);
+        g.store_bf16(s.rotary_key, rows[0]);
+        g.store_bf16(s.raw_value, rows[1]);
+        c.publish(g, shape, position, 1);
         g.index_accumulate(sum, s.raw_index_key, next_sum, s.pooled, position, shape.compression);
         const auto blocks = (position + 1) / shape.compression;
         if ((position + 1) % shape.compression == 0) {

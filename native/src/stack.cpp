@@ -3,6 +3,7 @@
 #include "tokspur/moe_q8_three_rows.hpp"
 #endif
 #include "tokspur/stack.hpp"
+#include "tokspur/agent_lookup.hpp"
 #include "tokspur/model.hpp"
 #include "tokspur/carrier_phase.hpp"
 #if defined(TOKSPUR_PRIVATE_KNOWN_QSA_ROWS) && (!defined(TOKSPUR_PRIVATE_VERIFY_QSA_ROWS) || !defined(TOKSPUR_PRIVATE_VERIFY_EIGHT))
@@ -72,8 +73,14 @@ void require_all_finite(std::span<const float> vals, const char* message) {
     for (; idx < vals.size(); ++idx) require(std::isfinite(vals[idx]), message);
 }
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+struct AgentState {
+    std::vector<LayerState> layers;
+    GpuView memory, next_memory;
+};
 struct ChunkedPrefillStore {
     MetalGraph& g;
+    std::vector<AgentState> agents;
+    GpuView agent_mixed, agent_logits;
     GdnChunkMode mode = GdnChunkMode::fused;
     bool legacy_order = false;
     PrefillLayerScratch layer{};
@@ -562,6 +569,7 @@ struct TextStack::Impl {
                     states.emplace_back(RecurrentPair{current, next});
                 } else {
                     const auto cache = allocate_qsa_cache(g, s.attention); keep(cache.views());
+                    if (s.attention.compact_kv) keep(cache.staging);
                     const auto current = zeros(s.attention.index_width, "accepted index sum"), next = zeros(s.attention.index_width, "candidate index sum");
                     states.emplace_back(AttentionPair{cache, current, next});
                 }
@@ -781,11 +789,144 @@ struct TextStack::Impl {
 #endif
     }
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+    // One independent bank per admitted branch, reused on subsequent
+    // calls. No allocation here scales with the length of the shared prefix.
+    void prepare_agents(size_t count, bool speculate) {
+        auto& work = *chunked;
+        const uint64_t picks = speculate ? 32 : 8;
+        if (work.agent_mixed.bytes < picks * shape.residual.channels * 4)
+            work.agent_mixed = work.zeros(picks * shape.residual.channels * 4, "agent mixer");
+        if (work.agent_logits.bytes < picks * shape.vocabulary * 4)
+            work.agent_logits = work.zeros(picks * shape.vocabulary * 4, "agent logits");
+        const auto& q = shape.attention;
+        constexpr uint32_t tail = 256; // 128 suffix rows + at most 128 reply rows
+        const uint64_t kv = uint64_t(tail) * q.kv_row_bytes();
+        const uint64_t idx = uint64_t((tail + q.compression - 1) / q.compression) * q.index_width * 2;
+        while (work.agents.size() < count) {
+            // Compute the aligned layout before allocating a single Metal buffer.
+            const auto layout = [&](GpuView bank, AgentState& lane) {
+                uint64_t offset = 0;
+                const auto take = [&](uint64_t bytes) {
+                    const auto start = offset;
+                    offset = checked_add(start, checked_add(bytes, 255) & ~uint64_t(255));
+                    return bank.owner ? g.slice(bank, start, bytes) : GpuView{};
+                };
+                lane.layers.clear();
+                lane.memory = take(current_memory.bytes);
+                lane.next_memory = take(current_memory.bytes);
+                for (const auto& layer : states) {
+                    if (const auto* r = std::get_if<RecurrentPair>(&layer)) {
+                        const auto state = [&] {
+                            return GdnState{take(r->current.matrix.bytes), take(r->current.convolution.bytes)};
+                        };
+                        lane.layers.emplace_back(RecurrentPair{state(), state()});
+                    } else {
+                        const auto bytes = std::get<AttentionPair>(layer).current.bytes;
+                        lane.layers.emplace_back(AttentionPair{{take(kv), take(kv), take(idx)}, take(bytes), take(bytes)});
+                    }
+                }
+                return offset;
+            };
+            AgentState lane;
+            lane.layers.reserve(states.size());
+            const auto bytes = layout({}, lane);
+            layout(work.zeros(bytes, "agent recurrent state and private KV tail"), lane);
+            work.agents.push_back(std::move(lane));
+        }
+    }
+    std::pair<GpuView, GpuView> project_ple_rows(GpuView input, uint32_t offset, uint32_t chunk) {
+        const auto& w = weights.memory;
+        const uint32_t c = shape.memory.channels, emb = shape.memory.embedding;
+        const uint64_t width = uint64_t(c) * shape.memory.branches;
+        const float eps = policy.attention.rms_epsilon;
+        const uint64_t w_bytes = uint64_t(chunk) * width * 4, c_bytes = uint64_t(chunk) * c * 4;
+        const auto buf0 = g.slice(chunked->prefill_core_arena, 0, w_bytes);
+        const auto buf1 = g.slice(chunked->prefill_core_arena, w_bytes, w_bytes);
+        const auto buf2 = g.slice(chunked->prefill_core_arena, 2 * w_bytes, w_bytes);
+        const auto val_buf = g.slice(chunked->prefill_core_arena, 3 * w_bytes, c_bytes);
+        const auto emb_slice = g.slice(known_embeddings, uint64_t(offset) * emb * 4, uint64_t(chunk) * emb * 4);
+        const auto in_slice = g.slice(input, uint64_t(offset) * width * 4, w_bytes);
+        const GpuRowsF32 emb_rows{emb_slice, chunk, emb, uint64_t(emb) * 4};
+        const GpuRowsF32 in_rows{in_slice, chunk, uint32_t(width), width * 4};
+        const GpuRowsF32 buf0_rows{buf0, chunk, uint32_t(width), width * 4};
+        const GpuRowsF32 buf1_rows{buf1, chunk, uint32_t(width), width * 4};
+        const GpuRowsF32 buf2_rows{buf2, chunk, uint32_t(width), width * 4};
+        const GpuRowsF32 val_rows{val_buf, chunk, c, uint64_t(c) * 4};
+        g.dense_mm_q8(g.prefill_weight_layout(w.key.view), w.key.view, emb_rows, buf0_rows);
+        g.dense_mm_q8(g.prefill_weight_layout(w.value.view), w.value.view, emb_rows, val_rows, g.can_reuse_nax_dense_bf16(emb_rows));
+        g.rms_rows(buf0_rows, w.key_gains, buf1_rows, c, eps, w.key_gains.bytes == uint64_t(c) * 4);
+        g.rms_rows(in_rows, w.query_gains, buf0_rows, c, eps, w.query_gains.bytes == uint64_t(c) * 4);
+        g.ple_gate_rows(buf0, buf1, val_buf, buf2, shape.memory.branches, c, chunk, shape.memory.gate_transform);
+        g.rms_rows(buf2_rows, w.conv_gains, buf0_rows, c, eps, w.conv_gains.bytes == uint64_t(c) * 4);
+        return {buf0, buf2};
+    }
+    struct AgentRun { uint32_t lane, rows, previous, offset; };
+    void encode_agent_layer(size_t i, std::span<const AgentRun> runs, uint32_t steps, uint32_t pitch) {
+        auto& work = *chunked;
+        auto input = i % 2 ? known_second : known_streams;
+        const auto output = i % 2 ? known_streams : known_second;
+        const auto width = shape.residual.branches * shape.residual.channels;
+        if (i == shape.memory_layer) {
+            const bool grouped = chunked_batched_ple(steps) && steps <= chunked_ple_slice_cap();
+            const auto [normalised, gated] = grouped ? project_ple_rows(input, 0, steps)
+                : std::pair{GpuView{}, GpuView{}};
+            for (const auto& run : runs) {
+                auto& lane = work.agents[run.lane];
+                auto history = run.previous ? lane.memory : current_memory;
+                if (grouped) {
+                    const uint64_t stride = uint64_t(width) * 4;
+                    const auto take = [&](GpuView view) {
+                        return g.slice(view, stride * run.offset, stride * run.rows);
+                    };
+                    g.ple_conv_write_rows(history, take(normalised), weights.memory.convolution, take(input),
+                        take(gated), lane.next_memory, take(known_memory_streams), width, shape.memory.kernel,
+                        shape.memory.dilation, run.rows, stride, stride);
+                } else for (uint32_t t = 0; t < run.rows; ++t) {
+                    const auto row = run.offset + t;
+                    const auto next = known_destination(lane.next_memory, known_memory_work, t, run.rows);
+                    encode_ple(g, weights.memory, p, known_row(known_embeddings, shape.memory.embedding, row),
+                        known_row(input, width, row), history, next, known_row(known_memory_streams, width, row),
+                        shape.memory, policy.attention.rms_epsilon);
+                    history = next;
+                }
+                std::swap(lane.memory, lane.next_memory);
+            }
+            input = known_memory_streams;
+        }
+        const GpuRowsF32 in{input, steps, width, uint64_t(width)*4}, out{output, steps, width, uint64_t(width)*4};
+        if (const auto* w = std::get_if<RecurrentWeights>(&weights.layers[i])) {
+            std::array<GdnSequence,8> seq{};
+            const auto root = std::get<RecurrentPair>(states[i]).current;
+            size_t n = 0;
+            for (const auto& run : runs) {
+                auto& state = std::get<RecurrentPair>(work.agents[run.lane].layers[i]);
+                seq[n++] = {run.rows, run.previous ? state.current : root, state.next};
+                std::swap(state.current, state.next);
+            }
+            encode_gdn_prefill_layer(g, *w, work.layer, work.gdn, work.moe, seq[0].accepted, seq[0].candidate,
+                in, out, {shape.residual, shape.recurrent, shape.experts}, policy.recurrent, policy.router,
+                policy.normalize_selected, work.mode, std::get<GdnPrefillLayouts>(work.layouts[i]),
+                work.legacy_order, nullptr, {}, std::span(seq).first(n));
+        } else {
+            std::array<AttentionSequence,8> seq{};
+            const auto& root = std::get<AttentionPair>(states[i]);
+            size_t n = 0;
+            for (const auto& run : runs) {
+                auto& state = std::get<AttentionPair>(work.agents[run.lane].layers[i]);
+                seq[n++] = {run.rows, run.previous, run.previous ? state.current : root.current, state.next, state.cache, run.lane, pitch};
+                std::swap(state.current, state.next);
+            }
+            encode_attention_prefill(g, std::get<AttentionLayerWeights>(weights.layers[i]), work.layer,
+                work.qsa, work.moe, root.cache, seq[0].accepted, seq[0].candidate, in, out, prefix,
+                {shape.residual, shape.attention, shape.experts}, policy.attention, policy.router,
+                policy.normalize_selected, std::get<AttentionPrefillLayouts>(work.layouts[i]), {}, std::span(seq).first(n));
+        }
+    }
     size_t chunked_cache_copies(uint32_t steps, std::span<GraphCopy, 384> save, std::span<GraphCopy, 384> restore) const {
         if (!chunked) return 0;
         require(steps && steps <= known_capacity && prefix < shape.attention.capacity && steps <= shape.attention.capacity - prefix,
             "QSA prefill cache backup step bound");
-        const uint64_t kv_stride = uint64_t(shape.attention.kv_heads) * shape.attention.head_width * 2;
+        const uint64_t kv_stride = shape.attention.kv_row_bytes();
         const uint64_t key_append_offset = uint64_t(prefix) * kv_stride;
         const uint64_t key_append_bytes = uint64_t(steps) * kv_stride;
         const uint32_t pool_count = (prefix + steps) / shape.attention.compression - prefix / shape.attention.compression;
@@ -1322,32 +1463,14 @@ struct TextStack::Impl {
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
             if (chunked_batched_ple(steps)) {
                 const auto& w = weights.memory;
-                const uint32_t c = shape.memory.channels, emb = shape.memory.embedding;
-                const float eps = policy.attention.rms_epsilon;
                 const uint32_t ple_cap = chunked_ple_slice_cap();
                 const uint32_t num_slices = (steps + ple_cap - 1) / ple_cap;
                 for (uint32_t s_idx = 0; s_idx < num_slices; ++s_idx) {
                     const uint32_t offset = s_idx * ple_cap, chunk = std::min(ple_cap, steps - offset);
-                    const uint64_t w_bytes = uint64_t(chunk) * width * 4, c_bytes = uint64_t(chunk) * c * 4;
-                    const auto buf0 = g.slice(chunked->prefill_core_arena, 0, w_bytes);
-                    const auto buf1 = g.slice(chunked->prefill_core_arena, w_bytes, w_bytes);
-                    const auto buf2 = g.slice(chunked->prefill_core_arena, 2 * w_bytes, w_bytes);
-                    const auto val_buf = g.slice(chunked->prefill_core_arena, 3 * w_bytes, c_bytes);
-                    const auto emb_slice = g.slice(known_embeddings, uint64_t(offset) * emb * 4, uint64_t(chunk) * emb * 4);
+                    const auto [buf0, buf2] = project_ple_rows(input, offset, chunk);
+                    const uint64_t w_bytes = uint64_t(chunk) * width * 4;
                     const auto in_slice = g.slice(input, uint64_t(offset) * width * 4, w_bytes);
                     const auto out_slice = g.slice(known_memory_streams, uint64_t(offset) * width * 4, w_bytes);
-                    const GpuRowsF32 emb_rows{emb_slice, chunk, emb, uint64_t(emb) * 4};
-                    const GpuRowsF32 in_rows{in_slice, chunk, uint32_t(width), width * 4};
-                    const GpuRowsF32 buf0_rows{buf0, chunk, uint32_t(width), width * 4};
-                    const GpuRowsF32 buf1_rows{buf1, chunk, uint32_t(width), width * 4};
-                    const GpuRowsF32 buf2_rows{buf2, chunk, uint32_t(width), width * 4};
-                    const GpuRowsF32 val_rows{val_buf, chunk, c, uint64_t(c) * 4};
-                    g.dense_mm_q8(g.prefill_weight_layout(w.key.view), w.key.view, emb_rows, buf0_rows);
-                    g.dense_mm_q8(g.prefill_weight_layout(w.value.view), w.value.view, emb_rows, val_rows, g.can_reuse_nax_dense_bf16(emb_rows));
-                    g.rms_rows(buf0_rows, w.key_gains, buf1_rows, c, eps, w.key_gains.bytes == uint64_t(c) * 4);
-                    g.rms_rows(in_rows, w.query_gains, buf0_rows, c, eps, w.query_gains.bytes == uint64_t(c) * 4);
-                    g.ple_gate_rows(buf0, buf1, val_buf, buf2, shape.memory.branches, c, chunk, shape.memory.gate_transform);
-                    g.rms_rows(buf2_rows, w.conv_gains, buf0_rows, c, eps, w.conv_gains.bytes == uint64_t(c) * 4);
                     const auto next = known_destination(next_memory, known_memory_work, s_idx, num_slices);
                     g.ple_conv_write_rows(history, buf0, w.convolution, in_slice, buf2, next, out_slice,
                         uint32_t(width), shape.memory.kernel, shape.memory.dilation, chunk, width * 4, width * 4);
@@ -1389,7 +1512,7 @@ struct TextStack::Impl {
                 if (const auto* state=std::get_if<RecurrentPair>(&states[i])) {common[1]=state->current.matrix;common[2]=state->current.convolution;}
                 else {
                     const auto& attention_state=std::get<AttentionPair>(states[i]);common[1]=attention_state.current;
-                    const uint64_t kv_stride = uint64_t(shape.attention.kv_heads) * shape.attention.head_width * 2;
+                    const uint64_t kv_stride = shape.attention.kv_row_bytes();
                     const uint64_t key_append_offset = uint64_t(prefix) * kv_stride, key_append_bytes = uint64_t(steps) * kv_stride;
                     const uint32_t pool_count = (prefix + steps) / shape.attention.compression - prefix / shape.attention.compression;
                     const uint64_t index_append_offset = uint64_t(prefix / shape.attention.compression) * shape.attention.index_width * 2;
@@ -1540,7 +1663,7 @@ struct TextStack::Impl {
     template<typename Fn>
     void encode_qsa_route_attribution(const AttentionPair& state, GpuView active_input, uint32_t steps,
         GpuView ffn_input, GpuView router_logits, GpuView selected_ids, GpuView selected_weights, Fn&& encode_pass) {
-        const uint64_t kv_row = uint64_t(shape.attention.kv_heads) * shape.attention.head_width * 2;
+        const uint64_t kv_row = shape.attention.kv_row_bytes();
         const uint64_t index_row = uint64_t(shape.attention.index_width) * 2;
         const uint32_t compression = shape.attention.compression;
         const uint32_t first_block = prefix / compression, end_block = (prefix + steps) / compression, pool_blocks = end_block - first_block;
@@ -1785,6 +1908,208 @@ StackExecution TextStack::execution() const { impl_->check_thread(); return impl
 bool TextStack::replay_prepared() const { impl_->check_thread(); return impl_->replay_prepared; }
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
 bool TextStack::chunked_prefill_enabled() const { impl_->check_thread(); return bool(impl_->chunked); }
+TextStack::AgentResult TextStack::greedy_agents(std::span<const std::vector<uint32_t>> suffixes,
+        std::span<const uint32_t> stops, std::span<const uint32_t> frames, uint32_t limit, const AgentLookup& lookup,
+        bool speculate) {
+    auto& p = *impl_;
+    p.check_thread(); p.check_known_policy();
+    require(p.chunked && p.chunked->mode == GdnChunkMode::fused && p.prefix && p.weights.output.encoding == 8 &&
+            suffixes.size() >= 2 && suffixes.size() <= 8 && limit && limit <= 128, "agent batch geometry");
+    require(frames.size() == 4 && p.shape.vocabulary > frames.size(), "invalid agent response markers");
+    const auto is_frame = [&](uint32_t token) {
+        return std::find(frames.begin(), frames.end(), token) != frames.end();
+    };
+    for (const auto& ids : suffixes) {
+        require(!ids.empty() && ids.size() <= 128 && p.prefix + ids.size() + limit <= p.shape.attention.capacity,
+                "agent batch exceeds private tail or context");
+        for (auto id : ids) require(id < p.shape.vocabulary, "agent token outside vocabulary");
+    }
+    // Slots remain stable even when individual clients finish early. Round to
+    // complete pooled blocks, including a possible partial block at the fork.
+    const auto& attn = p.shape.attention;
+    uint32_t pitch = 0;
+    if (p.g.nax_qsa_attention_supported(attn) && (attn.query_heads == 16 || attn.query_heads == 24) &&
+        attn.kv_heads == 2 && attn.compression == 4 &&
+        attn.index_width == 128 && attn.index_heads == 4) {
+        for (const auto& ids : suffixes)
+            pitch = std::max(pitch, (uint32_t(ids.size()) + limit + 3u) & ~3u);
+        if (uint64_t(pitch) * suffixes.size() > attn.capacity - p.prefix) pitch = 0;
+    }
+    p.prepare_agents(suffixes.size(), speculate);
+    std::array<NgramHistory,8> histories;
+    histories.fill(p.history);
+    bool replay = false;
+    auto& work = *p.chunked;
+    const auto c = p.shape.residual.channels, emb = p.shape.memory.embedding, vocab = p.shape.vocabulary;
+    const auto width = uint64_t(c) * p.shape.residual.branches;
+    const auto cap = std::min(work.gdn.capacity, work.qsa.capacity);
+    const auto quota = uint32_t(cap / suffixes.size());
+    require(quota && (!speculate || quota >= 4), "insufficient agent tile");
+    AgentResult result;
+    result.tokens.resize(suffixes.size());
+    std::array<uint32_t,8> used{};
+    std::array<bool,8> finished{};
+    // The mixer scratch is free once the output projection has consumed it.
+    // Keep the scalar path for geometries without room for stripe winners.
+    const bool reduce = attn.query_heads == 24 && c >= MetalGraph::agent_stripes * 2;
+    std::vector<float> rows(uint64_t(cap)*c), memory(uint64_t(cap)*emb), logits;
+    for (;;) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto prefill_before = result.prefill_rows;
+        std::vector<Impl::AgentRun> runs;
+        struct Pick { uint32_t lane, row; };
+        std::vector<Pick> picking;
+        auto candidate_history = histories;
+        auto candidate_used = used;
+        std::array<std::span<const uint32_t>,8> drafts{};
+        const bool propose = speculate && !replay &&
+            std::none_of(result.tokens.begin(), result.tokens.end(), [](const auto& t){return t.empty();});
+        uint32_t steps = 0, proposed = 0;
+        for (uint32_t lane = 0; lane < suffixes.size(); ++lane) {
+            if (finished[lane]) continue;
+            const auto& generated = result.tokens[lane];
+            std::array<uint32_t,4> verify{};
+            auto ids = std::span<const uint32_t>(suffixes[lane]);
+            if (generated.empty()) ids = ids.subspan(used[lane]);
+            else {
+                if (propose)
+                    drafts[lane] = agent_proposals(ids, generated, stops, frames, limit - generated.size());
+                verify[0] = generated.back();
+                std::copy(drafts[lane].begin(), drafts[lane].end(), verify.begin() + 1);
+                proposed += uint32_t(drafts[lane].size());
+                ids = std::span(verify).first(1 + drafts[lane].size());
+            }
+            const auto count = uint32_t(std::min<size_t>(ids.size(), quota));
+            lookup(candidate_history[lane], ids.first(count), std::span(rows).subspan(uint64_t(steps)*c, uint64_t(count)*c),
+                std::span(memory).subspan(uint64_t(steps)*emb, uint64_t(count)*emb));
+            runs.push_back({lane, count, used[lane], steps});
+            if (count == ids.size())
+                for (uint32_t i = generated.empty() ? count - 1 : 0; i < count; ++i)
+                    picking.push_back({lane, steps + i});
+            steps += count;
+            candidate_used[lane] += count;
+        }
+        if (!steps) break;
+        const auto inputs = std::span(rows).first(uint64_t(steps)*c);
+        const auto embeddings = std::span(memory).first(uint64_t(steps)*emb);
+        require_all_finite(inputs, "nonfinite agent embedding");
+        require_all_finite(embeddings, "nonfinite agent lookup");
+        for (uint32_t t = 0; t < steps; ++t) for (uint32_t b = 0; b < p.shape.residual.branches; ++b)
+            std::copy_n(inputs.begin() + uint64_t(t)*c, c, p.known_host_streams.begin() + uint64_t(t)*width + uint64_t(b)*c);
+        const auto winners = reduce && !picking.empty() ?
+            p.g.slice(work.agent_mixed, 0, picking.size() * MetalGraph::agent_stripes * 8) : GpuView{};
+        p.invalidate_aliased_final_hc(p.known_streams, p.known_second);
+        const auto streams = std::span(p.known_host_streams).first(uint64_t(steps)*width);
+        p.g.write(p.g.slice(p.known_streams, 0, streams.size_bytes()), std::as_bytes(streams));
+        p.g.write(p.g.slice(p.known_embeddings, 0, embeddings.size_bytes()), std::as_bytes(embeddings));
+        try {
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+            // Small batches use the verifier's narrow-row projections and
+            // routed experts, without advancing speculative state.
+            VerifyNaxScopeGuard scope(p.g, p.g.verify_nax() && steps >= 2 && steps <= 8, true);
+#endif
+            p.g.begin();
+            for (size_t i = 0; i < p.weights.layers.size(); ++i) p.encode_agent_layer(i, runs, steps, pitch);
+            const auto last = p.weights.layers.size() % 2 ? p.known_second : p.known_streams;
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+            if (p.g.verify_nax_active() && steps == picking.size() && p.verification8 &&
+                verify_nax_final_supported(p.g, p.weights.mixer, p.weights.output, p.verification8->recurrent.residual,
+                    p.shape.residual, vocab)) {
+                encode_verify_nax_final_logits(p.g, p.weights.mixer, p.weights.output,
+                    p.verification8->recurrent.residual, last, work.agent_mixed, work.agent_logits,
+                    p.shape.residual, vocab, steps, p.policy.attention.rms_epsilon);
+            } else
+#endif
+            {
+            for (uint32_t n = 0; n < picking.size(); ++n) {
+                auto mixer = p.m;
+                mixer.mixed = p.known_row(work.agent_mixed, c, n);
+                encode_mixer(p.g, p.weights.mixer, mixer, p.known_row(last, width, picking[n].row),
+                    p.shape.residual, p.policy.attention.rms_epsilon);
+            }
+            for (uint32_t at = 0; at < picking.size();) {
+#ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
+                const auto n = p.g.q8_many_width(uint32_t(picking.size()) - at);
+                p.g.q8_matvec_many(p.weights.output.view,
+                    p.g.slice(work.agent_mixed, uint64_t(at)*c*4, uint64_t(n)*c*4),
+                    p.g.slice(work.agent_logits, uint64_t(at)*vocab*4, uint64_t(n)*vocab*4), c, vocab, n);
+                at += n;
+#else
+                p.g.gemv(8, p.weights.output.view, p.known_row(work.agent_mixed,c,at),
+                    p.known_row(work.agent_logits,vocab,at), c, vocab);
+                ++at;
+#endif
+            }
+            }
+            if (winners.owner)
+                p.g.agent_argmax(p.g.slice(work.agent_logits, 0, picking.size() * vocab * 4),
+                    winners, uint32_t(picking.size()), vocab);
+            const auto batch = p.g.submit();
+            result.dispatches += batch.dispatches;
+            result.gpu_ms += batch.gpu_ms;
+            ++result.submissions;
+        } catch (...) {
+            try { p.g.abort(); } catch (const FormatError&) {}
+            throw;
+        }
+        bool matched = true;
+        std::array<uint32_t,8> seen{};
+        std::array<uint32_t,32> predictions{};
+        if (winners.owner)
+            p.g.read_agent_argmax(winners, vocab, std::span(predictions).first(picking.size()));
+        uint32_t reselections = 0;
+        for (uint32_t n = 0; n < picking.size(); ++n) {
+            const auto lane = picking[n].lane;
+            auto token = predictions[n];
+            if (!reduce || is_frame(token)) {
+                // Frame winners need the full row to reselect a legal token.
+                logits.resize(vocab);
+                p.g.read(p.known_row(work.agent_logits, vocab, n), std::as_writable_bytes(std::span(logits)));
+                token = greedy_id(logits);
+            }
+            if (is_frame(token)) {
+                // Only the tokenizer's special frame IDs are ineligible.
+                // Keep the ordinary tie break and feed the chosen token
+                // back into the lane before advancing its position.
+                ++reselections;
+                token = agent_plain_token(logits, frames);
+            }
+            predictions[n] = token;
+            const auto pos = seen[lane]++;
+            if (pos < drafts[lane].size() && drafts[lane][pos] != token) matched = false;
+        }
+        result.proposed += proposed;
+        replay = !matched;
+        if (replay) {
+            // Every layer wrote the opposite bank. Rewind all pointers together.
+            // Stale tail rows lie outside the committed extent. The next step
+            // must consume one real token per active lane before another try.
+            for (const auto& run : runs) {
+                auto& agent = work.agents[run.lane];
+                std::swap(agent.memory, agent.next_memory);
+                for (auto& state : agent.layers)
+                    std::visit([](auto& pair){std::swap(pair.current,pair.next);}, state);
+            }
+            result.discarded_rows += steps;
+            ++result.replays;
+        } else {
+            histories = candidate_history;
+            used = candidate_used;
+            result.accepted += proposed;
+            result.frame_reselections += reselections;
+            for (const auto& run : runs)
+                (result.tokens[run.lane].empty() ? result.prefill_rows : result.decode_rows) += run.rows;
+            for (uint32_t n=0; n<picking.size(); ++n) {
+                const auto lane=picking[n].lane, token=predictions[n];
+                result.tokens[lane].push_back(token);
+                finished[lane] = result.tokens[lane].size() == limit || std::find(stops.begin(), stops.end(), token) != stops.end();
+            }
+        }
+        auto& elapsed = prefill_before == result.prefill_rows ? result.decode_ms : result.prefill_ms;
+        elapsed += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    }
+    return result;
+}
 uint64_t TextStack::chunked_prefill_bytes() const { impl_->check_thread(); return impl_->chunked ? impl_->chunked->charged : 0; }
 std::vector<std::byte> TextStack::chunked_cache_snapshot() const {
     const auto& p = *impl_; p.check_thread(); require(bool(p.chunked), "physical cache snapshot requires prepared chunked prefill");
@@ -1876,7 +2201,7 @@ void TextStack::prepare_chunked_prefill(GdnChunkMode mode, uint64_t budget, bool
     for (size_t i = 0; i < p.weights.layers.size(); ++i) {
         if (!candidate_prefill) prepare_layer(i);
         if (!std::holds_alternative<RecurrentWeights>(p.weights.layers[i])) {
-            const auto key_bytes = checked_mul(checked_mul(prefill_cap, p.shape.attention.kv_heads * p.shape.attention.head_width), 2);
+            const auto key_bytes = checked_mul(prefill_cap, p.shape.attention.kv_row_bytes());
             const auto pool_bytes = checked_mul(checked_mul(prefill_cap / p.shape.attention.compression + 1, p.shape.attention.index_width), 2);
             store->cache_backup[i] = {store->zeros(key_bytes), store->zeros(key_bytes), store->zeros(pool_bytes)};
         }
@@ -3123,7 +3448,7 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
             }
 #if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && (defined(TOKSPUR_PRIVATE_KERNEL_QSA_F32) || defined(TOKSPUR_PRIVATE_QSA_SPARSE) || defined(TOKSPUR_PRIVATE_GDN_PORTED))
             if(cache_copies){
-                const uint64_t row_bytes=uint64_t(p.shape.attention.kv_heads)*p.shape.attention.head_width*2;
+                const uint64_t row_bytes=p.shape.attention.kv_row_bytes();
                 const uint64_t index_bytes=uint64_t(p.shape.attention.index_width)*2;
                 const auto compression=p.shape.attention.compression;
                 const uint32_t first_index=(p.prefix+result.committed)/compression,last_index=(p.prefix+steps)/compression,saved_index=p.prefix/compression;
@@ -3630,9 +3955,22 @@ void TextStack::truncate_shared_kv(uint32_t prefix) {
     }
     p.prefix = prefix;
 }
-uint64_t TextStack::ssd_checkpoint_payload_bytes(uint32_t prefix) const {
+namespace {
+struct SuffixLayout {
+    uint64_t kv_offset, kv_bytes, index_offset, index_bytes;
+};
+// Only completed index pools are immutable. A partial pool lives in the
+// ordinary per-lane attention state, which is always copied in full.
+SuffixLayout suffix_layout(QsaShape shape, uint32_t prefix, uint32_t resident) {
+    const uint64_t kv = shape.kv_row_bytes();
+    const uint64_t idx = uint64_t(shape.index_width) * 2;
+    const uint32_t pools = resident / shape.compression;
+    return {resident * kv, (prefix - resident) * kv, pools * idx, (prefix / shape.compression - pools) * idx};
+}
+} // namespace
+uint64_t TextStack::ssd_checkpoint_payload_bytes(uint32_t prefix, uint32_t resident) const {
     const auto& p = *impl_; p.check_thread();
-    require(prefix <= p.shape.attention.capacity, "SSD checkpoint prefix exceeds stack capacity");
+    require(resident <= prefix && prefix <= p.shape.attention.capacity, "SSD checkpoint prefix exceeds stack capacity");
     uint64_t total = sizeof(uint32_t) + sizeof(p.history.previous);
     if (p.final_hc_tap && prefix > 0) {
         total = checked_add(total, checked_mul(uint64_t(p.final_hc_tap->width), sizeof(float)));
@@ -3645,10 +3983,9 @@ uint64_t TextStack::ssd_checkpoint_payload_bytes(uint32_t prefix) const {
         } else {
             const auto& a = std::get<AttentionPair>(state);
             total = checked_add(total, a.current.bytes);
-            const uint64_t kv_bytes = uint64_t(prefix) * p.shape.attention.kv_heads * p.shape.attention.head_width * 2;
-            total = checked_add(total, checked_mul(kv_bytes, 2));
-            const uint64_t index_bytes = uint64_t(prefix / p.shape.attention.compression) * p.shape.attention.index_width * 2;
-            total = checked_add(total, index_bytes);
+            const auto rows = suffix_layout(p.shape.attention, prefix, resident);
+            total = checked_add(total, checked_mul(rows.kv_bytes, 2));
+            total = checked_add(total, rows.index_bytes);
         }
     }
     return total;
@@ -3657,10 +3994,11 @@ uint64_t TextStack::ssd_checkpoint_payload_bytes() const {
     const auto& p = *impl_; p.check_thread();
     return ssd_checkpoint_payload_bytes(p.prefix);
 }
-bool TextStack::read_ssd_checkpoint_span(uint64_t offset, std::span<std::byte> target) const {
+bool TextStack::read_ssd_checkpoint_span(uint64_t offset, std::span<std::byte> target, uint32_t resident) const {
     const auto& p = *impl_; p.check_thread();
     if (p.pending_verification) return false;
-    const uint64_t total = ssd_checkpoint_payload_bytes(p.prefix);
+    if (resident > p.prefix) return false;
+    const uint64_t total = ssd_checkpoint_payload_bytes(p.prefix, resident);
     if (offset > total || target.size() > total - offset) return false;
     if (target.empty()) return true;
     if (p.final_hc_tap && p.prefix > 0 &&
@@ -3705,21 +4043,62 @@ bool TextStack::read_ssd_checkpoint_span(uint64_t offset, std::span<std::byte> t
         } else {
             const auto& a = std::get<AttentionPair>(state);
             copy_gpu(a.current);
-            const uint64_t kv_bytes = uint64_t(p.prefix) * p.shape.attention.kv_heads * p.shape.attention.head_width * 2;
-            if (kv_bytes) {
-                copy_gpu(p.g.slice(a.cache.keys, 0, kv_bytes));
-                copy_gpu(p.g.slice(a.cache.values, 0, kv_bytes));
+            const auto rows = suffix_layout(p.shape.attention, p.prefix, resident);
+            if (rows.kv_bytes) {
+                copy_gpu(p.g.slice(a.cache.keys, rows.kv_offset, rows.kv_bytes));
+                copy_gpu(p.g.slice(a.cache.values, rows.kv_offset, rows.kv_bytes));
             }
-            const uint64_t index_bytes = uint64_t(p.prefix / p.shape.attention.compression) * p.shape.attention.index_width * 2;
-            if (index_bytes) copy_gpu(p.g.slice(a.cache.index_keys, 0, index_bytes));
+            if (rows.index_bytes) copy_gpu(p.g.slice(a.cache.index_keys, rows.index_offset, rows.index_bytes));
         }
     }
     return true;
 }
-bool TextStack::write_ssd_checkpoint_span(uint32_t target_prefix, uint64_t offset, std::span<const std::byte> source) {
+bool TextStack::materialize_resident_checkpoint(uint32_t prefix, uint32_t resident,
+        std::span<const std::byte> saved, std::span<std::byte> full) const {
+    const auto& p = *impl_; p.check_thread();
+    if (p.pending_verification || !resident || resident > prefix || prefix > p.shape.attention.capacity ||
+        saved.size() != ssd_checkpoint_payload_bytes(prefix, resident) ||
+        full.size() != ssd_checkpoint_payload_bytes(prefix)) return false;
+    // Recurrent state and partial index blocks belong to the *saved*
+    // prompt. Only fetch the immutable portion from the current GPU bank.
+    size_t cursor = 0, offset = 0;
+    const auto copy_saved = [&](size_t n) {
+        require(n <= saved.size() - cursor && n <= full.size() - offset, "invalid saved checkpoint slice");
+        if (n) std::memcpy(full.data() + offset, saved.data() + cursor, n);
+        cursor += n;
+        offset += n;
+    };
+    const auto copy_prefix = [&](GpuView src, size_t n) {
+        require(n <= full.size() - offset, "invalid sealed checkpoint slice");
+        if (n) p.g.read(p.g.slice(src, 0, n), full.subspan(offset, n));
+        offset += n;
+    };
+    copy_saved(sizeof(uint32_t) + sizeof(p.history.previous));
+    if (p.final_hc_tap) copy_saved(uint64_t(p.final_hc_tap->width) * sizeof(float));
+    copy_saved(p.current_memory.bytes);
+    const auto rows = suffix_layout(p.shape.attention, prefix, resident);
+    for (const auto& state : p.states) {
+        if (const auto* r = std::get_if<RecurrentPair>(&state)) {
+            copy_saved(r->current.matrix.bytes);
+            copy_saved(r->current.convolution.bytes);
+        } else {
+            const auto& a = std::get<AttentionPair>(state);
+            copy_saved(a.current.bytes);
+            copy_prefix(a.cache.keys, rows.kv_offset);
+            copy_saved(rows.kv_bytes);
+            copy_prefix(a.cache.values, rows.kv_offset);
+            copy_saved(rows.kv_bytes);
+            copy_prefix(a.cache.index_keys, rows.index_offset);
+            copy_saved(rows.index_bytes);
+        }
+    }
+    return cursor == saved.size() && offset == full.size();
+}
+bool TextStack::write_ssd_checkpoint_span(uint32_t target_prefix, uint64_t offset, std::span<const std::byte> source, uint32_t resident) {
     auto& p = *impl_; p.check_thread();
     if (p.pending_verification || target_prefix > p.shape.attention.capacity) return false;
-    const uint64_t total = ssd_checkpoint_payload_bytes(target_prefix);
+    if (resident > target_prefix) return false;
+    const uint64_t total = ssd_checkpoint_payload_bytes(target_prefix, resident);
     if (offset > total || source.size() > total - offset) return false;
     if (offset == 0) {
         if (!source.empty()) {
@@ -3775,13 +4154,12 @@ bool TextStack::write_ssd_checkpoint_span(uint32_t target_prefix, uint64_t offse
         } else {
             auto& a = std::get<AttentionPair>(state);
             write_gpu(a.current);
-            const uint64_t kv_bytes = uint64_t(target_prefix) * p.shape.attention.kv_heads * p.shape.attention.head_width * 2;
-            if (kv_bytes) {
-                write_gpu(p.g.slice(a.cache.keys, 0, kv_bytes));
-                write_gpu(p.g.slice(a.cache.values, 0, kv_bytes));
+            const auto rows = suffix_layout(p.shape.attention, target_prefix, resident);
+            if (rows.kv_bytes) {
+                write_gpu(p.g.slice(a.cache.keys, rows.kv_offset, rows.kv_bytes));
+                write_gpu(p.g.slice(a.cache.values, rows.kv_offset, rows.kv_bytes));
             }
-            const uint64_t index_bytes = uint64_t(target_prefix / p.shape.attention.compression) * p.shape.attention.index_width * 2;
-            if (index_bytes) write_gpu(p.g.slice(a.cache.index_keys, 0, index_bytes));
+            if (rows.index_bytes) write_gpu(p.g.slice(a.cache.index_keys, rows.index_offset, rows.index_bytes));
         }
     }
     p.prefix = target_prefix;
@@ -3809,7 +4187,7 @@ TextStack::AcceptedFingerprint TextStack::accepted_fingerprint(std::span<std::by
         if (const auto* r = std::get_if<RecurrentPair>(&state)) { view(r->current.matrix); view(r->current.convolution); }
         else {
             const auto& a = std::get<AttentionPair>(state); view(a.current);
-            const uint64_t bytes = uint64_t(p.prefix) * p.shape.attention.kv_heads * p.shape.attention.head_width * 2;
+            const uint64_t bytes = uint64_t(p.prefix) * p.shape.attention.kv_row_bytes();
             if (bytes) { view(p.g.slice(a.cache.keys, 0, bytes)); view(p.g.slice(a.cache.values, 0, bytes)); }
             const uint64_t index_bytes = uint64_t(p.prefix / p.shape.attention.compression) * p.shape.attention.index_width * 2;
             if (index_bytes) view(p.g.slice(a.cache.index_keys, 0, index_bytes));
@@ -3825,7 +4203,7 @@ std::vector<std::byte> TextStack::accepted_snapshot() const {
         if (const auto* r = std::get_if<RecurrentPair>(&state)) { views.push_back(r->current.matrix); views.push_back(r->current.convolution); }
         else {
             const auto& a = std::get<AttentionPair>(state); views.push_back(a.current);
-            const uint64_t bytes = uint64_t(p.prefix) * p.shape.attention.kv_heads * p.shape.attention.head_width * 2;
+            const uint64_t bytes = uint64_t(p.prefix) * p.shape.attention.kv_row_bytes();
             if (bytes) { views.push_back(p.g.slice(a.cache.keys, 0, bytes)); views.push_back(p.g.slice(a.cache.values, 0, bytes)); }
             const uint64_t index_bytes = uint64_t(p.prefix / p.shape.attention.compression) * p.shape.attention.index_width * 2;
             if (index_bytes) views.push_back(p.g.slice(a.cache.index_keys, 0, index_bytes));
@@ -3848,7 +4226,7 @@ std::string TextStack::accepted_state_sha256() const {
         if (const auto* r = std::get_if<RecurrentPair>(&state)) { views.push_back(r->current.matrix); views.push_back(r->current.convolution); }
         else {
             const auto& a = std::get<AttentionPair>(state); views.push_back(a.current);
-            const uint64_t bytes = uint64_t(p.prefix) * p.shape.attention.kv_heads * p.shape.attention.head_width * 2;
+            const uint64_t bytes = uint64_t(p.prefix) * p.shape.attention.kv_row_bytes();
             if (bytes) { views.push_back(p.g.slice(a.cache.keys, 0, bytes)); views.push_back(p.g.slice(a.cache.values, 0, bytes)); }
             const uint64_t index_bytes = uint64_t(p.prefix / p.shape.attention.compression) * p.shape.attention.index_width * 2;
             if (index_bytes) views.push_back(p.g.slice(a.cache.index_keys, 0, index_bytes));

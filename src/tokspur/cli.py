@@ -495,6 +495,8 @@ def _is_valid_dflash2_vocab_gather(value: str, vocabulary: int = 248320) -> bool
         "control32k",
         "qwen4-32k",
         "qwen4-98k",
+        "fr48k",
+        "fr48k-prompt",
         "cjk48k",
         "cjk64k",
         "cjk80k",
@@ -1702,6 +1704,9 @@ def main() -> None:
             "--native-dflash2-draft-policy",
             "--native-verify-m8-splits",
             "--worker-burst-pacing",
+            "--agents",
+            "--agent-batch",
+            "--kv-mode",
         }
         for arg in sys.argv[1:]
     ):

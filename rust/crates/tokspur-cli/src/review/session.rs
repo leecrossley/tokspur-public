@@ -335,6 +335,8 @@ impl SessionLock {
 
 /// Complete serialisable review session state.
 pub struct SessionState {
+    pub(super) typed: super::typed::State,
+    pub(super) extractor_schema: u64,
     pub mode: ReviewMode,
     pub language: ReviewLanguage,
     pub document_format: DocumentFormat,
@@ -412,6 +414,8 @@ impl SessionState {
             ]),
         ];
         Ok(Self {
+            typed: Default::default(),
+            extractor_schema: 2,
             mode,
             language,
             document_format,
@@ -721,6 +725,8 @@ impl SessionState {
         };
 
         Ok(Self {
+            typed: Default::default(),
+            extractor_schema: 1,
             mode: ReviewMode::Stock,
             language,
             document_format: DocumentFormat::ClausesJson,
@@ -789,6 +795,26 @@ impl SessionState {
             .iter()
             .map(|c| (c.id.as_str(), c.title.as_str()))
             .collect();
+        let mut changed = BTreeSet::new();
+        if self.typed.enabled {
+            for c in &updated {
+                if let Some(old) = self.typed.dependencies.get(&c.id) {
+                    let mut reg =
+                        clause_evidence(&c.id, &c.title, &c.text, self.language.japanese_labels())
+                            .map_err(CliError::Validation)?;
+                    if *old
+                        != super::typed::attach(
+                            &mut reg,
+                            &updated,
+                            c,
+                            self.language.japanese_labels(),
+                        )?
+                    {
+                        changed.insert(c.id.clone());
+                    }
+                }
+            }
+        }
         let updated_map: BTreeMap<&str, &ClauseInput> =
             updated.iter().map(|c| (c.id.as_str(), c)).collect();
 
@@ -796,6 +822,7 @@ impl SessionState {
         for note in self.notes.drain(..) {
             let cid = note.clause_id().to_owned();
             let Some(current) = updated_map.get(cid.as_str()) else {
+                self.typed.forget(&cid);
                 self.revisions.push(RevisionEvent {
                     clause_id: cid,
                     old_sha256: note.clause_sha256().to_owned(),
@@ -804,7 +831,8 @@ impl SessionState {
                 });
                 continue;
             };
-            let mut valid = note.clause_sha256() == current.text_sha256
+            let mut valid = !changed.contains(&cid)
+                && note.clause_sha256() == current.text_sha256
                 && titles.get(cid.as_str()).copied() == Some(current.title.as_str());
             if valid
                 && let SavedNote::Ledger {
@@ -828,6 +856,7 @@ impl SessionState {
             if valid {
                 kept_notes.push(note);
             } else {
+                self.typed.forget(&cid);
                 self.revisions.push(RevisionEvent {
                     clause_id: cid,
                     old_sha256: note.clause_sha256().to_owned(),
@@ -838,6 +867,18 @@ impl SessionState {
         }
         self.notes = kept_notes;
 
+        // A pending clause can move behind a reopened earlier clause.
+        // Its protected rows survive that reorder, but not a real revision.
+        for prior in &self.clauses {
+            if self.typed.protected.contains_key(&prior.id)
+                && (changed.contains(&prior.id)
+                    || updated_map.get(prior.id.as_str()).is_none_or(|c| {
+                        prior.text_sha256 != c.text_sha256 || prior.title != c.title
+                    }))
+            {
+                self.typed.forget(&prior.id);
+            }
+        }
         let saved: BTreeSet<_> = self.notes.iter().map(SavedNote::clause_id).collect();
         let next_id = updated
             .iter()
@@ -848,13 +889,17 @@ impl SessionState {
                 || match updated_map.get(pending.clause_id.as_str()) {
                     None => true,
                     Some(current) => {
-                        pending.registry.title != current.title
+                        changed.contains(&current.id)
+                            || pending.registry.title != current.title
                             || pending.registry.clause_sha256 != current.text_sha256
                             || verify_registry_against_clause(&pending.registry, &current.text)
                                 .is_err()
                     }
                 };
             if stale {
+                if !self.typed.protected.contains_key(&pending.clause_id) {
+                    self.typed.forget(&pending.clause_id);
+                }
                 let new_sha = updated_map
                     .get(pending.clause_id.as_str())
                     .map_or_else(|| "removed".to_owned(), |c| c.text_sha256.clone());
@@ -896,7 +941,9 @@ impl SessionState {
             } = &note
             {
                 for cited in &ledger_note.citations {
-                    if cited.source_id == cid {
+                    if cited.source_id == cid
+                        || (self.typed.enabled && super::typed::internal(&cited.source_id))
+                    {
                         continue;
                     }
                     let Some(doc) = updated.get(&cited.source_id) else {
@@ -925,6 +972,7 @@ impl SessionState {
             if valid {
                 kept_notes.push(note);
             } else {
+                self.typed.forget(&cid);
                 self.revisions.push(RevisionEvent {
                     clause_id: cid,
                     old_sha256: old_ref_sha,
@@ -986,7 +1034,7 @@ impl SessionState {
         }
     }
 
-    fn registry_for(
+    pub(super) fn registry_for(
         &self,
         clause: &ClauseInput,
         before: Option<u32>,
@@ -999,6 +1047,20 @@ impl SessionState {
             self.language.japanese_labels(),
         )
         .map_err(CliError::Validation)?;
+        if self.typed.enabled {
+            let deps = super::typed::attach_for_restore(
+                &mut registry,
+                &self.clauses,
+                clause,
+                self.language.japanese_labels(),
+                self.typed.restoring_legacy_links,
+            )?;
+            if self.typed.dependencies.get(&clause.id) != Some(&deps) {
+                return Err(CliError::Validation(
+                    "contract reference receipt changed".into(),
+                ));
+            }
+        }
         self.merge_references_before(&mut registry, before, subset);
         Ok(registry)
     }
@@ -1047,7 +1109,9 @@ impl SessionState {
             .rejections
             .iter()
             .filter(|r| r.turn >= receipt.turn && r.error.starts_with("incomplete_stream:"))
-            .count();
+            .map(|r| r.turn)
+            .collect::<BTreeSet<_>>()
+            .len();
         let turns = self
             .turns_completed
             .checked_sub(receipt.turn - 1)
@@ -1092,9 +1156,10 @@ impl SessionState {
         let registry = &pending.registry;
         if ledger {
             let n = parse_positive_clause_number(&pending.clause_id).ok_or_else(invalid)?;
-            let end = registry
-                .spans
-                .partition_point(|s| s.clause_id == pending.clause_id);
+            let end = registry.spans.partition_point(|s| {
+                s.clause_id == pending.clause_id
+                    || (self.typed.enabled && super::typed::internal(&s.clause_id))
+            });
             if content
                 != ledger_lookup_result(
                     &pending.clause_id,
@@ -1172,6 +1237,155 @@ impl SessionState {
         Ok(uses)
     }
 
+    fn recheck_note(&self, saved: &SavedNote, clause: &ClauseInput) -> Result<bool, CliError> {
+        if let SavedNote::Ledger { note, turn, .. } = saved {
+            let registry = self.registry_for(clause, Some(*turn), None)?;
+            let args = Json::Object(vec![
+                (b"clause_id".to_vec(), Json::from(note.clause_id.as_str())),
+                (b"risk".to_vec(), Json::from(note.risk.as_str())),
+                (b"findings".to_vec(), note.findings_json()),
+            ]);
+            let mut invalid_consent = false;
+            let rendered = render_ledger_json(
+                &args,
+                &clause.id,
+                &registry,
+                &clause.text,
+                self.language,
+                self.rubric.as_ref(),
+                Some(&mut invalid_consent),
+            )
+            .map_err(CliError::Validation)?;
+            if self.typed.enabled {
+                let record = self
+                    .typed
+                    .records
+                    .get(&clause.id)
+                    .ok_or_else(|| CliError::Validation("missing typed note".into()))?;
+                if !super::verification::valid_record(record, &self.typed.mode, note.findings.len())
+                {
+                    return Err(CliError::Validation(
+                        "invalid saved verification status or verdicts".into(),
+                    ));
+                }
+                let args = super::typed::get(record, "args")
+                    .ok_or_else(|| CliError::Validation("missing typed findings".into()))?;
+                if super::typed::validate(args, self, clause, &registry, Some(&mut invalid_consent))
+                    .map_err(CliError::Validation)?
+                    != *note
+                {
+                    return Err(CliError::Validation(
+                        "typed findings differ from saved evidence".into(),
+                    ));
+                }
+            }
+            if rendered != *note {
+                return Err(CliError::Validation(
+                    "saved ledger note differs from its verified evidence".to_owned(),
+                ));
+            }
+            return Ok(invalid_consent);
+        }
+        Ok(false)
+    }
+
+    fn reopen_notes(&mut self, reopen: BTreeMap<String, String>, reason: &str) {
+        if !reopen.is_empty() {
+            self.notes
+                .retain(|note| !reopen.contains_key(note.clause_id()));
+            for (id, digest) in reopen {
+                self.typed.forget(&id);
+                self.revisions.push(RevisionEvent {
+                    clause_id: id,
+                    old_sha256: digest.clone(),
+                    new_sha256: digest,
+                    invalidated: reason.into(),
+                });
+            }
+        }
+    }
+
+    /// The original checkpoint has already passed strict integrity checks.
+    /// Only now may a changed input invalidate an otherwise sound note.
+    pub(super) fn revalidate_revisions(&mut self, changed: bool) -> Result<(), CliError> {
+        if changed {
+            self.typed.legacy_sources.clear();
+        }
+        let mut reopen = BTreeMap::new();
+        for saved in &self.notes {
+            let clause = self
+                .clauses
+                .iter()
+                .find(|c| c.id == saved.clause_id())
+                .ok_or_else(|| {
+                    CliError::Validation("retained note has no matching clause".into())
+                })?;
+            let valid = match saved {
+                SavedNote::Stock {
+                    turn, elapsed_s, ..
+                } => {
+                    let args = super::typed::encode(&saved.to_notes_json())
+                        .map_err(CliError::Validation)?;
+                    validate_stock_note(
+                        &args,
+                        &clause.id,
+                        &clause.text_sha256,
+                        self.language,
+                        self.rubric.as_ref(),
+                        *turn,
+                        *elapsed_s,
+                    )
+                    .is_ok()
+                }
+                SavedNote::Ledger { .. } => matches!(self.recheck_note(saved, clause), Ok(false)),
+            };
+            if !valid {
+                reopen.insert(clause.id.clone(), clause.text_sha256.clone());
+            }
+        }
+        self.reopen_notes(reopen, "revised_evidence");
+        if let Some(pending) = &self.pending_lookup
+            && self
+                .next_pending_clause()
+                .is_none_or(|next| next.id != pending.clause_id)
+        {
+            self.pending_lookup = None;
+        }
+        self.refresh_pending_registry()?;
+        // A previously rejected inline draft may refer to an old corpus
+        // span. Reopen just that revision if its retained rows are invalid.
+        let mut stale = Vec::new();
+        for (id, rows) in &self.typed.protected {
+            if self.typed.records.contains_key(id) {
+                continue;
+            }
+            let Some(clause) = self.clauses.iter().find(|c| c.id == *id) else {
+                return Err(CliError::Validation(
+                    "protected findings without a clause".into(),
+                ));
+            };
+            let r = self.registry_for(clause, None, None)?;
+            let args = Json::new_object([
+                ("clause_id", Json::from(id.as_str())),
+                ("findings", rows.clone()),
+            ]);
+            if super::typed::validate(&args, self, clause, &r, None).is_err() {
+                stale.push((id.clone(), clause.text_sha256.clone()));
+            }
+        }
+        for (id, digest) in stale {
+            self.typed.protected.remove(&id);
+            self.typed.disputes.remove(&id);
+            self.revisions.push(RevisionEvent {
+                clause_id: id,
+                old_sha256: digest.clone(),
+                new_sha256: digest,
+                invalidated: "revised_inline_evidence".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Reconstruct evidence from the loaded inputs and the lookup history.
     /// A reference first retrieved after a save cannot authorise that save.
     pub(super) fn validate_restored_evidence(
@@ -1180,6 +1394,7 @@ impl SessionState {
     ) -> Result<(), CliError> {
         let clauses: BTreeMap<_, _> = self.clauses.iter().map(|c| (c.id.as_str(), c)).collect();
         let mut seen = BTreeSet::new();
+        let mut reopen = BTreeMap::new();
         for saved in &self.notes {
             let clause = clauses.get(saved.clause_id()).ok_or_else(|| {
                 CliError::Validation("saved note has no matching clause".to_owned())
@@ -1189,33 +1404,19 @@ impl SessionState {
                     "duplicate or stale saved note".to_owned(),
                 ));
             }
-            if let SavedNote::Ledger { note, turn, .. } = saved {
-                let registry = self.registry_for(clause, Some(*turn), None)?;
-                let args = Json::Object(vec![
-                    (b"clause_id".to_vec(), Json::from(note.clause_id.as_str())),
-                    (b"risk".to_vec(), Json::from(note.risk.as_str())),
-                    (b"findings".to_vec(), note.findings_json()),
-                ]);
-                let rendered = render_ledger_json(
-                    &args,
-                    &clause.id,
-                    &registry,
-                    &clause.text,
-                    self.language,
-                    self.rubric.as_ref(),
-                )
-                .map_err(CliError::Validation)?;
-                if rendered != *note {
-                    return Err(CliError::Validation(
-                        "saved ledger note differs from its verified evidence".to_owned(),
-                    ));
-                }
+            if self.recheck_note(saved, clause)? {
+                reopen.insert(clause.id.clone(), clause.text_sha256.clone());
             }
         }
+        self.reopen_notes(reopen, "consent_holder");
         if let Some(pending) = &self.pending_lookup {
-            let clause = clauses.get(pending.clause_id.as_str()).ok_or_else(|| {
-                CliError::Validation("pending lookup has no matching clause".to_owned())
-            })?;
+            let clause = self
+                .clauses
+                .iter()
+                .find(|c| c.id == pending.clause_id)
+                .ok_or_else(|| {
+                    CliError::Validation("pending lookup has no matching clause".to_owned())
+                })?;
             // Older clients could omit references on A -> B -> A after a
             // corpus invalidation. During explicit recovery every retained
             // source still needs an exact match to an authorised receipt.
@@ -1238,6 +1439,35 @@ impl SessionState {
             } else if let Some(pending) = &mut self.pending_lookup {
                 pending.registry = registry;
                 pending.reference_lookups = pending.reference_lookups.max(uses);
+            }
+        }
+        if std::mem::take(&mut self.typed.restoring_legacy_links) {
+            // All saved and pending receipts just matched the old selector.
+            // Keep an uncited sibling out of future checks. Only notes that
+            // fail against the corrected set need another drafting turn.
+            let mut narrowed = false;
+            for c in &self.clauses {
+                let Some(old) = self.typed.dependencies.get_mut(&c.id) else {
+                    continue;
+                };
+                let ja = self.language.japanese_labels();
+                let mut reg =
+                    clause_evidence(&c.id, &c.title, &c.text, ja).map_err(CliError::Validation)?;
+                let exact = super::typed::attach(&mut reg, &self.clauses, c, ja)?;
+                if *old != exact {
+                    *old = exact;
+                    narrowed = true;
+                    if self
+                        .pending_lookup
+                        .as_ref()
+                        .is_some_and(|p| p.clause_id == c.id)
+                    {
+                        self.pending_lookup = None;
+                    }
+                }
+            }
+            if narrowed {
+                self.revalidate_revisions(false)?;
             }
         }
         Ok(())
@@ -1307,6 +1537,15 @@ impl SessionState {
         ]);
         let clause_lang: ClauseLanguage = self.language.for_clause(clause_num);
         let guard_prose = self.effective_guards().guard_prose;
+        if self.typed.enabled {
+            let deps = super::typed::attach(
+                &mut registry,
+                &self.clauses,
+                &clause,
+                self.language.japanese_labels(),
+            )?;
+            self.typed.dependencies.insert(clause.id.clone(), deps);
+        }
         let payload = ledger_lookup_result(&clause.id, &registry.spans, clause_lang, guard_prose);
         self.merge_session_retrieved_references(&mut registry);
         let tool_msg = Json::Object(vec![
@@ -1537,6 +1776,10 @@ impl SessionState {
                     (b"turn".to_vec(), Json::integer(u64::from(r.turn))),
                     (b"clause_id".to_vec(), Json::from(r.clause_id.as_str())),
                     (b"error".to_vec(), Json::from(r.error.as_str())),
+                    (
+                        b"message_omitted".to_vec(),
+                        Json::Bool(r.error.starts_with("incomplete_stream:")),
+                    ),
                 ])
             })
             .collect();
@@ -1561,7 +1804,7 @@ impl SessionState {
             .map(|&t| Json::integer(t))
             .collect();
 
-        Json::Object(vec![
+        let mut checkpoint = Json::Object(vec![
             (b"schema".to_vec(), Json::integer(SESSION_SCHEMA)),
             (b"mode".to_vec(), Json::from(self.mode.as_str())),
             (b"language".to_vec(), Json::from(self.language.as_str())),
@@ -1618,7 +1861,15 @@ impl SessionState {
                 b"thermal_after_requests".to_vec(),
                 Json::Array(thermals_json),
             ),
-        ])
+        ]);
+        if self.extractor_schema == 2 {
+            super::typed::set(&mut checkpoint, "extractor_schema", Json::integer(2));
+        }
+        if self.typed.enabled {
+            super::typed::set(&mut checkpoint, "ledger_schema", Json::integer(2));
+            super::typed::set(&mut checkpoint, "ledger_state", self.typed.json());
+        }
+        checkpoint
     }
 
     pub fn from_session_json(doc: &Json) -> Result<Self, CliError> {
@@ -1888,6 +2139,15 @@ impl SessionState {
         }
 
         Ok(Self {
+            typed: super::typed::State::load(doc)?,
+            extractor_schema: match super::typed::get(doc, "extractor_schema") {
+                None => 1,
+                Some(v) => v
+                    .unsigned_integer()
+                    .ok()
+                    .filter(|n| matches!(n, 1 | 2))
+                    .ok_or_else(|| CliError::Validation("invalid extractor_schema".into()))?,
+            },
             mode,
             language,
             document_format,
@@ -1929,16 +2189,20 @@ impl SessionState {
         // Check against exactly the limits used by read_json_file on resume.
         parse_state_json(&session_bytes)?;
 
-        let notes_arr = Json::Array(self.notes.iter().map(SavedNote::to_notes_json).collect());
+        let (notes_arr, mut md) = if self.typed.enabled {
+            super::typed::report(self)?
+        } else {
+            (
+                Json::Array(self.notes.iter().map(SavedNote::to_notes_json).collect()),
+                self.notes
+                    .iter()
+                    .map(SavedNote::body)
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            )
+        };
         let notes_bytes = format_pretty_sorted_json(&notes_arr)?;
-
-        let mut md = String::new();
-        for (idx, note) in self.notes.iter().enumerate() {
-            if idx > 0 {
-                md.push_str("\n\n");
-            }
-            md.push_str(note.body());
-        }
+        parse_state_json(&notes_bytes)?;
         if !md.ends_with('\n') {
             md.push('\n');
         }

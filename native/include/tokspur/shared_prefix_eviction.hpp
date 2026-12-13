@@ -7,6 +7,15 @@
 
 namespace tokspur {
 
+// Emitted token IDs are appended exactly once. The unpublished suffix lives in the drafter.
+[[nodiscard]] constexpr bool ssd_packet_aligned(size_t previous, size_t emitted, size_t overflow, size_t committed) noexcept {
+    return overflow <= committed && emitted <= committed - overflow && previous == committed - overflow - emitted;
+}
+[[nodiscard]] constexpr bool ssd_turn_due(uint32_t position, uint32_t last, bool shutdown) noexcept {
+    return position > last && (shutdown || position - last >= 2048);
+}
+
+
 // The shared-prefix anchor victim choice, kept pure so a fixture test can pin it.
 // `lru` is the only policy and is the default route's rule: the least recently used anchor
 // that is not a strict prefix of the prefix being captured; when every anchor is such a
@@ -69,6 +78,43 @@ size_t shared_prefix_victim(SharedPrefixEvictionPolicy, const Anchors& anchors, 
         if (aligned > position) return false;
     }
     return false;
+}
+
+// A restored prompt or a short generated turn can leave the next packet
+// permanently off the 512-token grid. Split only at a real SSD milestone,
+// preserving the prefill path's no-singleton remainder rule.
+[[nodiscard]] inline size_t clamp_chunk_to_ssd_milestone(
+    size_t position, size_t count, size_t remaining) noexcept {
+    if (count <= 1 || position >= 131072) return count;
+    // Early session anchors are already selected by the small-prompt path.
+    // Splitting an ordinary short turn at 2048 would reset its cumulative
+    // counter and skip the following complete prompt boundary.
+    for (size_t next = (position / 2048 + 1) * 2048; next - position < count && next <= 131072; next += 2048) {
+        if (next <= 2048 || !is_sqrt_checkpoint_milestone(uint32_t(next))) continue;
+        const auto part = next - position;
+        if (remaining > part + 1) return part;
+    }
+    return count;
+}
+
+[[nodiscard]] inline bool superseded_ssd_leaf(uint32_t previous, uint32_t current, bool shutdown) noexcept {
+    return previous > 2048 && current > previous && (!shutdown || current - previous <= 512) &&
+        !is_sqrt_checkpoint_milestone(previous);
+}
+
+// Size the next turn at the next square boundary. When an anchor and two
+// turn files fit, thin only interior entries on this same path. The extra
+// slot lets a durable replacement land before retiring its predecessor.
+[[nodiscard]] inline uint32_t next_ssd_milestone(uint32_t position, uint32_t maximum) noexcept {
+    for (uint64_t p = (uint64_t(position) / 2048 + 1) * 2048; p < maximum; p += 2048) {
+        if (is_sqrt_checkpoint_milestone(uint32_t(p))) return uint32_t(p);
+    }
+    return maximum;
+}
+[[nodiscard]] constexpr uint64_t ssd_lineage_limit(
+    uint64_t budget, uint64_t anchor_bytes, uint64_t next_turn_bytes) noexcept {
+    if (anchor_bytes >= budget || next_turn_bytes > (budget - anchor_bytes) / 2) return budget;
+    return budget - next_turn_bytes * 2;
 }
 
 // Returns true when chunk [base, end_position) overlaps the trailing `window` rows (M - window, M]

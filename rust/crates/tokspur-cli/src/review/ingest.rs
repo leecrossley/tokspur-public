@@ -184,14 +184,17 @@ struct DocLine {
 /// Reads and normalises a `.md`, `.markdown`, `.txt`, `.text`, `.docx`, or `.pdf` file into
 /// `(format, source_sha256, canonical_text)`.
 pub fn extract_document_text(path: &Path) -> Result<(DocumentFormat, String, String), CliError> {
-    let (format, source_sha256, canonical_text, _) = read_and_extract_lines(path)?;
+    let (format, source_sha256, canonical_text, _) = read_and_extract_lines(path, true)?;
     Ok((format, source_sha256, canonical_text))
 }
 
 /// Ingests an agreement file (`.md`, `.markdown`, `.txt`, `.text`, `.docx`, `.pdf`) and segments it
 /// deterministically into sequential clauses `"1".."N"` with exact provenance.
 pub fn ingest_document_file(path: &Path) -> Result<IngestedDocument, CliError> {
-    let (format, source_sha256, canonical_text, lines) = read_and_extract_lines(path)?;
+    ingest_versioned(path, 2)
+}
+pub(super) fn ingest_versioned(path: &Path, schema: u64) -> Result<IngestedDocument, CliError> {
+    let (format, source_sha256, canonical_text, lines) = read_and_extract_lines(path, schema >= 2)?;
     let clauses = segment_lines_into_clauses(format, &source_sha256, &canonical_text, &lines)?;
     Ok(IngestedDocument {
         format,
@@ -207,7 +210,7 @@ pub fn ingest_document_bytes(
     raw_bytes: &[u8],
 ) -> Result<IngestedDocument, CliError> {
     let source_sha256 = sha256_hex(raw_bytes);
-    let (canonical_text, lines) = extract_lines_from_bytes(format, raw_bytes)?;
+    let (canonical_text, lines) = extract_lines_from_bytes(format, raw_bytes, true)?;
     let clauses = segment_lines_into_clauses(format, &source_sha256, &canonical_text, &lines)?;
     Ok(IngestedDocument {
         format,
@@ -219,6 +222,7 @@ pub fn ingest_document_bytes(
 
 fn read_and_extract_lines(
     path: &Path,
+    spatial: bool,
 ) -> Result<(DocumentFormat, String, String, Vec<DocLine>), CliError> {
     let format = DocumentFormat::from_document_path(path)?;
     ensure_no_symlink_components(path, "document file")?;
@@ -239,18 +243,19 @@ fn read_and_extract_lines(
     }
     let raw_bytes = crate::state::read_bounded(path, MAX_DOCUMENT_FILE_BYTES as usize)?;
     let source_sha256 = sha256_hex(&raw_bytes);
-    let (canonical_text, lines) = extract_lines_from_bytes(format, &raw_bytes)?;
+    let (canonical_text, lines) = extract_lines_from_bytes(format, &raw_bytes, spatial)?;
     Ok((format, source_sha256, canonical_text, lines))
 }
 
 fn extract_lines_from_bytes(
     format: DocumentFormat,
     raw_bytes: &[u8],
+    spatial: bool,
 ) -> Result<(String, Vec<DocLine>), CliError> {
     match format {
         DocumentFormat::Markdown | DocumentFormat::Text => extract_utf8_text_lines(raw_bytes),
         DocumentFormat::Docx => extract_docx_lines(raw_bytes),
-        DocumentFormat::Pdf => extract_pdf_lines(raw_bytes),
+        DocumentFormat::Pdf => extract_pdf_lines(raw_bytes, spatial),
         DocumentFormat::ClausesJson => Err(CliError::Validation(
             "clauses_json should be loaded with load_clauses_file".to_owned(),
         )),
@@ -2516,7 +2521,7 @@ fn mat_mul(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
     ]
 }
 
-fn extract_pdf_lines(raw_bytes: &[u8]) -> Result<(String, Vec<DocLine>), CliError> {
+fn extract_pdf_lines(raw_bytes: &[u8], spatial: bool) -> Result<(String, Vec<DocLine>), CliError> {
     let mut budget = PdfBudget::default();
     let doc = PdfDocument::parse(raw_bytes, &mut budget)?;
     let catalog = doc
@@ -2539,19 +2544,45 @@ fn extract_pdf_lines(raw_bytes: &[u8]) -> Result<(String, Vec<DocLine>), CliErro
     let mut canonical = String::new();
     let mut all_lines = Vec::new();
 
+    let mut pages = Vec::new();
+    let mut output_budget = DEFAULT_MAX_DECOMPRESSED_BYTES;
     for (idx, (page_dict, inherited_res)) in page_dicts.iter().enumerate() {
         let page_num = u32::try_from(idx + 1)
             .map_err(|_| CliError::Validation("PDF page count overflow".to_owned()))?;
         let effective_res = resolve_merged_resources(&doc, page_dict, inherited_res.as_deref());
-        let page_lines =
-            extract_single_page_lines(&doc, page_dict, effective_res.as_deref(), &mut budget)?;
+        let page_lines = extract_single_page_lines(
+            &doc,
+            page_dict,
+            effective_res.as_deref(),
+            &mut budget,
+            spatial,
+        )?;
+        for line in &page_lines {
+            output_budget = output_budget.checked_sub(line.text.len()).ok_or_else(|| {
+                CliError::Validation("PDF extracted text exceeds byte limit".into())
+            })?;
+        }
+        pages.push((page_num, page_lines));
+    }
+    if spatial {
+        arrange_pages(&mut pages);
+    }
+    for (page_num, page_lines) in pages {
         if page_lines.is_empty() {
             continue;
         }
         if !canonical.is_empty() {
             canonical.push_str("\n\n");
         }
-        for (l_idx, (line_text, new_para)) in page_lines.into_iter().enumerate() {
+        for (
+            l_idx,
+            PositionedLine {
+                text: line_text,
+                paragraph: new_para,
+                ..
+            },
+        ) in page_lines.into_iter().enumerate()
+        {
             if l_idx > 0 {
                 if new_para {
                     canonical.push_str("\n\n");
@@ -2620,7 +2651,17 @@ fn collect_pdf_pages(
         && node_type != Some(b"Page")
     {
         for kid in kids {
+            let start = out.len();
             collect_pdf_pages(doc, kid, node_res.as_deref(), visited, out, depth + 1)?;
+            for (page, _) in &mut out[start..] {
+                for key in [b"MediaBox".as_slice(), b"CropBox", b"Rotate"] {
+                    if dict_get(page, key).is_none()
+                        && let Some(item) = dict_get(resolved, key)
+                    {
+                        page.push((key.to_vec(), item.clone()));
+                    }
+                }
+            }
         }
         return Ok(());
     }
@@ -2699,12 +2740,144 @@ fn build_font_table(
     Ok(fonts)
 }
 
+#[derive(Clone, Copy)]
+struct PageBox {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    rotation: i32,
+}
+impl PageBox {
+    fn from_dict(doc: &PdfDocument, d: &[(Vec<u8>, PdfVal)]) -> Option<Self> {
+        let bounds = |name: &[u8]| -> Option<[f64; 4]> {
+            let [x, y, a, b] = doc.resolve(dict_get(d, name)?)?.as_array()? else {
+                return None;
+            };
+            Some([x.as_f64()?, y.as_f64()?, a.as_f64()?, b.as_f64()?])
+        };
+        let media = bounds(b"MediaBox").or_else(|| bounds(b"CropBox"))?;
+        let crop = bounds(b"CropBox").unwrap_or(media);
+        let (x, y) = (media[0].max(crop[0]), media[1].max(crop[1]));
+        let (w, h) = (media[2].min(crop[2]) - x, media[3].min(crop[3]) - y);
+        let rotation = (dict_get(d, b"Rotate")
+            .and_then(|v| doc.resolve(v))
+            .and_then(PdfVal::as_f64)
+            .unwrap_or_default() as i32)
+            .rem_euclid(360);
+        (w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() && rotation % 90 == 0).then_some(
+            Self {
+                x,
+                y,
+                w,
+                h,
+                rotation,
+            },
+        )
+    }
+    fn point(&self, x: f64, y: f64) -> (f64, f64) {
+        let (u, v) = (x - self.x, y - self.y);
+        match self.rotation {
+            90 => (v, self.w - u),
+            180 => (self.w - u, self.h - v),
+            270 => (self.h - v, u),
+            _ => (u, v),
+        }
+    }
+    fn size(&self) -> (f64, f64) {
+        if self.rotation % 180 == 0 {
+            (self.w, self.h)
+        } else {
+            (self.h, self.w)
+        }
+    }
+}
+struct PositionedLine {
+    text: String,
+    paragraph: bool,
+    point: Option<(f64, f64)>,
+}
+fn margin(line: &PositionedLine) -> Option<(bool, String)> {
+    let (x, y) = line.point?;
+    if !(0.0..=1.0).contains(&x)
+        || !(0.0..=1.0).contains(&y)
+        || (0.075..=0.925).contains(&y)
+        || line.text.len() > 256
+    {
+        return None;
+    }
+    let mut key = line
+        .text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    // Do not collapse ordinary numbered contractual terms to a common header.
+    if key.contains("page ")
+        || key.contains("ページ")
+        || key.starts_with("bates")
+        || key.chars().all(|c| c.is_ascii_digit() || " -/".contains(c))
+    {
+        key = key
+            .split(|c: char| c.is_ascii_digit())
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join("#");
+    }
+    Some((y > 0.5, key))
+}
+fn arrange_pages(pages: &mut [(u32, Vec<PositionedLine>)]) {
+    let mut margins = BTreeMap::<_, BTreeSet<u32>>::new();
+    for (page, lines) in pages.iter() {
+        for key in lines.iter().filter_map(margin) {
+            margins.entry(key).or_default().insert(*page);
+        }
+    }
+    for (_, lines) in pages {
+        lines.retain(|l| margin(l).is_none_or(|k| margins[&k].len() < 3));
+        let mut seen = [[0usize; 2]; 2];
+        let mut ys = [(1.0f64, 0.0f64); 2];
+        let clear = lines.iter().all(|l| {
+            let Some((x, y)) = l.point else { return false };
+            if !(0.0..=1.0).contains(&y) || !(0.0..=1.0).contains(&x) || (0.43..0.50).contains(&x) {
+                return false;
+            }
+            let col = usize::from(x >= 0.5);
+            let ja = l.text.chars().any(is_cjk_wide);
+            seen[col][usize::from(ja)] += 1;
+            ys[col].0 = ys[col].0.min(y);
+            ys[col].1 = ys[col].1.max(y);
+            true
+        });
+        if clear
+            && ys[0].1 >= ys[1].0
+            && ys[1].1 >= ys[0].0
+            && (0..2).any(|i| {
+                seen[0][i] >= 3
+                    && seen[1][1 - i] >= 3
+                    && seen[0][i] > 2 * seen[0][1 - i]
+                    && seen[1][1 - i] > 2 * seen[1][i]
+            })
+        {
+            lines.sort_by(|a, b| {
+                let (x, y) = a.point.unwrap_or_default();
+                let (u, v) = b.point.unwrap_or_default();
+                (x >= 0.5)
+                    .cmp(&(u >= 0.5))
+                    .then_with(|| v.total_cmp(&y))
+                    .then_with(|| x.total_cmp(&u))
+            });
+        }
+    }
+}
+
 fn extract_single_page_lines(
     doc: &PdfDocument,
     page_dict: &[(Vec<u8>, PdfVal)],
     resources: Option<&[(Vec<u8>, PdfVal)]>,
     budget: &mut PdfBudget,
-) -> Result<Vec<(String, bool)>, CliError> {
+    spatial: bool,
+) -> Result<Vec<PositionedLine>, CliError> {
     let Some(contents_val) = dict_get(page_dict, b"Contents").and_then(|v| doc.resolve(v)) else {
         return Ok(Vec::new());
     };
@@ -2716,14 +2889,23 @@ fn extract_single_page_lines(
     };
 
     let fonts = build_font_table(doc, resources, budget)?;
-    let mut collector = PageTextCollector::default();
+    let mut collector = PageTextCollector {
+        bounds: if spatial {
+            PageBox::from_dict(doc, page_dict)
+        } else {
+            None
+        },
+        ..Default::default()
+    };
     interpret_content_streams(doc, streams, resources, &fonts, budget, 0, &mut collector)?;
     Ok(collector.finish())
 }
 
 #[derive(Default)]
 struct PageTextCollector {
-    lines: Vec<(String, bool)>,
+    lines: Vec<PositionedLine>,
+    start: Option<(f64, f64)>,
+    bounds: Option<PageBox>,
     current_line: String,
     pending_para_break: bool,
     last_pos: Option<(f64, f64, f64)>, // (end_x, baseline_y, font_height)
@@ -2733,8 +2915,11 @@ impl PageTextCollector {
     fn break_line(&mut self, para_break: bool) {
         let trimmed = self.current_line.trim();
         if !trimmed.is_empty() {
-            self.lines
-                .push((trimmed.to_owned(), self.pending_para_break));
+            self.lines.push(PositionedLine {
+                text: trimmed.to_owned(),
+                paragraph: self.pending_para_break,
+                point: self.start.take(),
+            });
             self.pending_para_break = para_break;
         } else if para_break && !self.lines.is_empty() {
             self.pending_para_break = true;
@@ -2743,12 +2928,18 @@ impl PageTextCollector {
     }
 
     fn place_text(&mut self, text: &str, x: f64, y: f64, font_height: f64) -> f64 {
+        let (x, y) = self.bounds.map_or((x, y), |b| b.point(x, y));
         let eff_h = font_height.abs().max(8.0);
         if let Some((prev_end_x, prev_y, prev_h)) = self.last_pos {
             let ref_h = eff_h.max(prev_h).max(8.0);
             let dy = (y - prev_y).abs();
             if dy > 0.35 * ref_h {
                 self.break_line(dy > 1.85 * ref_h);
+            } else if self
+                .bounds
+                .is_some_and(|b| (x - prev_end_x).abs() > b.size().0 * 0.18)
+            {
+                self.break_line(false);
             } else {
                 let dx = x - prev_end_x;
                 if should_insert_space(&self.current_line, text, dx / ref_h) {
@@ -2757,6 +2948,9 @@ impl PageTextCollector {
             }
         }
 
+        if self.current_line.trim().is_empty() {
+            self.start = self.bounds.map(|b| (x / b.size().0, y / b.size().1));
+        }
         let mut advance_em = 0.0f64;
         for ch in text.chars() {
             if ch == '\n' {
@@ -2785,7 +2979,7 @@ impl PageTextCollector {
         }
     }
 
-    fn finish(mut self) -> Vec<(String, bool)> {
+    fn finish(mut self) -> Vec<PositionedLine> {
         self.break_line(false);
         self.lines
     }
@@ -2971,7 +3165,16 @@ fn interpret_content_streams(
                                 let (x, y, h) =
                                     effective_text_coords(tm, state.ctm, state.font_size);
                                 let adv = collector.place_text(&decoded, x, y, h);
-                                tm[4] += adv;
+                                if collector.bounds.is_some() {
+                                    let delta = (adv / h.max(8.0) * state.font_size.abs()
+                                        + decoded.chars().count() as f64 * state.char_space
+                                        + decoded.matches(' ').count() as f64 * state.word_space)
+                                        * state.horiz_scale
+                                        / 100.0;
+                                    tm = mat_mul([1.0, 0.0, 0.0, 1.0, delta, 0.0], tm);
+                                } else {
+                                    tm[4] += adv;
+                                }
                             }
                         }
                     }
@@ -2991,7 +3194,16 @@ fn interpret_content_streams(
                                 let (x, y, h) =
                                     effective_text_coords(tm, state.ctm, state.font_size);
                                 let adv = collector.place_text(&decoded, x, y, h);
-                                tm[4] += adv;
+                                if collector.bounds.is_some() {
+                                    let delta = (adv / h.max(8.0) * state.font_size.abs()
+                                        + decoded.chars().count() as f64 * state.char_space
+                                        + decoded.matches(' ').count() as f64 * state.word_space)
+                                        * state.horiz_scale
+                                        / 100.0;
+                                    tm = mat_mul([1.0, 0.0, 0.0, 1.0, delta, 0.0], tm);
+                                } else {
+                                    tm[4] += adv;
+                                }
                             }
                         }
                     }
@@ -3019,7 +3231,16 @@ fn interpret_content_streams(
                                 let (x, y, h) =
                                     effective_text_coords(tm, state.ctm, state.font_size);
                                 let adv = collector.place_text(&decoded, x, y, h);
-                                tm[4] += adv;
+                                if collector.bounds.is_some() {
+                                    let delta = (adv / h.max(8.0) * state.font_size.abs()
+                                        + decoded.chars().count() as f64 * state.char_space
+                                        + decoded.matches(' ').count() as f64 * state.word_space)
+                                        * state.horiz_scale
+                                        / 100.0;
+                                    tm = mat_mul([1.0, 0.0, 0.0, 1.0, delta, 0.0], tm);
+                                } else {
+                                    tm[4] += adv;
+                                }
                             }
                         }
                     }
@@ -3050,14 +3271,31 @@ fn interpret_content_streams(
                                                 state.font_size,
                                             );
                                             let adv = collector.place_text(&decoded, x, y, h);
-                                            tm[4] += adv;
+                                            if collector.bounds.is_some() {
+                                                let delta = (adv / h.max(8.0)
+                                                    * state.font_size.abs()
+                                                    + decoded.chars().count() as f64
+                                                        * state.char_space
+                                                    + decoded.matches(' ').count() as f64
+                                                        * state.word_space)
+                                                    * state.horiz_scale
+                                                    / 100.0;
+                                                tm = mat_mul([1.0, 0.0, 0.0, 1.0, delta, 0.0], tm);
+                                            } else {
+                                                tm[4] += adv;
+                                            }
                                         }
                                     }
                                     other => {
                                         if let Some(num) = other.as_f64() {
                                             let em = (-num / 1000.0) * scale;
                                             pending_adj_em += em;
-                                            tm[4] += em * state.font_size.abs().max(1.0);
+                                            let delta = em * state.font_size.abs().max(1.0);
+                                            if collector.bounds.is_some() {
+                                                tm = mat_mul([1.0, 0.0, 0.0, 1.0, delta, 0.0], tm)
+                                            } else {
+                                                tm[4] += delta;
+                                            }
                                         }
                                     }
                                 }
@@ -3805,62 +4043,52 @@ fn is_japanese_heading_numeral(ch: char) -> bool {
                 | '百'
                 | '千'
                 | '〇'
+                | '零'
         )
 }
 
-/// Parses Arabic, fullwidth, or Kanji numerals (`1`..`9999`, including `第一`..`第九十九`).
+/// Plain digits (including 四一五) are positional. With place markers,
+/// require descending powers so malformed input cannot lose a digit.
 pub fn parse_japanese_numeral(input: &str) -> Option<u32> {
-    if input.is_empty() {
-        return None;
+    let digit = |c: char| match c {
+        '０'..='９' => Some(c as u32 - '０' as u32),
+        '零' => Some(0),
+        _ => c.to_digit(10).or_else(|| {
+            "〇一二三四五六七八九"
+                .chars()
+                .position(|d| d == c)
+                .map(|i| i as u32)
+        }),
+    };
+    if !input.contains(['千', '百', '十']) {
+        return input
+            .chars()
+            .try_fold(0u32, |n, c| n.checked_mul(10)?.checked_add(digit(c)?))
+            .filter(|n| *n > 0);
     }
-    // Check Arabic / fullwidth digits first.
-    let mut digits_only = true;
-    let mut ascii_buf = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if ch.is_ascii_digit() {
-            ascii_buf.push(ch);
-        } else if matches!(ch, '０'..='９') {
-            let d = (ch as u32) - ('０' as u32);
-            ascii_buf.push(char::from_u32(u32::from(b'0') + d)?);
-        } else if ch == '〇' {
-            ascii_buf.push('0');
-        } else {
-            digits_only = false;
-            break;
+    let mut value = 0;
+    let mut previous = 10000;
+    let mut pending = None;
+    for c in input.chars() {
+        let unit = match c {
+            '千' => 1000,
+            '百' => 100,
+            '十' => 10,
+            _ => {
+                if pending.is_some() {
+                    return None;
+                }
+                pending = Some(digit(c).filter(|d| *d > 0)?);
+                continue;
+            }
+        };
+        if unit >= previous {
+            return None;
         }
+        value += pending.take().unwrap_or(1) * unit;
+        previous = unit;
     }
-    if digits_only {
-        return ascii_buf.parse::<u32>().ok().filter(|&n| n > 0);
-    }
-
-    // Positional/multiplicative Kanji numerals (`一`..`九`, `十`, `百`, `千`).
-    let mut total = 0u32;
-    let mut current_digit: Option<u32> = None;
-    for ch in input.chars() {
-        match ch {
-            '一' => current_digit = Some(1),
-            '二' => current_digit = Some(2),
-            '三' => current_digit = Some(3),
-            '四' => current_digit = Some(4),
-            '五' => current_digit = Some(5),
-            '六' => current_digit = Some(6),
-            '七' => current_digit = Some(7),
-            '八' => current_digit = Some(8),
-            '九' => current_digit = Some(9),
-            '十' => {
-                total += current_digit.take().unwrap_or(1) * 10;
-            }
-            '百' => {
-                total += current_digit.take().unwrap_or(1) * 100;
-            }
-            '千' => {
-                total += current_digit.take().unwrap_or(1) * 1000;
-            }
-            _ => return None,
-        }
-    }
-    total += current_digit.unwrap_or(0);
-    if total > 0 { Some(total) } else { None }
+    Some(value + pending.unwrap_or(0))
 }
 
 fn parse_roman_numeral(token: &str) -> Option<u32> {
@@ -4705,5 +4933,79 @@ ET";
                 .to_string()
                 .contains("duplicate")
         );
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn page_space_handles_offset_crop_and_quarter_turns() {
+        for (rotation, expected) in [
+            (0, (20., 30.)),
+            (90, (30., 80.)),
+            (180, (80., 170.)),
+            (270, (170., 20.)),
+        ] {
+            let b = PageBox {
+                x: 10.,
+                y: 40.,
+                w: 100.,
+                h: 200.,
+                rotation,
+            };
+            assert_eq!(b.point(30., 70.), expected);
+            assert_eq!(
+                b.size(),
+                if rotation % 180 == 0 {
+                    (100., 200.)
+                } else {
+                    (200., 100.)
+                }
+            );
+        }
+    }
+
+    fn at(text: &str, x: f64, y: f64) -> PositionedLine {
+        PositionedLine {
+            text: text.into(),
+            paragraph: false,
+            point: Some((x, y)),
+        }
+    }
+
+    #[test]
+    fn strip_distinct_page_margins_and_sort_only_consistent_bilingual_columns() {
+        let mut pages: Vec<_> = (1..=3)
+            .map(|n| {
+                (
+                    n,
+                    vec![
+                        at(&format!("Execution Copy — Page {n} of 3"), 0.1, 0.98),
+                        at("い", 0.55, 0.6),
+                        at("B", 0.1, 0.6),
+                        at("あ", 0.55, 0.7),
+                        at("A", 0.1, 0.7),
+                        at("C", 0.1, 0.5),
+                        at("う", 0.55, 0.5),
+                        at(&format!("Bates {n:05}"), 0.1, 0.02),
+                    ],
+                )
+            })
+            .collect();
+        arrange_pages(&mut pages);
+        for (_, lines) in &pages {
+            assert_eq!(
+                lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+                ["A", "B", "C", "あ", "い", "う"]
+            );
+        }
+        let mut short = vec![
+            (1, vec![at("Keep", 0.1, 0.99), at("Keep", 0.1, 0.99)]),
+            (2, vec![at("Keep", 0.1, 0.99)]),
+        ];
+        arrange_pages(&mut short);
+        assert_eq!(short[0].1.len(), 2);
     }
 }

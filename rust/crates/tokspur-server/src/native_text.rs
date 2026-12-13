@@ -444,7 +444,7 @@ impl AppleProcessor {
         let mut failure = None;
         self.regex
             .enumerate_matches(&normalized, &mut |location, length| {
-                if output.len() >= 1_000_000 {
+                if output.len() >= tokspur_text::tokenizer::SEQUENCE_LIMIT {
                     exceeded = true;
                     return false;
                 }
@@ -881,7 +881,10 @@ fn text_reply(
         (Some(text), _) => tokenizer.encode(text.string()?)?,
         (None, Some(input)) => {
             let input = input.array()?;
-            require(input.len() <= 1_000_000, "decode token count exceeds limit")?;
+            require(
+                input.len() <= tokspur_text::tokenizer::SEQUENCE_LIMIT,
+                "decode token count exceeds limit",
+            )?;
             let mut ids = Vec::with_capacity(input.len());
             for value in input {
                 let id = value.unsigned_integer()?;
@@ -965,11 +968,11 @@ mod tests {
         let processor = AppleProcessor::new(SUPPORTED_PATTERN.as_bytes()).unwrap();
         // Each digit is a piece of its own.
         assert_eq!(
-            processor.split(&[b'7'; 1_000_000]).unwrap().len(),
-            1_000_000
+            processor.split(&[b'7'; 1_048_576]).unwrap().len(),
+            1_048_576
         );
         assert!(matches!(
-            processor.split(&[b'7'; 1_000_001]),
+            processor.split(&[b'7'; 1_048_577]),
             Err(TextError::Refused("pretokenizer piece limit exceeded"))
         ));
     }

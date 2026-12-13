@@ -1,4 +1,5 @@
 #pragma once
+#include "tokspur/context_length.hpp"
 #include "tokspur/measured_controller.hpp"
 
 #include "tokspur/gguf.hpp"
@@ -148,7 +149,7 @@ struct MtpAnchorPublication {
 };
 
 inline MtpAnchorPublication prepare_mtp_anchor_publication(uint32_t base, const SampledPathDecision& decision, uint32_t context_limit = 65536) {
-    if ((context_limit != 8192 && context_limit != 32768 && context_limit != 65536 && context_limit != 131072) || base >= context_limit || decision.identity.prefix != base + 1 || decision.accepted > 1 || !decision.count ||
+    if (!is_supported_context_length(context_limit) || base >= context_limit || decision.identity.prefix != base + 1 || decision.accepted > 1 || !decision.count ||
         decision.count > 2)
         throw FormatError("invalid MTP anchor publication decision");
     const auto& terminal = decision.tokens[decision.count - 1];
@@ -172,7 +173,7 @@ inline MtpAnchorPublication prepare_mtp_anchor_publication(uint32_t base, const 
 
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2
 inline MtpAnchorPublication prepare_mtp_anchor_publication2(uint32_t base, const SampledPathDecision& decision, uint32_t context_limit = 65536) {
-    if ((context_limit != 8192 && context_limit != 32768 && context_limit != 65536 && context_limit != 131072) || base >= context_limit || decision.identity.prefix != base + 1 ||
+    if (!is_supported_context_length(context_limit) || base >= context_limit || decision.identity.prefix != base + 1 ||
         decision.active_proposals < 1 || decision.active_proposals > 3 ||
         decision.accepted > decision.active_proposals || !decision.count ||
         decision.count > 1 + decision.active_proposals)
@@ -195,7 +196,7 @@ inline MtpAnchorPublication prepare_mtp_anchor_publication2(uint32_t base, const
 
 #ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
 inline MtpAnchorPublication prepare_mtp_anchor_publication8(uint32_t base, const SampledPathDecision& decision, uint32_t context_limit = 65536) {
-    if ((context_limit != 8192 && context_limit != 32768 && context_limit != 65536 && context_limit != 131072) || base >= context_limit || decision.identity.prefix != base + 1 ||
+    if (!is_supported_context_length(context_limit) || base >= context_limit || decision.identity.prefix != base + 1 ||
         decision.active_proposals < 1 || decision.active_proposals > 7 ||
         decision.accepted > decision.active_proposals || !decision.count ||
         decision.count > 1 + decision.active_proposals)
@@ -216,7 +217,7 @@ inline MtpAnchorPublication prepare_mtp_anchor_publication8(uint32_t base, const
 }
 
 inline MtpAnchorPublication prepare_mtp_anchor_publication16(uint32_t base, const SampledPathDecision& decision, uint32_t context_limit = 65536) {
-    if ((context_limit != 8192 && context_limit != 32768 && context_limit != 65536 && context_limit != 131072) || base >= context_limit || decision.identity.prefix != base + 1 ||
+    if (!is_supported_context_length(context_limit) || base >= context_limit || decision.identity.prefix != base + 1 ||
         decision.active_proposals < 1 || decision.active_proposals > 15 ||
         decision.accepted > decision.active_proposals || !decision.count ||
         decision.count > 1 + decision.active_proposals)
