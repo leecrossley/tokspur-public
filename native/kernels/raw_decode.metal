@@ -184,7 +184,7 @@ inline bool grouped_q4_k_valid(constant GroupedQ4KArgs& a) {
         a.output_stride_bytes >= ulong(a.rows) * 4ul && !(a.output_stride_bytes % 4ul);
 }
 
-// Grouped chunked-prefill Q4_K kernel pair reusing each expert superblock across up to 8 routed tokens
+// Grouped chunked-prefill Q4_K kernel pair reusing each expert superblock across routed tokens
 // while preserving the exact UseFma=true + q4_k_sum<Lanes> FP32 accumulation tree (0-ULP parity with verify_raw_q4_k_*).
 template<bool GateUp, ushort Lanes = 32>
 static inline void grouped_raw_q4_k_tile(device const uchar* weights, device const uchar* up_weights,
@@ -217,7 +217,9 @@ static inline void grouped_raw_q4_k_tile(device const uchar* weights, device con
     const ushort ix = dot_lane / 8u, iq = (dot_lane % 8u) / 4u, ir = dot_lane % 4u;
     const uint nb = a.columns / 256u;
     constexpr ushort Rows = Outputs * (GateUp ? 2u : 1u);
-    constexpr uint MaxBatch = 8u;
+    // Gate/up keeps two matrices live. Bound both paths to eight partial
+    // sums per lane without changing the reduction order within a token.
+    constexpr uint MaxBatch = GateUp ? 2u : 4u;
 
     for (uint sub = 0u; sub < tile_n; sub += MaxBatch) {
         const uint nt = min(MaxBatch, tile_n - sub);

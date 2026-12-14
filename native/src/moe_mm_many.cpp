@@ -1,4 +1,7 @@
 #include "tokspur/moe_mm_many.hpp"
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+#include "tokspur/verify_nax.hpp"
+#endif
 #include "tokspur/operator_checkpoints.hpp"
 #include "tokspur/gguf.hpp"
 #include <algorithm>
@@ -146,6 +149,15 @@ uint64_t moe_mm_many_dispatches(const MetalGraph& g,const MoeWeights& w,MoeShape
     return fixed + router + route_dispatches + shared_router_dispatches + mixture_dispatches;
 }
 void encode_moe_mm_many(MetalGraph& g,const MoeWeights& w,const MoeMmManyScratch& s,GpuRowsF32 input,GpuRowsF32 output,MoeShape shape,RouterMode mode,bool normalise,MoeMmLayouts l){
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+    if (g.verify_nax_active()) {
+        need(input.rows == output.rows && input.columns == shape.channels && output.columns == shape.channels &&
+            input.rows <= s.capacity && input.stride_bytes == uint64_t(shape.channels)*4 &&
+            output.stride_bytes == input.stride_bytes, "invalid narrow agent MoE rows");
+        encode_verify_nax_moe(g, w, s.rows, {}, input.view, output.view, shape, mode, normalise, input.rows);
+        return;
+    }
+#endif
     const bool grouped_nax =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
         g.prefill_grouped_nax();

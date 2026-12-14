@@ -1,3 +1,4 @@
+#include "tokspur/context_length.hpp"
 #include "tokspur/owned_worker.hpp"
 #include "tokspur/raw_decode_wire.hpp"
 #include "tokspur/speculative_controls.hpp"
@@ -355,7 +356,7 @@ struct OwnedWorker::Impl {
     mutable std::mutex mutex;
     explicit Impl(OwnedWorkerOptions value) : options(std::move(value)) {}
     ~Impl() { try { shutdown(); } catch (...) {} drop_channels(channels); }
-    size_t max_line_bytes() const { return options.context_length > 65536 ? extended_line_limit : line_limit; }
+    size_t max_line_bytes() const { return options.context_length > 131072 ? 8 * line_limit : options.context_length > 65536 ? extended_line_limit : line_limit; }
     void broker_storage(const Json& value) const {
         require(worker_integer(value, "checkpoint_slots") == options.checkpoint_slots &&
             worker_integer(value, "checkpoint_combined_budget_bytes") == options.checkpoint_budget_bytes,
@@ -377,7 +378,20 @@ struct OwnedWorker::Impl {
     }
     void start() {
         require(options.stack_execution == "direct" || options.stack_execution == "recurrent-replay", "unsupported owned startup execution mode");
-        require(options.context_length == 8192 || options.context_length == 32768 || options.context_length == 65536 || options.context_length == 131072, "unsupported owned worker context length");
+        require(is_supported_context_length(options.context_length), "unsupported owned worker context length");
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+        require(options.context_length <= 131072 || options.mtp_sidecar.empty(), "unsupported extended context or MTP sidecar");
+#endif
+        if (options.qwen4.value_or(false)) {
+            require(!options.native_memory_gib || (*options.native_memory_gib >= 24 && *options.native_memory_gib <= 96),
+                "unsupported owned worker native memory budget");
+        } else if (options.qwen4.has_value() || options.context_length > 262144) {
+            require(options.native_memory_gib.value_or(96) == flash_next_worker_gib(options.context_length),
+                "unsupported owned worker native memory budget");
+        } else if (options.native_memory_gib) {
+            require(*options.native_memory_gib >= 24 && *options.native_memory_gib <= 96,
+                "unsupported owned worker native memory budget");
+        }
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
 #ifdef TOKSPUR_PRIVATE_HTTP_MTP_CONCURRENT
         require(!options.raw_decode.has_value() || owned_concurrent_transport(options), "raw routed decode HTTP requires the current fixed MTP transport");
@@ -734,6 +748,9 @@ struct OwnedWorker::Impl {
         if (options.context_length != 65536) {
             words.insert(words.end(), {"--context-length", std::to_string(options.context_length)});
         }
+        if (options.native_memory_gib.has_value()) {
+            words.insert(words.end(), {"--native-memory-gib", std::to_string(*options.native_memory_gib)});
+        }
         for (const auto& shard : options.shards) words.push_back(shard.string());
         std::vector<char*> arguments; for (auto& word : words) arguments.push_back(word.data()); arguments.push_back(nullptr);
         // No loader/preload, Python, remote-model or runtime-selection variables.
@@ -742,8 +759,21 @@ struct OwnedWorker::Impl {
             "LANG=C",
             "LC_ALL=C",
         };
-        for (const char* name : {"TOKSPUR_ALLOW_KNOWN_PROFILE", "TOKSPUR_DUMP_VERIFY_PROFILE", "TOKSPUR_DUMP_PLANAR_UNION_PROFILE"}) {
+        for (const char* name : {
+                 "TOKSPUR_KV_MODE",
+                 "TOKSPUR_AGENT_BATCH",
+                 "TOKSPUR_QSA_RANGE",
+                 "TOKSPUR_PERF_KV",
+                 "TOKSPUR_PERF_BATCH",
+                 "TOKSPUR_PERF_QSA_RANGE",
+                 "TOKSPUR_FORCE_METAL32",
+                 "TOKSPUR_ALLOW_KNOWN_PROFILE",
+                 "TOKSPUR_DUMP_VERIFY_PROFILE",
+                 "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
+             }) {
             if (const char* val = std::getenv(name)) {
+                if (std::string_view(name) == "TOKSPUR_FORCE_METAL32" && std::string_view(val) != "0" && std::string_view(val) != "1")
+                    throw FormatError("TOKSPUR_FORCE_METAL32 must be 0 or 1");
                 env_storage.push_back(std::string(name) + "=" + val);
             }
         }
@@ -772,6 +802,13 @@ struct OwnedWorker::Impl {
         send_control('E', deadline);
         ready_value = next(deadline);
         require(ready_value.kind() == Json::Kind::object && event_is(ready_value, "ready"), "owned target did not emit a single ready event");
+        if (!options.qwen4.value_or(false) && options.context_length > 262144) {
+            require(worker_integer(ready_value, "flash_next_yarn_factor") == 4 &&
+                worker_integer(ready_value, "native_limit_bytes") == (uint64_t(options.native_memory_gib.value_or(0)) << 30),
+                "Flash-Next long context profile differs from the requested settings");
+        } else {
+            require(!ready_value.find("flash_next_yarn_factor"), "unexpected Flash-Next YaRN profile");
+        }
         if (options.context_length != 65536) {
             require(worker_integer(ready_value, "context_length") == options.context_length, "owned worker context length readiness differs");
         } else if (const auto* ctx = ready_value.find("context_length")) {
@@ -970,12 +1007,13 @@ struct OwnedWorker::Impl {
             } else if (!standard_output) stderr_bytes = std::min(stderr_limit, stderr_bytes + size_t(n));
         }
     }
-    void pump(WorkerDeadline deadline, bool discard = false, int wait_ms = poll_slice_ms) {
+    void pump(WorkerDeadline deadline, bool discard = false, int wait_ms = poll_slice_ms, bool submitting = false) {
         if (!discard && starting && options.startup_cancelled && options.startup_cancelled())
             throw WorkerError("owned startup cancelled before readiness; no automatic restart");
         if (Clock::now() >= deadline) return;
-        std::array<struct pollfd, 3> watches{{{out_eof ? -1 : channels.output[0], POLLIN, 0},
-            {err_eof ? -1 : channels.error[0], POLLIN, 0}, {status_eof ? -1 : channels.status[0], POLLIN, 0}}};
+        std::array<struct pollfd, 4> watches{{{out_eof ? -1 : channels.output[0], POLLIN, 0},
+            {err_eof ? -1 : channels.error[0], POLLIN, 0}, {status_eof ? -1 : channels.status[0], POLLIN, 0},
+            {submitting ? channels.input[0] : -1, POLLOUT, 0}}};
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
         const auto result = poll(watches.data(), watches.size(), int(std::min<int64_t>(std::max<int64_t>(1, remaining), wait_ms)));
         if (result < 0 && errno != EINTR) throw WorkerError("owned worker poll failed");
@@ -1259,13 +1297,43 @@ Json OwnedWorker::request_locked(const Json& body, WorkerDeadline deadline, cons
     const auto bytes = wire.dump(p.max_line_bytes() - 1) + '\n';
     bool cancellation = false, timed_out = false, consumer_failure = false; auto drain_deadline = deadline;
     try {
-        p.idle_check(); size_t sent = 0;
+        p.idle_check();
+        size_t sent = 0;
+        auto write_deadline = deadline;
+        bool write_cancelled = false;
         while (sent < bytes.size()) {
-            require(Clock::now() < deadline, "owned request submission deadline expired");
+            require(Clock::now() < write_deadline, "owned request submission deadline expired");
             const auto n = send_bytes(p.channels.input[0], bytes.data() + sent, bytes.size() - sent);
             if (n > 0) sent += size_t(n);
             else if (n < 0 && errno == EINTR) continue;
-            else { require(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK), "owned request pipe failed; submission is ambiguous"); p.pump(deadline); }
+            else {
+                require(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK), "owned request pipe failed; submission is ambiguous");
+                if (!write_cancelled && !consumer_failure && cancelled) {
+                    bool probe = false, probe_failed = false;
+                    try { probe = cancelled(); } catch (...) { probe_failed = true; }
+                    if (probe_failed) {
+                        if (sent == 0) throw WorkerError("owned cancellation probe failed before submission");
+                        consumer_failure = true;
+                        p.needs_reset = true;
+                        write_deadline = std::min(write_deadline, Clock::now() + p.options.drain_timeout);
+                    } else if (probe) {
+                        if (sent == 0) {
+                            p.needs_reset = true;
+                            throw WorkerCancelled("owned request cancelled before submission");
+                        }
+                        write_cancelled = true;
+                        p.needs_reset = true;
+                        write_deadline = std::min(write_deadline, Clock::now() + p.options.drain_timeout);
+                    }
+                    require(Clock::now() < write_deadline, "owned request submission deadline expired");
+                }
+                p.pump(write_deadline, false, poll_slice_ms, true);
+            }
+        }
+        if (write_cancelled && !consumer_failure) cancellation = true;
+        if (cancellation || consumer_failure) {
+            p.needs_reset = true;
+            drain_deadline = Clock::now() + p.options.drain_timeout;
         }
         if (p.broker_epoch) { p.broker_command = command; p.broker_lease = lease; }
         size_t token_events = 0; std::optional<uint32_t> observed;

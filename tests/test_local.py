@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import socket
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(local, "ROOT", tmp_path)
+    if "tokspur.local" in sys.modules:
+        monkeypatch.setattr(sys.modules["tokspur.local"], "ROOT", tmp_path)
     return tmp_path
 
 
@@ -364,7 +367,7 @@ def test_profile_has_explicit_conservative_contract():
 
     for rel, host_gib, native_gib, tile64 in (
         ("profiles/qwen4-48gb.json", 48, 36, True),
-        ("profiles/qwen4-36gb.json", 36, 27, True),
+        ("profiles/qwen4-36gb.json", 36, 27, False),
         ("profiles/qwen4-32gb.json", 32, 25, False),
     ):
         pq = local.read_json(local.ROOT / rel)

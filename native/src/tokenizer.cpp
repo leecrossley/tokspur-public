@@ -12,6 +12,7 @@ namespace {
 constexpr size_t input_limit = 8 * 1024 * 1024;
 constexpr size_t piece_limit = 1024 * 1024;
 constexpr size_t token_limit = 1'000'000;
+constexpr size_t sequence_limit = 1u << 20;
 constexpr uint32_t absent = std::numeric_limits<uint32_t>::max();
 
 std::array<uint16_t, 256> alphabet() {
@@ -35,7 +36,7 @@ const auto reverse_codepoints = [] {
 uint64_t pair_key(uint32_t left, uint32_t right) { return (uint64_t(left) << 32) | right; }
 
 void append_ids(std::vector<uint32_t>& output, const std::vector<uint32_t>& more) {
-    if (more.size() > token_limit - output.size()) throw FormatError("tokenizer output limit exceeded");
+    if (more.size() > sequence_limit - output.size()) throw FormatError("tokenizer output limit exceeded");
     output.insert(output.end(), more.begin(), more.end());
 }
 
@@ -258,7 +259,7 @@ std::vector<uint32_t> ByteBpe::encode(std::string_view text, const TextProcessor
         while (literal < literal_ranges.size() && literal_ranges[literal].second <= i) ++literal;
         if (match < 0 || (literal < literal_ranges.size() && literal_ranges[literal].first < end)) { ++i; continue; }
         ordinary(text.substr(plain_start, i - plain_start));
-        if (output.size() >= token_limit) throw FormatError("tokenizer output exceeds limit");
+        if (output.size() >= sequence_limit) throw FormatError("tokenizer output exceeds limit");
         output.push_back(static_cast<uint32_t>(match));
         i = end;
         plain_start = i;
@@ -268,7 +269,7 @@ std::vector<uint32_t> ByteBpe::encode(std::string_view text, const TextProcessor
 }
 
 std::string ByteBpe::decode_bytes(std::span<const uint32_t> ids, bool skip_special) const {
-    if (ids.size() > token_limit) throw FormatError("decoder token limit exceeded");
+    if (ids.size() > sequence_limit) throw FormatError("decoder token limit exceeded");
     std::string output;
     for (const auto id : ids) {
         if (id >= vocabulary_.size()) throw FormatError("token ID outside vocabulary");

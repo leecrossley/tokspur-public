@@ -1,3 +1,4 @@
+#include "qsa_kv.h"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -72,7 +73,7 @@ kernel void qsa_chronological_channels(device const float2* factors [[buffer(0)]
             token = id * s.w + item % s.w;
         } else token = blocks * s.w + item - selected * s.w;
         const float2 pair = factors[head * tokens + item];
-        const float value = as_type<float>(uint(values[token * row_width + key_head * s.z + channel]) << 16);
+        const float value = as_type<float>(uint(qsa_kv::read(values, ulong(token) * row_width + key_head * s.z + channel, p.z != 0)) << 16);
         if (!all(isfinite(pair)) || !isfinite(value)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
         // Same operations, token chronology and final divide as the original.
         // There is no parallel sum/reduction, denominator reassociation or sum[8].

@@ -89,7 +89,8 @@ void encode_qwen4_known_moe_rows(MetalGraph& g, const MoeWeights& w, const MoeSc
     const GpuRowsF32 gates{active_gate, steps * k, h, uint64_t(h) * 4};
     const GpuRowsF32 downs{active_down, steps * k, c, uint64_t(c) * 4};
     if (is_planar_moe(g, w, shape)) {
-        g.planar_moe_q4k_direct_m8(w.gate.view, w.up.view, w.down.view, active_indices, inputs, gates, downs, e, k);
+        g.planar_moe_q4k_direct_m8(w.gate.view, w.up.view, w.down.view, active_indices, inputs, gates, downs,
+            e, k, MetalGraph::RawQ4kReduction::scalar_gemv);
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
     } else if (qwen4_raw_direct_moe_supported(g, w, shape, steps)) {
         g.raw_moe_q4k_direct_m8(w.gate.view, w.up.view, w.down.view, active_indices, inputs, gates, downs,
@@ -146,7 +147,7 @@ void encode_moe(MetalGraph& graph, const MoeWeights& w, const MoeScratch& s, Gpu
                 {input, 1, shape.channels, uint64_t(shape.channels) * 4},
                 {s.gate, shape.selected, shape.hidden, uint64_t(shape.hidden) * 4},
                 {s.down, shape.selected, shape.channels, uint64_t(shape.channels) * 4},
-                shape.experts, shape.selected);
+                shape.experts, shape.selected, MetalGraph::RawQ4kReduction::scalar_gemv);
         } else {
             graph.planar_moe_routed_m8(
                 w.gate.view, w.up.view, w.down.view, s.indices,

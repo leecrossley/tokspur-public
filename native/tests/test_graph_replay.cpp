@@ -526,7 +526,7 @@ void safety(MetalGraph& g, const std::filesystem::path& library) {
 class GeneratedMappedFile {
 public:
     std::filesystem::path directory, path;
-    GeneratedMappedFile() {
+    explicit GeneratedMappedFile(bool q8 = false) {
         const auto prefix = (std::filesystem::temp_directory_path() / "tokspur-replay-mmap-XXXXXX").string();
         std::vector<char> pattern(prefix.begin(), prefix.end()); pattern.push_back('\0');
         const auto* made = mkdtemp(pattern.data());
@@ -541,10 +541,19 @@ public:
         };
         number(0x46554747, 4); number(3, 4); number(1, 8); number(1, 8);
         text("general.architecture"); number(8, 4); text("tokspur-generated-replay");
-        text("weight"); number(2, 4); number(4, 8); number(3, 8); number(0, 4); number(0, 8);
-        bytes.resize((bytes.size() + 31) / 32 * 32);
-        const std::array<float, 12> weights{1, 2, 3, 4, -1, 0, 1, 2, 0.5f, -0.5f, 0.25f, -0.25f};
-        const auto payload = std::as_bytes(std::span(weights)); bytes.insert(bytes.end(), payload.begin(), payload.end());
+        if (q8) {
+            text("blk.0.attn_q.weight"); number(2, 4); number(2560, 8); number(67, 8); number(8, 4); number(0, 8);
+            bytes.resize((bytes.size() + 31) / 32 * 32);
+            for (unsigned row = 0; row < 67; ++row) {
+                for (unsigned i = 0; i < 80; ++i) number(0x1800 + (row + i * 13) % 2048, 2);
+                for (unsigned i = 0; i < 2560; ++i) number((row * 61 + i * 17 + i / 13) % 255, 1);
+            }
+        } else {
+            text("weight"); number(2, 4); number(4, 8); number(3, 8); number(0, 4); number(0, 8);
+            bytes.resize((bytes.size() + 31) / 32 * 32);
+            const std::array<float, 12> weights{1, 2, 3, 4, -1, 0, 1, 2, 0.5f, -0.5f, 0.25f, -0.25f};
+            const auto payload = std::as_bytes(std::span(weights)); bytes.insert(bytes.end(), payload.begin(), payload.end());
+        }
         std::ofstream stream(path, std::ios::binary);
         stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         if (!stream) throw std::runtime_error("cannot write generated mapped replay fixture");
@@ -553,6 +562,87 @@ public:
         std::error_code ignored; std::filesystem::remove(path, ignored); std::filesystem::remove(directory, ignored);
     }
 };
+
+void agent_argmax(MetalGraph& g) {
+    std::mt19937 rng(721);
+    for (const auto [rows, width] : {std::pair{1u, 1u}, {7u, 33u}, {8u, 8193u}, {32u, 248320u}}) {
+        std::vector<float> values(size_t(rows) * width);
+        for (auto& x : values) x = float(int(rng() % 201) - 180);
+        for (uint32_t row = 0; row < rows; ++row) {
+            auto v = std::span(values).subspan(row * width, width);
+            if (row == 0) std::fill(v.begin(), v.end(), -std::numeric_limits<float>::max());
+            if (row == 1 || row == 2) {
+                std::fill(v.begin(), v.end(), -1.0f);
+                v[2] = -0.f;
+                v.back() = row == 1 ? 0.f : std::numeric_limits<float>::denorm_min();
+            }
+            if (row == 3) v.back() = 1.0e10f;
+            if (row == 4) v[31] = v[32] = v.back() = 1.0e10f;
+        }
+        const auto x = g.upload(std::as_bytes(std::span(values)), "agent test", false);
+        const auto y = g.zeros(rows * MetalGraph::agent_stripes * 8, "winner stripes");
+        const auto encode = [&] {
+            g.begin();
+            g.agent_argmax(x, y, rows, width);
+            static_cast<void>(g.submit());
+        };
+        encode();
+        std::vector<uint32_t> ids(rows);
+        g.read_agent_argmax(y, width, ids);
+        for (uint32_t row = 0; row < rows; ++row) {
+            const auto first = values.begin() + row * width;
+            require(ids[row] == uint32_t(std::max_element(first, first + width) - first), "agent winner differs");
+        }
+        for (const auto bad : {NAN, INFINITY, -INFINITY}) {
+            values.back() = bad;
+            g.write(x, std::as_bytes(std::span(values)));
+            reject(encode);
+            abort_if_active(g);
+        }
+        g.begin();
+        reject([&] { g.agent_argmax(x, y, rows, width + 1); });
+        reject([&] { g.agent_argmax(x, g.slice(y, 0, y.bytes - 8), rows, width); });
+        abort_if_active(g);
+        g.release(x);
+        g.release(y);
+    }
+}
+
+#ifdef TOKSPUR_PRIVATE_LANE_LAYOUT
+void compact_projection(const char* library) {
+    GeneratedMappedFile fixture(true);
+    auto source = std::make_shared<ModelFiles>(std::vector<std::filesystem::path>{fixture.path});
+    const std::array<TensorSlice, 1> slices{{{"blk.0.attn_q.weight", 0, 0}}};
+    std::vector<float> input(2560);
+    for (unsigned i = 0; i < input.size(); ++i) input[i] = float(int(i % 19) - 9) / 7.f;
+    const auto run = [&](bool compact) {
+        MetalGraph g(library, 32ull << 20);
+        g.configure_q8_tile64_cache(true, compact);
+        const auto before = g.memory();
+        const auto weights = g.import_weights(source, slices);
+        const auto matrix = weights.tensors.front();
+        g.register_lane_matrix(matrix, {8, 2560, 67, 1});
+        if (compact) {
+            g.finish_compact_q8();
+            require(!g.memory().imported_backing_bytes && g.q8_tile64_cache_stats().owning_allocations == 1,
+                    "raw Q8 mapping retained after Tile64 preparation");
+            reject([&] { static_cast<void>(g.read(matrix)); });
+        }
+        const auto x = g.upload(std::as_bytes(std::span(input)), "projection input", true);
+        const auto y = g.zeros(67 * 4, "projection output");
+        g.begin();
+        g.gemv(8, matrix, x, y, 2560, 67);
+        static_cast<void>(g.submit());
+        auto result = g.read(y);
+        g.release(x); g.release(y);
+        for (const auto region : weights.regions) g.release(region);
+        require(g.memory().live_bytes == before.live_bytes && !g.memory().imported_backing_bytes &&
+                !g.q8_tile64_cache_stats().owning_allocations, "compact Q8 release leaked a buffer");
+        return result;
+    };
+    require(run(false) == run(true), "Tile64 single-row projection changed the lane arithmetic");
+}
+#endif
 
 void mapped_lifetime(MetalGraph& g) {
     GeneratedMappedFile file;
@@ -971,10 +1061,14 @@ int main(int argc, char** argv) {
         const auto initial = g.memory().live_bytes;
         if (sparse) sparse_offsets(g);
         else {
+            agent_argmax(g);
             chains(g); encoded_formats(g); dynamic_routes(g); raw_q4k_known_rows(g); recurrent_components(g, false); recurrent_components(g, true); safety(g, argv[1]);
             MetalGraph scalar_gemv(argv[1], 64 * 1024 * 1024);
             scalar_gemv.configure_block_gemv(0);
             raw_q4k_known_rows(scalar_gemv);
+#ifdef TOKSPUR_PRIVATE_LANE_LAYOUT
+            if (g.supports_metal4() && q8_tile64_cache_enabled) compact_projection(argv[1]);
+#endif
             mapped_lifetime(g); mapped_residency_lifetime(argv[1]); mapped_q8_isolation(g, false); mapped_q8_isolation(g, true);
         }
         require(g.memory().live_bytes == initial && !g.memory().live_captures && !g.memory().capture_resource_bytes &&

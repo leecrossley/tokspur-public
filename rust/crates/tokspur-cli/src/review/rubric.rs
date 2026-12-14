@@ -21,6 +21,7 @@ const ALLOWED_RUBRIC_KEYS: &[&str] = &[
     "japanese_introduction",
     "required_checks",
     "allowed_acronyms",
+    "category_priority",
     "max_reference_lookups_per_clause",
     "guards",
 ];
@@ -142,6 +143,7 @@ pub struct Rubric {
     pub introduction: Option<String>,
     pub japanese_introduction: Option<String>,
     pub required_checks: Vec<String>,
+    pub category_priority: Vec<String>,
     pub allowed_acronyms: Vec<String>,
     pub max_reference_lookups_per_clause: Option<u32>,
     pub guards: RubricGuards,
@@ -181,6 +183,17 @@ impl Rubric {
         let japanese_introduction = parse_opt_nonempty_str(doc, "japanese_introduction", "rubric")?;
         let required_checks =
             parse_opt_string_list(doc, "required_checks", "rubric")?.unwrap_or_default();
+        let category_priority =
+            parse_opt_string_list(doc, "category_priority", "rubric")?.unwrap_or_default();
+        if category_priority.iter().collect::<BTreeSet<_>>().len() != category_priority.len()
+            || category_priority
+                .iter()
+                .any(|c| !super::typed::CATEGORIES.contains(&c.as_str()))
+        {
+            return Err(CliError::Validation(
+                "invalid or duplicate category priority".into(),
+            ));
+        }
         let allowed_acronyms =
             parse_opt_string_list(doc, "allowed_acronyms", "rubric")?.unwrap_or_default();
 
@@ -228,6 +241,7 @@ impl Rubric {
             introduction,
             japanese_introduction,
             required_checks,
+            category_priority,
             allowed_acronyms,
             max_reference_lookups_per_clause,
             guards,
@@ -249,7 +263,7 @@ impl Rubric {
             .max_reference_lookups_per_clause
             .map_or(Json::Null, |n| Json::integer(u64::from(n)));
 
-        Json::Object(vec![
+        let mut out = Json::Object(vec![
             (
                 b"name".to_vec(),
                 self.name.as_deref().map_or(Json::Null, Json::from),
@@ -272,7 +286,20 @@ impl Rubric {
             (b"allowed_acronyms".to_vec(), Json::Array(acronyms)),
             (b"max_reference_lookups_per_clause".to_vec(), max_lookups),
             (b"guards".to_vec(), self.guards.to_json()),
-        ])
+        ]);
+        if !self.category_priority.is_empty() {
+            super::typed::set(
+                &mut out,
+                "category_priority",
+                Json::Array(
+                    self.category_priority
+                        .iter()
+                        .map(|s| Json::from(s.as_str()))
+                        .collect(),
+                ),
+            );
+        }
+        out
     }
 
     pub fn canonical_sha256(&self) -> Result<String, CliError> {

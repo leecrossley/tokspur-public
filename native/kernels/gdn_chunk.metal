@@ -93,7 +93,7 @@ kernel void gdn_chunk_gates(device const float* alpha[[buffer(0)]],device const 
     if(r>0||!isfinite(sum)){bad_gdn(e);return;}put_gdn(grow(logg,t,p.gate_stride),h,r*softplus_gdn(sum),e);put_gdn(grow(beta,t,p.gate_stride),h,sigmoid_gdn(b),e);
 }
 // Four value columns per SIMD group (sixteen per threadgroup) within each head. Token order is serial inside this fused kernel. There is no per-token state tape.
-kernel void gdn_chunk_fused(device const float* accepted[[buffer(0)]],device const float* q[[buffer(1)]],device const float* k[[buffer(2)]],device const float* v[[buffer(3)]],device const float* logg[[buffer(4)]],device const float* beta[[buffer(5)]],device float* next[[buffer(6)]],device float* y[[buffer(8)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+static inline void gdn_chunk_fused_body(device const float* accepted,device const float* q,device const float* k,device const float* v,device const float* logg,device const float* beta,device float* next,device float* y,GdnChunkParams p,device atomic_uint* e,uint g,ushort sg,ushort lane){
     constexpr uint C=4u;
     if(!p.value_width)return;
     const uint tiles_per_head=(p.value_width+C-1u)/C;
@@ -238,6 +238,46 @@ kernel void gdn_chunk_fused(device const float* accepted[[buffer(0)]],device con
         if(!lane)bad_gdn(e);
     }
 }
+kernel void gdn_chunk_fused(device const float* accepted[[buffer(0)]],device const float* q[[buffer(1)]],device const float* k[[buffer(2)]],device const float* v[[buffer(3)]],device const float* logg[[buffer(4)]],device const float* beta[[buffer(5)]],device float* next[[buffer(6)]],device float* y[[buffer(8)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    gdn_chunk_fused_body(accepted,q,k,v,logg,beta,next,y,p,e,g,sg,lane);
+}
+
+kernel void gdn_chunk_fused_agents(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* logg [[buffer(3)]],
+    device const float* beta [[buffer(4)]],
+    device float* y [[buffer(5)]],
+    constant GdnChunkParams& p [[buffer(6)]],
+    device atomic_uint* e [[buffer(7)]],
+    device const float* in0 [[buffer(8)]], device const float* in1 [[buffer(9)]],
+    device const float* in2 [[buffer(10)]], device const float* in3 [[buffer(11)]],
+    device const float* in4 [[buffer(12)]], device const float* in5 [[buffer(13)]],
+    device const float* in6 [[buffer(14)]], device const float* in7 [[buffer(15)]],
+    device float* out0 [[buffer(16)]], device float* out1 [[buffer(17)]],
+    device float* out2 [[buffer(18)]], device float* out3 [[buffer(19)]],
+    device float* out4 [[buffer(20)]], device float* out5 [[buffer(21)]],
+    device float* out6 [[buffer(22)]], device float* out7 [[buffer(23)]],
+    constant uint2* spans [[buffer(24)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    // A grid row owns one history. The shared projections stay in request order.
+    device const float* inputs[] = {in0,in1,in2,in3,in4,in5,in6,in7};
+    device float* outputs[] = {out0,out1,out2,out3,out4,out5,out6,out7};
+    const uint2 span = spans[group.y];
+    GdnChunkParams part = p;
+    part.rows = span.y;
+    gdn_chunk_fused_body(
+        inputs[group.y],
+        grow(q, span.x, p.input_stride),
+        grow(k, span.x, p.input_stride),
+        grow(v, span.x, p.auxiliary_stride),
+        grow(logg, span.x, p.gate_stride),
+        grow(beta, span.x, p.gate_stride),
+        outputs[group.y],
+        grow(y, span.x, p.output_stride), part, e, group.x, sg, lane);
+}
 
 inline float gdn_conv4_silu_channel(device const float* history,device const float* x,device const float* w,device float* next,uint rows,uint raw_cols,ulong in_stride,uint t,uint c,device atomic_uint* e){
     float a[4];
@@ -359,7 +399,7 @@ inline float gdn_conv4_silu_fast(device const float* history,device const float*
     return out;
 }
 
-kernel void gdn_chunk_conv_silu_prepare(device const float* history[[buffer(0)]],device const float* x[[buffer(1)]],device const float* w[[buffer(2)]],device float* next[[buffer(3)]],device float* q[[buffer(4)]],device float* k[[buffer(5)]],device float* v[[buffer(6)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+static inline void gdn_chunk_conv_silu_prepare_body(device const float* history,device const float* x,device const float* w,device float* next,device float* q,device float* k,device float* v,GdnChunkParams p,device atomic_uint* e,uint g,ushort sg,ushort lane){
     const uint id=g*4+sg;if(id>=p.rows*p.key_heads)return;
     if(!p.key_heads||(p.heads%p.key_heads)!=0||p.mode>1){bad_gdn(e);return;}
     const uint t=id/p.key_heads,kh=id%p.key_heads,ratio=p.heads/p.key_heads,block=p.key_heads*128,base=kh*128;
@@ -412,6 +452,44 @@ kernel void gdn_chunk_conv_silu_prepare(device const float* history[[buffer(0)]]
         }
     }
     if(simd_or(bad)&&!lane)bad_gdn(e);
+}
+kernel void gdn_chunk_conv_silu_prepare(device const float* history[[buffer(0)]],device const float* x[[buffer(1)]],device const float* w[[buffer(2)]],device float* next[[buffer(3)]],device float* q[[buffer(4)]],device float* k[[buffer(5)]],device float* v[[buffer(6)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    gdn_chunk_conv_silu_prepare_body(history,x,w,next,q,k,v,p,e,g,sg,lane);
+}
+
+kernel void gdn_chunk_conv_silu_prepare_agents(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* q [[buffer(2)]],
+    device float* k [[buffer(3)]],
+    device float* v [[buffer(4)]],
+    constant GdnChunkParams& p [[buffer(6)]],
+    device atomic_uint* e [[buffer(7)]],
+    device const float* in0 [[buffer(8)]], device const float* in1 [[buffer(9)]],
+    device const float* in2 [[buffer(10)]], device const float* in3 [[buffer(11)]],
+    device const float* in4 [[buffer(12)]], device const float* in5 [[buffer(13)]],
+    device const float* in6 [[buffer(14)]], device const float* in7 [[buffer(15)]],
+    device float* out0 [[buffer(16)]], device float* out1 [[buffer(17)]],
+    device float* out2 [[buffer(18)]], device float* out3 [[buffer(19)]],
+    device float* out4 [[buffer(20)]], device float* out5 [[buffer(21)]],
+    device float* out6 [[buffer(22)]], device float* out7 [[buffer(23)]],
+    constant uint2* spans [[buffer(24)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    // A grid row owns one history. The shared projections stay in request order.
+    device const float* inputs[] = {in0,in1,in2,in3,in4,in5,in6,in7};
+    device float* outputs[] = {out0,out1,out2,out3,out4,out5,out6,out7};
+    const uint2 span = spans[group.y];
+    GdnChunkParams part = p;
+    part.rows = span.y;
+    gdn_chunk_conv_silu_prepare_body(
+        inputs[group.y],
+        grow(x, span.x, p.input_stride),
+        w,
+        outputs[group.y],
+        grow(q, span.x, p.output_stride),
+        grow(k, span.x, p.output_stride),
+        grow(v, span.x, p.auxiliary_stride), part, e, group.x, sg, lane);
 }
 kernel void gdn_chunk_rms_gate(device const float* x[[buffer(0)]],device const float* gains[[buffer(1)]],device const float* z[[buffer(2)]],device float* y[[buffer(3)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
     const uint id=g*4+sg;if(id>=p.rows*p.heads)return;const uint t=id/p.heads,base=(id%p.heads)*p.value_width;

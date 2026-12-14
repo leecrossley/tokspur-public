@@ -117,6 +117,29 @@ int main() {
             "sqrt thinning must keep <=1024 anchor and newest frontier while minimizing gap");
 
         // F18_04: should_spill_ssd_tail gates non-milestone tail/fallback spills once >= 2048 milestone exists.
+        require(ssd_packet_aligned(1000,8,6,1014), "DFlash2 overflow");
+        require(ssd_packet_aligned(1008,8,2,1018), "drain and MTP overflow");
+        require(ssd_packet_aligned(1016,8,0,1024), "history catches up");
+        require(ssd_packet_aligned(1016,2,0,1018), "queued stop drains");
+        require(!ssd_packet_aligned(1000,8,0,1014), "lost overflow invalidates");
+        require(!ssd_packet_aligned(SIZE_MAX,2,0,1), "no wrap");
+        require(clamp_chunk_to_ssd_milestone(1892, 364, 364) == 364, "keep the 2256 short-turn boundary");
+        require(clamp_chunk_to_ssd_milestone(20014 + 8 * 512, 512, 512) == 466, "resume hits 24576");
+        require(clamp_chunk_to_ssd_milestone(64030, 512, 512) == 512, "off-grid regular chunk unchanged");
+        require(clamp_chunk_to_ssd_milestone(8190, 3, 3) == 3, "avoid a single leftover row");
+        require(clamp_chunk_to_ssd_milestone(72035, 2048, 2048) == 1693, "resume hits 73728");
+        require(superseded_ssd_leaf(17723, 20014, false) && !superseded_ssd_leaf(17723, 20014, true), "turn leaf coalescing");
+        require(!superseded_ssd_leaf(61440, 72035, false) && !superseded_ssd_leaf(1024, 5200, false),
+                "preserve reusable SSD anchors");
+        require(superseded_ssd_leaf(64011, 64030, true), "retire the same turn's pre-generation leaf after EOF");
+        require(next_ssd_milestone(18432, 131072) == 24576 && next_ssd_milestone(61440, 131072) == 73728,
+                "estimate the next checkpoint instead of a full-context snapshot");
+        require(next_ssd_milestone(61440, 65536) == 65536, "clamp to configured context");
+        require(ssd_lineage_limit(6144, 1310, 1600) == 2944, "allow two-phase replacement under a large cap");
+        require(ssd_lineage_limit(2048, 1310, 1600) == 2048, "retain useful shared positions under a tight cap");
+        require(ssd_lineage_limit(2048, 2049, UINT64_MAX) == 2048, "no unsigned wrap");
+        require(!ssd_turn_due(2360,2048,false) && ssd_turn_due(2360,2048,true), "shutdown flush");
+        require(ssd_turn_due(4545,2048,false) && !ssd_turn_due(4545,4545,true), "turn coalescing");
         require(should_spill_ssd_tail(1500, 1024), "allows <= 2048 tails");
         require(should_spill_ssd_tail(512, 0), "allows <= 2048 initial tail");
         require(should_spill_ssd_tail(3000, 1024), "allows first > 2048 spill when no >= 2048 milestone spilled");

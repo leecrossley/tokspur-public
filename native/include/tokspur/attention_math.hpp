@@ -11,6 +11,10 @@ enum class RotaryPairs : uint32_t { split_half, adjacent };
 struct QsaShape {
     uint32_t channels, query_heads, kv_heads, head_width, index_heads, index_width;
     uint32_t rotary_width, compression, token_budget, capacity;
+    bool compact_kv = false;
+    [[nodiscard]] constexpr uint64_t kv_row_bytes() const {
+        return compact_kv ? 800 : uint64_t(kv_heads) * head_width * 2;
+    }
 };
 struct QsaPolicy { QueryPacking packing; RotaryPairs rotary_pairs; float rms_epsilon; };
 void validate_qsa_shape(QsaShape shape);
@@ -25,6 +29,9 @@ uint64_t qsa_dispatches(QsaShape shape, uint32_t position);
 uint16_t finite_bf16(float value);
 float read_bf16(uint16_t bits);
 std::vector<float> rotary_frequencies(uint32_t rotary_width, double base);
+// Fixed 4x YaRN for the 64 rotary channels of the 256K Flash-Next target.
+std::vector<float> flash_yarn_frequencies();
+void flash_yarn_scale_gains(std::span<float> gains);
 std::vector<double> rotary_reference(std::span<const double> input, uint32_t heads, uint32_t width,
                                       uint32_t position, std::span<const float> frequencies, RotaryPairs pairs);
 struct QueryGate { std::vector<double> query, gate; };

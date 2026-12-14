@@ -26,6 +26,7 @@ pub struct ToolCall {
 /// Token accounting reported in `usage`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TurnUsage {
+    pub cached_tokens: Option<u64>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
@@ -154,7 +155,14 @@ pub fn post_chat_completion(
         })?;
 
     let mut reader = BufReader::new(stream);
-    parse_http_response(&mut reader, expect_stream)
+    let outcome = parse_http_response(&mut reader, expect_stream);
+    if matches!(&outcome, Ok(ChatTurnOutcome::Interrupted { reason, .. })
+        if reason.contains("repetition_cancelled"))
+    {
+        // Drop immediately even if the peer already closed. The server owns the worker drain.
+        drop(reader.into_inner().shutdown(std::net::Shutdown::Both));
+    }
+    outcome
 }
 
 struct HttpHead {
@@ -230,77 +238,121 @@ fn read_http_head(reader: &mut dyn BufRead) -> Result<HttpHead, String> {
     })
 }
 
-fn read_http_body(reader: &mut dyn BufRead, head: &HttpHead) -> Result<Vec<u8>, String> {
-    if head.chunked {
-        let mut out = Vec::new();
-        loop {
-            let mut size_line = String::new();
+// Consume framed bodies in bounded pieces, even if the peer advertises one enormous chunk.
+fn body_parts(
+    reader: &mut dyn BufRead,
+    head: &HttpHead,
+    mut part: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut left = MAX_RESPONSE_BYTES;
+    let mut headers = MAX_HTTP_HEADER_BYTES;
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut remaining = if head.chunked {
+            let mut line = String::new();
             let n = reader
-                .read_line(&mut size_line)
+                .take(headers as u64)
+                .read_line(&mut line)
                 .map_err(|err| format!("chunk_size_io:{err}"))?;
-            if n == 0 {
-                return Err("truncated_chunked_body".to_owned());
+            if n == 0 || !line.ends_with('\n') {
+                return Err("truncated_chunked_body".into());
             }
-            let hex_part = size_line
-                .trim_end_matches(['\r', '\n'])
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim();
-            let chunk_len =
-                usize::from_str_radix(hex_part, 16).map_err(|_| "invalid_chunk_size".to_owned())?;
-            if chunk_len == 0 {
-                // Consume trailing CRLF / trailers through empty line.
+            headers -= n;
+            let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| "invalid_chunk_size")?;
+            if size == 0 {
                 loop {
-                    let mut trailer = String::new();
-                    let tn = reader
-                        .read_line(&mut trailer)
+                    line.clear();
+                    let n = reader
+                        .take(headers as u64)
+                        .read_line(&mut line)
                         .map_err(|err| format!("chunk_trailer_io:{err}"))?;
-                    if tn == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
-                        break;
+                    if n == 0 || !line.ends_with('\n') {
+                        return Err("truncated_chunk_trailer".into());
+                    }
+                    headers -= n;
+                    if line.trim().is_empty() {
+                        return Ok(());
                     }
                 }
-                break;
             }
-            if out.len().saturating_add(chunk_len) > MAX_RESPONSE_BYTES {
-                return Err("response_exceeds_byte_limit".to_owned());
-            }
-            let start = out.len();
-            out.resize(start + chunk_len, 0);
-            reader
-                .read_exact(&mut out[start..])
-                .map_err(|err| format!("truncated_chunk_payload:{err}"))?;
-            let mut crlf = [0u8; 2];
-            reader
-                .read_exact(&mut crlf)
-                .map_err(|err| format!("missing_chunk_crlf:{err}"))?;
-            if &crlf != b"\r\n" {
-                return Err("malformed_chunk_crlf".to_owned());
-            }
+            // Limit individual chunk metadata without penalising long streams.
+            headers = MAX_HTTP_HEADER_BYTES;
+            size
+        } else {
+            head.content_length.unwrap_or(MAX_RESPONSE_BYTES + 1)
+        };
+        let eof_body = !head.chunked && head.content_length.is_none();
+        if !eof_body && remaining > left {
+            return Err("response_exceeds_byte_limit".into());
         }
-        return Ok(out);
-    }
-
-    if let Some(len) = head.content_length {
-        if len > MAX_RESPONSE_BYTES {
-            return Err("response_exceeds_byte_limit".to_owned());
+        while remaining > 0 {
+            let len = remaining.min(buf.len());
+            let n = reader
+                .read(&mut buf[..len])
+                .map_err(|err| format!("body_read_error:{err}"))?;
+            if n == 0 {
+                return if eof_body {
+                    Ok(())
+                } else {
+                    Err("truncated_body".into())
+                };
+            }
+            left = left.checked_sub(n).ok_or("response_exceeds_byte_limit")?;
+            part(&buf[..n])?;
+            remaining -= n;
         }
-        let mut buf = vec![0u8; len];
+        if !head.chunked {
+            return Ok(());
+        }
+        let mut crlf = [0; 2];
         reader
-            .read_exact(&mut buf)
-            .map_err(|err| format!("truncated_body:{err}"))?;
-        return Ok(buf);
+            .read_exact(&mut crlf)
+            .map_err(|_| "missing_chunk_crlf")?;
+        if crlf != *b"\r\n" {
+            return Err("malformed_chunk_crlf".into());
+        }
     }
+}
 
-    let mut out = Vec::new();
-    let mut limited = reader.take((MAX_RESPONSE_BYTES + 1) as u64);
-    limited
-        .read_to_end(&mut out)
-        .map_err(|err| format!("body_read_error:{err}"))?;
-    if out.len() > MAX_RESPONSE_BYTES {
-        return Err("response_exceeds_byte_limit".to_owned());
+fn read_http_body(reader: &mut dyn BufRead, head: &HttpHead) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    body_parts(reader, head, |b| {
+        bytes.extend_from_slice(b);
+        Ok(())
+    })?;
+    Ok(bytes)
+}
+
+pub(super) fn capabilities(port: u16, key: &str) -> Option<Json> {
+    let mut socket = TcpStream::connect_timeout(
+        &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into(),
+        CONNECT_TIMEOUT,
+    )
+    .ok()?;
+    socket.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    socket.set_write_timeout(Some(CONNECT_TIMEOUT)).ok()?;
+    write!(socket,"GET /v1/tokspur/capabilities HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n").ok()?;
+    let mut r = BufReader::new(socket);
+    let head = read_http_head(&mut r).ok()?;
+    if head.status != 200 {
+        return None;
     }
-    Ok(out)
+    parse_json(&read_http_body(&mut r, &head).ok()?).ok()
+}
+
+fn repeated(text: &[u8]) -> bool {
+    if text.len() < 192 {
+        return false;
+    }
+    (2..=48usize).any(|p| {
+        let n = p * 24usize.max(192usize.div_ceil(p));
+        text.len() >= n
+            && text[text.len() - p..]
+                .iter()
+                .any(|b| !b.is_ascii() || b.is_ascii_alphanumeric())
+            && text[text.len() - n..text.len() - p] == text[text.len() - n + p..]
+    })
 }
 
 fn parse_http_response(
@@ -317,6 +369,9 @@ fn parse_http_response(
         }
     };
 
+    if head.status == 200 && (expect_stream || head.content_type.contains("text/event-stream")) {
+        return Ok(parse_sse(reader, &head));
+    }
     let body_result = read_http_body(reader, &head);
     if head.status == 401 {
         return Err(CliError::Validation(
@@ -339,15 +394,8 @@ fn parse_http_response(
         });
     }
 
-    let is_sse = expect_stream || head.content_type.contains("text/event-stream");
     match body_result {
-        Ok(bytes) => {
-            if is_sse {
-                Ok(parse_sse_payload(&bytes, None))
-            } else {
-                Ok(parse_buffered_json_payload(&bytes))
-            }
-        }
+        Ok(bytes) => Ok(parse_buffered_json_payload(&bytes)),
         Err(io_reason) => {
             // Even when the transport dropped early, surface any SSE error detail if needed.
             Ok(ChatTurnOutcome::Interrupted {
@@ -365,14 +413,7 @@ struct ToolCallAccum {
     arguments: String,
 }
 
-fn parse_sse_payload(bytes: &[u8], transport_error: Option<String>) -> ChatTurnOutcome {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return ChatTurnOutcome::Interrupted {
-            reason: "invalid_utf8_in_sse_stream".to_owned(),
-            partial_response: None,
-        };
-    };
-
+fn parse_sse(reader: &mut dyn BufRead, head: &HttpHead) -> ChatTurnOutcome {
     let mut role = "assistant".to_owned();
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -382,113 +423,131 @@ fn parse_sse_payload(bytes: &[u8], transport_error: Option<String>) -> ChatTurnO
     let mut usage: Option<TurnUsage> = None;
     let mut saw_done = false;
     let mut issues: Vec<String> = Vec::new();
-    if let Some(err) = transport_error {
-        issues.push(err);
-    }
-
-    let normalized = text.replace("\r\n", "\n");
-    for block in normalized.split("\n\n") {
-        let trimmed = block.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut data_lines = Vec::new();
-        for line in trimmed.lines() {
-            if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.trim_start());
+    let mut frame_bytes = Vec::new();
+    let result = body_parts(reader, head, |bytes| {
+        for &byte in bytes {
+            frame_bytes.push(byte);
+            if !frame_bytes.ends_with(b"\n\n") && !frame_bytes.ends_with(b"\r\n\r\n") {
+                continue;
             }
-        }
-        if data_lines.is_empty() {
-            continue;
-        }
-        let payload = data_lines.join("\n");
-        if payload == "[DONE]" {
-            saw_done = true;
-            break;
-        }
-        let Ok(frame) = parse_json(payload.as_bytes()) else {
-            issues.push("malformed_sse_json_frame".to_owned());
-            continue;
-        };
-        if let Ok(Some(err_obj)) = frame.find("error")
-            && !err_obj.is_null()
-        {
-            let dumped = err_obj
-                .dump()
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_else(|| "error".to_owned());
-            issues.push(format!("sse_error_frame:{dumped}"));
-            continue;
-        }
-        if let Ok(Some(u_obj)) = frame.find("usage")
-            && u_obj.kind() == Kind::Object
-        {
-            usage = Some(extract_usage(u_obj));
-        }
-        if let Ok(Some(choices)) = frame.find("choices")
-            && let Ok(arr) = choices.array()
-            && let Some(choice) = arr.first()
-        {
-            if let Ok(Some(fr)) = choice.find("finish_reason")
-                && fr.kind() == Kind::String
-                && let Some(s) = json_str(fr)
-            {
-                finish_reason = Some(s.to_owned());
+            let raw = std::mem::take(&mut frame_bytes);
+            let block = std::str::from_utf8(&raw).map_err(|_| "invalid_utf8_in_sse_stream")?;
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            if let Ok(Some(delta)) = choice.find("delta")
-                && delta.kind() == Kind::Object
+            let mut data_lines = Vec::new();
+            for line in trimmed.lines() {
+                if let Some(rest) = line.strip_prefix("data:") {
+                    data_lines.push(rest.trim_start());
+                }
+            }
+            if data_lines.is_empty() {
+                continue;
+            }
+            let payload = data_lines.join("\n");
+            if payload == "[DONE]" {
+                saw_done = true;
+                return Err("done".into());
+            }
+            let Ok(frame) = parse_json(payload.as_bytes()) else {
+                issues.push("malformed_sse_json_frame".to_owned());
+                continue;
+            };
+            if let Ok(Some(err_obj)) = frame.find("error")
+                && !err_obj.is_null()
             {
-                if let Ok(Some(r)) = delta.find("role")
-                    && let Some(rs) = json_str(r)
+                let dumped = err_obj
+                    .dump()
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_else(|| "error".to_owned());
+                issues.push(format!("sse_error_frame:{dumped}"));
+                continue;
+            }
+            if let Ok(Some(u_obj)) = frame.find("usage")
+                && u_obj.kind() == Kind::Object
+            {
+                usage = Some(extract_usage(u_obj));
+            }
+            if let Ok(Some(choices)) = frame.find("choices")
+                && let Ok(arr) = choices.array()
+                && let Some(choice) = arr.first()
+            {
+                if let Ok(Some(fr)) = choice.find("finish_reason")
+                    && fr.kind() == Kind::String
+                    && let Some(s) = json_str(fr)
                 {
-                    role = rs.to_owned();
+                    finish_reason = Some(s.to_owned());
                 }
-                if let Ok(Some(c)) = delta.find("content")
-                    && let Some(cs) = json_str(c)
+                if let Ok(Some(delta)) = choice.find("delta")
+                    && delta.kind() == Kind::Object
                 {
-                    content.push_str(cs);
-                }
-                if let Ok(Some(rc)) = delta.find("reasoning_content")
-                    && let Some(rcs) = json_str(rc)
-                {
-                    saw_reasoning = true;
-                    reasoning.push_str(rcs);
-                }
-                if let Ok(Some(tcs)) = delta.find("tool_calls")
-                    && let Ok(tc_arr) = tcs.array()
-                {
-                    for (pos, tc) in tc_arr.iter().enumerate() {
-                        let idx = tc
-                            .find("index")
-                            .ok()
-                            .flatten()
-                            .and_then(|v| v.unsigned_integer().ok())
-                            .unwrap_or(pos as u64);
-                        let entry = tool_accum.entry(idx).or_default();
-                        if let Ok(Some(id_v)) = tc.find("id")
-                            && let Some(id_s) = json_str(id_v)
-                        {
-                            entry.id.push_str(id_s);
-                        }
-                        if let Ok(Some(fn_v)) = tc.find("function") {
-                            if let Ok(Some(name_v)) = fn_v.find("name")
-                                && let Some(name_s) = json_str(name_v)
+                    if let Ok(Some(r)) = delta.find("role")
+                        && let Some(rs) = json_str(r)
+                    {
+                        role = rs.to_owned();
+                    }
+                    if let Ok(Some(c)) = delta.find("content")
+                        && let Some(cs) = json_str(c)
+                    {
+                        content.push_str(cs);
+                    }
+                    if let Ok(Some(rc)) = delta.find("reasoning_content")
+                        && let Some(rcs) = json_str(rc)
+                    {
+                        saw_reasoning = true;
+                        reasoning.push_str(rcs);
+                    }
+                    if let Ok(Some(tcs)) = delta.find("tool_calls")
+                        && let Ok(tc_arr) = tcs.array()
+                    {
+                        for (pos, tc) in tc_arr.iter().enumerate() {
+                            let idx = tc
+                                .find("index")
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.unsigned_integer().ok())
+                                .unwrap_or(pos as u64);
+                            let entry = tool_accum.entry(idx).or_default();
+                            if let Ok(Some(id_v)) = tc.find("id")
+                                && let Some(id_s) = json_str(id_v)
                             {
-                                entry.name.push_str(name_s);
+                                entry.id.push_str(id_s);
                             }
-                            if let Ok(Some(arg_v)) = fn_v.find("arguments")
-                                && let Some(arg_s) = json_str(arg_v)
-                            {
-                                entry.arguments.push_str(arg_s);
+                            if let Ok(Some(fn_v)) = tc.find("function") {
+                                if let Ok(Some(name_v)) = fn_v.find("name")
+                                    && let Some(name_s) = json_str(name_v)
+                                {
+                                    entry.name.push_str(name_s);
+                                }
+                                if let Ok(Some(arg_v)) = fn_v.find("arguments")
+                                    && let Some(arg_s) = json_str(arg_v)
+                                {
+                                    entry.arguments.push_str(arg_s);
+                                }
                             }
                         }
                     }
                 }
             }
+            if tool_accum.is_empty()
+                && (repeated(content.as_bytes()) || repeated(reasoning.as_bytes()))
+            {
+                return Err("repetition_cancelled".into());
+            }
+            if !issues.is_empty() {
+                return Err("invalid_sse".into());
+            }
         }
+        Ok(())
+    });
+    if let Err(reason) = result
+        && !saw_done
+        && issues.is_empty()
+    {
+        issues.push(reason);
     }
-
     if !saw_done {
         issues.push("missing_done_marker_before_eof".to_owned());
     }
@@ -688,6 +747,13 @@ fn extract_usage(u_obj: &Json) -> TurnUsage {
         .and_then(|v| v.unsigned_integer().ok())
         .unwrap_or(0);
     TurnUsage {
+        cached_tokens: u_obj
+            .find("prompt_tokens_details")
+            .ok()
+            .flatten()
+            .and_then(|details| details.find("cached_tokens").ok().flatten())
+            .and_then(|v| v.unsigned_integer().ok())
+            .filter(|n| *n <= prompt_tokens),
         prompt_tokens,
         completion_tokens,
         total_tokens,

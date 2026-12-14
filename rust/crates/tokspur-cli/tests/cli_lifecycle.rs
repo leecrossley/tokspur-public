@@ -3255,6 +3255,10 @@ fn pull_downloads_seals_pack_autoadopts_dflash2_and_serve_dir_autoconfigures() {
 
 /// How the loopback asset server answers a request for one path.
 enum Reply {
+    /// A transient HTTP 503 response followed by a normal download.
+    BusyOnce(AtomicBool, Vec<u8>),
+    /// A prematurely closed body on the first request followed by a resumed download.
+    TruncatedOnce(AtomicBool, Vec<u8>),
     /// The body with a Content-Length.
     Sized(Vec<u8>),
     /// The body with no Content-Length, ended by closing the connection.
@@ -3373,7 +3377,22 @@ fn answer_asset_request(
         None => "HTTP/1.1 200 OK\r\n".to_owned(),
     };
     match reply {
-        Reply::Sized(body) => {
+        Reply::BusyOnce(first, _) if first.swap(false, Ordering::Relaxed) => {
+            let _ignored = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        Reply::TruncatedOnce(first, body) if first.swap(false, Ordering::Relaxed) => {
+            let rest = rest(body);
+            let head = format!(
+                "{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                status(body),
+                rest.len()
+            );
+            let _ignored = stream.write_all(head.as_bytes());
+            let _ignored = stream.write_all(&rest[..rest.len() / 2]);
+        }
+        Reply::Sized(body) | Reply::BusyOnce(_, body) | Reply::TruncatedOnce(_, body) => {
             let rest = rest(body);
             let head = format!(
                 "{}Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3531,6 +3550,47 @@ fn pull_ignores_the_callers_curlrc() {
 }
 
 #[test]
+fn pull_retries_transient_http_and_partial_transfer_errors_preserving_part_files() {
+    let fixture = SyntheticCheckout::create("pull-retry");
+    let bytes = b"pinned target bytes!";
+    let target = PinnedFile::of("target.gguf", bytes);
+    let draft_bytes = b"pinned draft bytes!!";
+    let draft = PinnedFile::of("draft.gguf", draft_bytes);
+    let managed = pin_pull_profile(&fixture, &target, &draft);
+    fs::create_dir_all(&managed).unwrap();
+    fs::write(managed.join("target.gguf.part"), &bytes[..6]).unwrap();
+    let server = AssetServer::start(BTreeMap::from([
+        (
+            target.route(),
+            Reply::BusyOnce(AtomicBool::new(true), bytes.to_vec()),
+        ),
+        (
+            draft.route(),
+            Reply::TruncatedOnce(AtomicBool::new(true), draft_bytes.to_vec()),
+        ),
+    ]));
+    let out = Command::new(fixture.cli_bin())
+        .env("TOKSPUR_HF_BASE_URL", &server.base_url)
+        .arg("pull")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(
+        requests[..2].iter().all(|r| r.contains("Range: bytes=6-")),
+        "{requests:?}"
+    );
+    assert!(requests[3].contains("Range: bytes=10-"), "{requests:?}");
+    assert_eq!(fs::read(managed.join("target.gguf")).unwrap(), bytes);
+    assert_eq!(fs::read(managed.join("draft.gguf")).unwrap(), draft_bytes);
+}
+
+#[test]
 fn pull_caps_each_transfer_at_the_pinned_size() {
     let fixture = SyntheticCheckout::create("pull-size-cap");
     // Larger than the least cap curl is given, so the caps below are the pin itself.
@@ -3569,7 +3629,8 @@ fn pull_caps_each_transfer_at_the_pinned_size() {
     let part_len = || fs::metadata(&part).map_or(0, |meta| meta.len());
 
     // 1. A declared length above the pin is refused before a byte is written.
-    let (out, _) = pull(Reply::Sized(oversized.clone()));
+    let (out, requests) = pull(Reply::Sized(oversized.clone()));
+    assert_eq!(requests.len(), 1);
     assert_refused(&out);
     assert_eq!(part_len(), 0);
 

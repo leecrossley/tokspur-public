@@ -152,6 +152,8 @@ struct OwnedWorkerOptions {
     std::optional<bool> shared_prefix_cache;
     uint32_t parked_lanes_mib = 0;
     bool parked_lanes_explicit = false;
+    std::optional<uint32_t> native_memory_gib;
+    std::optional<bool> qwen4;
 };
 
 #ifdef TOKSPUR_PRIVATE_LANE_LAYOUT

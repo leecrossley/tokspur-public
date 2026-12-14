@@ -518,6 +518,12 @@ fn piece_output_past_the_token_limit_is_refused() {
 fn marker_past_the_token_limit_is_refused() {
     let mut text = vec![b'z'; 1_000_000];
     text.extend_from_slice(b"<X>");
+    text.extend_from_slice(&vec![b'z'; 48_575]);
+    assert_eq!(
+        model().unwrap().encode(&text, &Identity).unwrap().len(),
+        1_048_576
+    );
+    text.extend_from_slice(b"<X>");
     assert_eq!(
         model().unwrap().encode(&text, &Identity),
         Err(TokenizerError::Encode("tokenizer output exceeds limit"))
@@ -541,15 +547,15 @@ fn decoding_past_the_token_or_byte_limit_is_refused() {
     data.vocabulary.push(vec![b'q'; 4096]);
     let model = ByteBpe::new(data).unwrap();
     assert_eq!(
-        model.decode_bytes(&vec![97; 1_000_001], false),
+        model.decode_bytes(&vec![97; 1_048_577], false),
         Err(TokenizerError::DecodeBytes("decoder token limit exceeded"))
     );
     assert_eq!(
         model
-            .decode_bytes(&vec![97; 1_000_000], false)
+            .decode_bytes(&vec![97; 1_048_576], false)
             .unwrap()
             .len(),
-        1_000_000
+        1_048_576
     );
     // 2,048 x 4,096 bytes is exactly the 8 MiB limit; one byte more is refused.
     let mut ids = vec![266; 2048];

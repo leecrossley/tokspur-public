@@ -428,7 +428,7 @@ $(BUILD)/graph.air: kernels/graph.metal $(BUILD)/.metalflags $(call metal_policy
 	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 	@echo '$(TRACKED_METALFLAGS)' > "$@.metalflags"
 
-$(BUILD)/attention.air: kernels/attention.metal $(BUILD)/.metalflags | $(BUILD)
+$(BUILD)/attention.air: kernels/attention.metal kernels/qsa_kv.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/q8_many.air: kernels/q8_many.metal $(BUILD)/.metalflags | $(BUILD)
@@ -460,13 +460,13 @@ $(BUILD)/hc_down_window.air: kernels/hc_down_window.metal $(BUILD)/.metalflags |
 	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 # Active Carrier Extensions: QSA Stages and Sparse Attention
-$(BUILD)/qsa_score_stage.air: kernels/qsa_score_stage.metal $(BUILD)/.metalflags | $(BUILD)
+$(BUILD)/qsa_score_stage.air: kernels/qsa_score_stage.metal kernels/qsa_kv.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
-$(BUILD)/qsa_channel_chronological.air: kernels/qsa_channel_chronological.metal $(BUILD)/.metalflags | $(BUILD)
+$(BUILD)/qsa_channel_chronological.air: kernels/qsa_channel_chronological.metal kernels/qsa_kv.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
-$(BUILD)/qsa_verify_rows.air: kernels/qsa_verify_rows.metal $(BUILD)/.metalflags | $(BUILD)
+$(BUILD)/qsa_verify_rows.air: kernels/qsa_verify_rows.metal kernels/qsa_kv.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -c "$<" -o "$@"
 
 $(BUILD)/qsa_sparse_attention.air: kernels/qsa_sparse_attention.metal $(BUILD)/.metalflags | $(BUILD)
@@ -476,7 +476,7 @@ $(BUILD)/qsa_sparse_attention.air: kernels/qsa_sparse_attention.metal $(BUILD)/.
 $(BUILD)/grouped_mm.air: kernels/grouped_mm.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
-$(BUILD)/qsa_prefill.air: kernels/qsa_prefill.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
+$(BUILD)/qsa_prefill.air: kernels/qsa_prefill.metal kernels/qsa_kv.h kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
 $(BUILD)/qsa_prefill_nax.air: kernels/qsa_prefill_nax.metal $(BUILD)/.metalflags | $(BUILD)
@@ -537,7 +537,7 @@ grouped-f32-compact-check: $(BUILD)/test-grouped_f32_compact $(BUILD)/grouped-f3
 $(BUILD)/dense_q8_staged_f32.air: kernels/dense_q8_staged_f32.metal kernels/simdgroup_gemm_m32.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal3.2 -mmacosx-version-min=15.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
-$(BUILD)/nax_prefill.air: kernels/nax_prefill.metal $(BUILD)/.metalflags | $(BUILD)
+$(BUILD)/nax_prefill.air: kernels/nax_prefill.metal kernels/qsa_kv.h $(BUILD)/.metalflags | $(BUILD)
 	xcrun metal $(METALFLAGS) -std=metal4.0 -mmacosx-version-min=27.0 -fno-fast-math -ffp-contract=off -c "$<" -o "$@"
 
 $(BUILD)/dflash2.air: kernels/dflash2.metal $(BUILD)/.metalflags | $(BUILD)

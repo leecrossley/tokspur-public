@@ -31,6 +31,8 @@ struct DFlash2Options {
 };
 
 struct DFlash2DraftResult {
+    std::array<uint32_t, 3> trace_sibling{};
+    uint32_t trace_depth = 0;
     std::array<SampledProposalRow, 15> proposals{};
     std::array<float, 15> confidences{};
     uint32_t count = 0;
@@ -191,7 +193,10 @@ public:
     [[nodiscard]] uint32_t draft_vocab_slice() const noexcept { return active_output_vocab_ < vocab_size_ ? active_output_vocab_ : 0u; }
     [[nodiscard]] uint32_t active_output_vocabulary() const noexcept { return active_output_vocab_; }
     // Gathered draft vocabulary: draft over these token IDs (strictly ascending, a multiple of 32 in [256, vocabulary)) instead of the first N. It replaces any slice, and a later configure_draft_vocab_slice replaces it.
-    void configure_draft_vocab_gather(std::span<const uint32_t> token_ids);
+    void configure_draft_vocab_gather(std::span<const uint32_t> token_ids, bool prompt_delta = false);
+    void refresh_prompt_vocab(std::span<const uint32_t> context);
+    [[nodiscard]] uint32_t prompt_vocab_rows() const noexcept { return prompt_rows_; }
+    [[nodiscard]] bool prompt_full_head() const noexcept { return prompt_full_head_; }
     [[nodiscard]] std::span<const uint32_t> draft_vocab_gather() const noexcept { return draft_token_ids_; }
 
     void stage_context_commit(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position);
@@ -285,6 +290,10 @@ private:
     uint32_t active_output_vocab_ = 248320;
     std::vector<uint32_t> draft_token_ids_; // Row r of a gathered active_output_weight_ is token draft_token_ids_[r]; empty otherwise.
     GpuView gathered_output_weight_{};
+    GpuView prompt_weight_{};
+    uint32_t prompt_rows_ = 0;
+    bool prompt_full_head_ = false;
+    std::vector<uint32_t> prompt_ids_;
     GpuView draft_row_token_ids_{};
     uint32_t max_drafts_ = 7;
     uint32_t checkpoint_block_size_ = 8;

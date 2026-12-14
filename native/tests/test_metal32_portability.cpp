@@ -15,6 +15,7 @@
 #include "tokspur/graph.hpp"
 #include "tokspur/grouped_mm.hpp"
 #include "tokspur/grouped_mm_f32.hpp"
+#include "tokspur/memory_guard.hpp"
 #include "tokspur/moe_mm_many.hpp"
 #include "tokspur/numeric.hpp"
 #include "tokspur/planar_pack_v3.hpp"
@@ -1810,6 +1811,23 @@ int main(int argc, char** argv) {
         const auto isolated_owned = isolated_dir.path / "tokspur-owned.metallib";
         std::filesystem::copy_file(full_owned, isolated_owned);
 
+        const auto check_admission = [](const auto& path, bool expected) {
+            const bool capable = MetalGraph::metal4_available(path);
+            need(capable == expected, "preflight capability differs from the graph");
+            constexpr uint64_t gib = uint64_t(1) << 30;
+            for (const auto budget : {36 * gib, 48 * gib}) {
+                const auto overhead = tokspur::admission_overhead(true, budget >= 36 * gib && capable, 0);
+                need((overhead.host <= 3 * gib) == !expected, "Tile64 admission at intermediate headroom");
+            }
+        };
+        check_admission(full_owned, host_nax);
+        check_admission(isolated_owned, false);
+        const char* saved = std::getenv("TOKSPUR_FORCE_METAL32");
+        const std::string prior = saved ? saved : "";
+        need(::setenv("TOKSPUR_FORCE_METAL32", "1", 1) == 0, "force Metal 3.2");
+        check_admission(full_owned, false);
+        need((prior.empty() ? ::unsetenv("TOKSPUR_FORCE_METAL32") : ::setenv("TOKSPUR_FORCE_METAL32", prior.c_str(), 1)) == 0,
+            "restore Metal selector");
         test_isolated_library_and_capability_gating(full_owned, isolated_owned, host_nax);
         test_dense_q8_kernels(full_owned, isolated_owned, host_nax);
         test_grouped_mm_and_router_kernels(full_owned, isolated_owned, host_nax);

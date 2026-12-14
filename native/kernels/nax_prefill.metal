@@ -1,3 +1,4 @@
+#include "qsa_kv.h"
 // Bounded Metal 4.0 Neural Accelerator (MPP TensorOps) prefill kernels.
 // Dequantisation and staged tile structure adapt llama.cpp 6050b467 (MIT, ggml authors, see ../third_party/llama-cpp/LICENSE). The three-part BF16 weight split, matmul over its planes and split reduction adapt Splash 1.4.0 (Apache-2.0, see NOTICE).
 // Tokspur owns graph state, row views, route compaction, finite error reporting and scheduling.
@@ -55,16 +56,16 @@ static_assert(sizeof(NaxConvertBf16Args) == 24, "NAX convert BF16 ABI");
 
 struct NaxQsaAttentionArgs {
     uint rows, base, query_heads, kv_heads;
-    uint head_width, block_budget, q_stride, id_stride;
+    uint head_width, block_budget, q_stride, id_stride, compact_kv;
 };
-static_assert(sizeof(NaxQsaAttentionArgs) == 32, "NAX QSA attention ABI");
+static_assert(sizeof(NaxQsaAttentionArgs) == 36, "NAX QSA attention ABI");
 
 struct NaxQsaG12Args {
     uint rows, base, query_heads, kv_heads;
-    uint head_width, block_budget, q_stride, id_stride;
+    uint head_width, block_budget, q_stride, id_stride, compact_kv;
     uint num_tiles, list_stride, splits, sparse_mode;
 };
-static_assert(sizeof(NaxQsaG12Args) == 48, "NAX QSA G12 attention ABI");
+static_assert(sizeof(NaxQsaG12Args) == 52, "NAX QSA G12 attention ABI");
 
 struct NaxVerifyMoeArgs {
     uint columns, rows, row_bytes, experts;
@@ -5096,7 +5097,7 @@ kernel void nax_mtp_rope_store_kv_bf16(device const float* norm_key [[buffer(0)]
 
 kernel void nax_qsa_attention(device const float* query [[buffer(0)]], device const ushort* keys [[buffer(1)]],
     device const ushort* values [[buffer(2)]], device const uint* ids [[buffer(3)]], device float* output [[buffer(4)]],
-    constant nax_detail::NaxQsaAttentionArgs& p [[buffer(5)]], device atomic_uint* error [[buffer(7)]],
+    constant nax_detail::NaxQsaAttentionArgs& p [[buffer(5)]], constant uint* branches [[buffer(6)]], device atomic_uint* error [[buffer(7)]],
     uint3 group [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup bfloat q_stage[16 * 256];
@@ -5115,11 +5116,20 @@ kernel void nax_qsa_attention(device const float* query [[buffer(0)]], device co
         if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
-    const uint kv_head = group.x, row = group.y;
+    // The optional head-major grid is only used for more than eight rows
+    // and two KV heads, so it cannot be confused with the normal layout.
+    const bool head_major = grid.x != p.kv_heads;
+    const uint kv_head = head_major ? group.y : group.x;
+    const uint row = head_major ? group.x : group.y;
     if (kv_head >= p.kv_heads || row >= p.rows) return;
 
     const uint gqa = p.query_heads / p.kv_heads;
-    const uint prefix = p.base + row + 1u;
+    // Selection runs on at most eight queries per tile. Attention consumes
+    // independent rows from up to four tiles, including a final singleton.
+    const bool independent = branches[1] > 1u;
+    const uint at = independent ? (row / 8u) * 18u + (row & 7u) : 0u;
+    const uint prefix = independent ? branches[2u + at] : p.base + row + 1u;
+    const uint shift = branches[10u + at];
     const uint blocks = prefix >> 2;
     const uint selected = min(blocks, p.block_budget);
     const uint total_tokens = selected * 4u + (prefix & 3u);
@@ -5192,6 +5202,7 @@ kernel void nax_qsa_attention(device const float* query [[buffer(0)]], device co
                     tok = blocks * 4u + item - selected * 4u;
                 }
             }
+            if (tok != UINT_MAX && tok >= branches[0]) tok += shift;
             token_ids[lane] = tok;
             const uint any_abort = simd_or(abort_lane);
             if (lane == 0 && any_abort) tile_abort = 1u;
@@ -5204,11 +5215,9 @@ kernel void nax_qsa_attention(device const float* query [[buffer(0)]], device co
             const uint tok = token_ids[t];
             threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(kv_stage + t * 256u + vec8);
             if (tok != UINT_MAX) {
-                device const ushort* k_ptr = keys + ulong(tok) * kv_width + kv_head * 256u + vec8;
-                const ushort4 h0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(k_ptr));
-                const ushort4 h1 = ushort4(*reinterpret_cast<device const packed_ushort4*>(k_ptr + 4u));
-                dst[0] = nax_detail::clean_bf16_bits4(h0, bad);
-                dst[1] = nax_detail::clean_bf16_bits4(h1, bad);
+                const uint4 raw = qsa_kv::read8(keys, tok, kv_width, kv_head * 256u + vec8, p.compact_kv);
+                dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
+                dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
             } else {
                 dst[0] = ushort4(0);
                 dst[1] = ushort4(0);
@@ -5266,11 +5275,9 @@ kernel void nax_qsa_attention(device const float* query [[buffer(0)]], device co
             const uint tok = token_ids[t];
             threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(kv_stage + t * 256u + vec8);
             if (tok != UINT_MAX) {
-                device const ushort* v_ptr = values + ulong(tok) * kv_width + kv_head * 256u + vec8;
-                const ushort4 h0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(v_ptr));
-                const ushort4 h1 = ushort4(*reinterpret_cast<device const packed_ushort4*>(v_ptr + 4u));
-                dst[0] = nax_detail::clean_bf16_bits4(h0, bad);
-                dst[1] = nax_detail::clean_bf16_bits4(h1, bad);
+                const uint4 raw = qsa_kv::read8(values, tok, kv_width, kv_head * 256u + vec8, p.compact_kv);
+                dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
+                dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
             } else {
                 dst[0] = ushort4(0);
                 dst[1] = ushort4(0);
@@ -5378,6 +5385,9 @@ constant uint kPartitionBlocks = 8u;
 constant uint kSplitBlocks = 32u;
 constant uint kMinSplits = 8u;
 constant uint kNoEntry = 0xffffffffu;
+// One block per four tokens. Both list builders walk fixed-size mask
+// windows and store the block number above an eight-bit row mask.
+constant ulong kMaxHistoryBlocks = (1ul << 20) / 4ul;
 
 static inline uint split_entries(uint count, uint splits) {
     const uint units = (count + kPartitionBlocks - 1u) / kPartitionBlocks;
@@ -5520,7 +5530,7 @@ kernel void nax_qsa_build_tile_lists(device const uint* ids [[buffer(0)]], devic
     if (first_row >= p.rows) return;
     const uint active_rows = min(8u, p.rows - first_row);
     const ulong history_blocks_ul = (ulong(p.base) + ulong(first_row) + ulong(active_rows) + 3ul) >> 2;
-    if (history_blocks_ul > 32768ul) {
+    if (history_blocks_ul > nax_qsa_g12_detail::kMaxHistoryBlocks) {
         if (!tid) {
             atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
             tile_counts[group] = 0x80000000u;
@@ -5713,8 +5723,7 @@ kernel void nax_qsa_attention_g12(device bfloat* q_bf16 [[buffer(0)]], device co
             const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
             threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + token * 256u + vec8);
             if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
-                device const ushort* k_ptr = keys + ulong(phys_tok) * kv_width + kv_head * 256u + vec8;
-                const uint4 raw = uint4(*reinterpret_cast<device const packed_uint4*>(k_ptr));
+                const uint4 raw = qsa_kv::read8(keys, phys_tok, kv_width, kv_head * 256u + vec8, p.compact_kv);
                 dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
                 dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
             } else {
@@ -5735,8 +5744,7 @@ kernel void nax_qsa_attention_g12(device bfloat* q_bf16 [[buffer(0)]], device co
             const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
             threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + token * 256u + vec8);
             if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
-                device const ushort* v_ptr = values + ulong(phys_tok) * kv_width + kv_head * 256u + vec8;
-                const uint4 raw = uint4(*reinterpret_cast<device const packed_uint4*>(v_ptr));
+                const uint4 raw = qsa_kv::read8(values, phys_tok, kv_width, kv_head * 256u + vec8, p.compact_kv);
                 dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
                 dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
             } else {
@@ -5891,7 +5899,7 @@ kernel void nax_qsa_build_tile_lists_r4(device const uint* ids [[buffer(0)]], de
     if (first_row >= p.rows) return;
     const uint active_rows = min(4u, p.rows - first_row);
     const ulong history_blocks_ul = (ulong(p.base) + ulong(first_row) + ulong(active_rows) + 3ul) >> 2;
-    if (history_blocks_ul > 32768ul) {
+    if (history_blocks_ul > nax_qsa_g12_detail::kMaxHistoryBlocks) {
         if (!tid) {
             atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
             tile_counts[group] = 0x80000000u;
@@ -6084,8 +6092,7 @@ kernel void nax_qsa_attention_g12_r4(device bfloat* q_bf16 [[buffer(0)]], device
             const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
             threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + token * 256u + vec8);
             if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
-                device const ushort* k_ptr = keys + ulong(phys_tok) * kv_width + kv_head * 256u + vec8;
-                const uint4 raw = uint4(*reinterpret_cast<device const packed_uint4*>(k_ptr));
+                const uint4 raw = qsa_kv::read8(keys, phys_tok, kv_width, kv_head * 256u + vec8, p.compact_kv);
                 dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
                 dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
             } else {
@@ -6106,8 +6113,7 @@ kernel void nax_qsa_attention_g12_r4(device bfloat* q_bf16 [[buffer(0)]], device
             const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
             threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + token * 256u + vec8);
             if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
-                device const ushort* v_ptr = values + ulong(phys_tok) * kv_width + kv_head * 256u + vec8;
-                const uint4 raw = uint4(*reinterpret_cast<device const packed_uint4*>(v_ptr));
+                const uint4 raw = qsa_kv::read8(values, phys_tok, kv_width, kv_head * 256u + vec8, p.compact_kv);
                 dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
                 dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
             } else {

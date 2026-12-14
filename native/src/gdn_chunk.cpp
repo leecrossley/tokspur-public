@@ -1,4 +1,7 @@
 #include "tokspur/gdn_chunk.hpp"
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+#include "tokspur/verify_nax.hpp"
+#endif
 #include "tokspur/operator_checkpoints.hpp"
 #include "tokspur/gguf.hpp"
 #include <algorithm>
@@ -32,7 +35,7 @@ GdnChunkScratch allocate_gdn_chunk_scratch(MetalGraph& g,GdnShape s,uint32_t cap
     return {capacity,views[0],views[1],views[2],views[3],views[4],views[5],views[6],views[7],views[8],views[9],views[10],views[11],views[12],views[13],views[14],views[15],views[16],views[17],false};
 }
 void release_gdn_chunk_scratch(MetalGraph& g,const GdnChunkScratch& s){if(s.suballocated)return;for(auto v:s.views())if(v.owner)g.release(v);}
-void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkScratch& s,const GdnState& accepted,const GdnState& candidate,GpuRowsF32 input,GpuRowsF32 output,GdnShape shape,GdnPolicy policy,GdnChunkMode mode,GdnChunkProjection q8,bool legacy_order,bool allow_multiseg){
+void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkScratch& s,const GdnState& accepted,const GdnState& candidate,GpuRowsF32 input,GpuRowsF32 output,GdnShape shape,GdnPolicy policy,GdnChunkMode mode,GdnChunkProjection q8,bool legacy_order,bool allow_multiseg,std::span<const GdnSequence> sequences){
     try{
         need(!legacy_order || mode==GdnChunkMode::fused,"old-order recurrence requires fused chunk scheduling");
 #ifndef TOKSPUR_PRIVATE_GDN_LEGACY_BATCH
@@ -50,6 +53,13 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
 
         TOKSPUR_OPERATOR_CHECKPOINT(g,"unclassified","before_gdn_projection",{rows,shape.channels,raw,v});
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+        if (!sequences.empty() && g.verify_nax_active() &&
+            verify_nax_dense_q8_seg2_supported(g, w.qkv, w.gate, shape.channels, raw, v, rows)) {
+            encode_verify_nax_dense_q8_seg2(g, w.qkv, w.gate, input.view, s.projected, s.z,
+                                            shape.channels, raw, v, rows);
+        } else
+#endif
         if (allow_multiseg && w.qkv.encoding==8 && w.gate.encoding==8 && input.stride_bytes==uint64_t(shape.channels)*4 &&
             g.can_dense_mm_q8_multiseg({g.prefill_weight_layout(w.qkv.view),g.prefill_weight_layout(w.gate.view)},rows)) {
             g.dense_mm_q8_multiseg2(g.prefill_weight_layout(w.qkv.view),w.qkv.view,
@@ -69,6 +79,67 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
         const uint32_t qk_heads=compact_qk?shape.key_heads:shape.value_heads;
         auto p=params(shape,policy,rows);p.columns=shape.channels;p.outputs=shape.value_heads;p.input_stride=input.stride_bytes;
         emit(g,w.alpha.encoding==30?GdnChunkOp::projection_gates_bf16:GdnChunkOp::projection_gates_f32,p,{{0,w.alpha.view},{1,w.beta.view},{2,input.view},{3,w.negative_rates},{4,w.dt_bias},{5,s.log_decay},{6,s.beta}});
+        if (sequences.size() > 1 && compact_qk) {
+            GdnChunkDispatch conv{};
+            conv.op = GdnChunkOp::conv_silu_prepare;
+            conv.params = params(shape, policy, rows);
+            conv.params.mode = 1;
+            conv.params.input_stride = uint64_t(raw) * 4;
+            conv.params.output_stride = uint64_t(qk_heads) * 128 * 4;
+            conv.buffers = {accepted.convolution, s.projected, w.convolution,
+                            candidate.convolution, s.query, s.key, s.value};
+            g.gdn_sequences(conv, sequences);
+
+            GdnChunkDispatch scan{};
+            scan.op = GdnChunkOp::fused;
+            scan.params = params(shape, policy, rows);
+            scan.params.mode = 1;
+            scan.params.input_stride = conv.params.output_stride;
+            scan.buffers = {accepted.matrix, s.query, s.key, s.value, s.log_decay,
+                            s.beta, candidate.matrix, {}, s.raw};
+            g.gdn_sequences(scan, sequences);
+        } else if (!sequences.empty()) {
+            need(mode == GdnChunkMode::fused && sequences.size() <= 8, "unsupported sequence scan");
+            uint32_t offset = 0;
+            for (const auto& lane : sequences) {
+                need(lane.rows && lane.rows <= rows - offset, "bad sequence extent");
+                exact(lane.accepted.matrix, accepted.matrix.bytes);
+                exact(lane.candidate.matrix, accepted.matrix.bytes);
+                exact(lane.accepted.convolution, accepted.convolution.bytes);
+                exact(lane.candidate.convolution, accepted.convolution.bytes);
+                const auto slice = [&](GpuView buf, uint64_t width) {
+                    return g.slice(buf, offset * width * 4, lane.rows * width * 4);
+                };
+                auto scan = params(shape, policy, lane.rows);
+                scan.mode = compact_qk;
+                scan.input_stride = uint64_t(raw) * 4;
+                scan.output_stride = uint64_t(qk_heads) * 128 * 4;
+                emit(g, GdnChunkOp::conv_silu_prepare, scan, {{0,lane.accepted.convolution},
+                    {1,slice(s.projected,raw)},{2,w.convolution},{3,lane.candidate.convolution},
+                    {4,s.query},{5,s.key},{6,s.value}});
+                GdnChunkDispatch d{};
+                d.op = GdnChunkOp::fused;
+                d.params = params(shape, policy, lane.rows);
+                d.buffers[0] = lane.accepted.matrix;
+                d.buffers[1] = s.query; d.buffers[2] = s.key; d.buffers[3] = s.value;
+                d.buffers[4] = slice(s.log_decay, shape.value_heads);
+                d.buffers[5] = slice(s.beta, shape.value_heads);
+                d.buffers[6] = lane.candidate.matrix;
+                d.buffers[8] = slice(s.raw, v);
+#ifdef TOKSPUR_PRIVATE_GDN_LEGACY_BATCH
+                if (legacy_order) g.gdn_legacy_batch(d);
+                else
+#endif
+                {
+                    d.params.mode = 1;
+                    d.params.input_stride = uint64_t(shape.key_heads) * 128 * 4;
+                    validate_gdn_chunk_dispatch(d, g.prefill_dense_nax());
+                    g.gdn_chunk(d);
+                }
+                offset += lane.rows;
+            }
+            need(offset == rows, "incomplete GDN sequence batch");
+        } else {
         p=params(shape,policy,rows);p.mode=compact_qk?1u:0u;p.input_stride=uint64_t(raw)*4;p.output_stride=uint64_t(qk_heads)*128*4;
         emit(g,GdnChunkOp::conv_silu_prepare,p,{{0,accepted.convolution},{1,s.projected},{2,w.convolution},{3,candidate.convolution},{4,s.query},{5,s.key},{6,s.value}});
 
@@ -85,11 +156,17 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
             emit(g,GdnChunkOp::solve64,p,{{0,current},{1,s.key},{2,s.value},{3,s.prefix},{4,s.beta},{5,s.lower},{6,s.residual}});emit(g,GdnChunkOp::emit64,p,{{0,current},{1,s.query},{2,s.key},{3,s.prefix},{4,s.attention},{5,s.residual},{6,next},{8,s.raw}});current=next;}
         }
 
+        }
         TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","core",{rows,shape.value_heads,shape.key_width,shape.value_width});
         p=params(shape,policy,rows);p.input_stride=p.auxiliary_stride=p.output_stride=uint64_t(v)*4;emit(g,GdnChunkOp::rms_gate,p,{{0,s.raw},{1,w.gains},{2,s.z},{3,s.gated}});
 
         TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","rms_gate",{rows,v,0,0});
-        q8(g,w.output,row(s.gated,v),output);
+#if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
+        if (!sequences.empty() && g.verify_nax_active())
+            encode_verify_nax_projection(g, w.output, s.gated, output.view, v, shape.channels, rows);
+        else
+#endif
+            q8(g,w.output,row(s.gated,v),output);
         TOKSPUR_OPERATOR_CHECKPOINT(g,"dense_q8","gdn_output",{rows,v,shape.channels,8});
     }catch(...){abort(g);throw;}
 }

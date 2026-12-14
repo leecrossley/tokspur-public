@@ -2019,7 +2019,141 @@ static inline void planar_q4k_direct_batch_impl(
     }
 }
 
+// Scalar-GEMV reduction order for Planar Pack v3 Q4_K known-row prefill and
+// single-token decode. Each 32-lane SIMD group computes two output rows and
+// visits lane, lane+32, ... across superblocks in the exact order of block_dot
+// and graph_ordered_q4k_experts.
+template<bool GateUp>
+static inline void planar_q4k_ordered_batch_impl(
+    device const uchar* lo_or_down,
+    device const uchar* hi_weights,
+    device const float* input,
+    device float* output,
+    constant PlanarSmallMoeArgs& a,
+    device const uint* indices,
+    device atomic_uint* error,
+    uint3 group,
+    ushort sg,
+    ushort lane
+) {
+    #pragma clang fp contract(on)
+    if (planar_encoding != 12u || !a.tokens || a.tokens > 16u || !a.selected || a.selected > 16u ||
+        !a.experts || a.experts > 512u || (GateUp && (a.experts % 2u != 0u)) ||
+        !a.columns || (a.columns % 256u) != 0u || !a.rows || (a.rows % 4u) != 0u ||
+        (a.input_stride_bytes % 4u) != 0u || (a.output_stride_bytes % 4u) != 0u) {
+        if (!lane && !sg && !group.x && !group.y && !group.z)
+            atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    constexpr uint Outputs = 2u, Dots = GateUp ? 2u * Outputs : Outputs;
+    const uint first = (group.x * 4u + uint(sg)) * Outputs;
+    if (first >= a.rows || group.y >= a.selected || group.z >= a.tokens) return;
+
+    const ulong route = ulong(group.z) * ulong(a.selected) + ulong(group.y);
+    device float* dest = reinterpret_cast<device float*>(
+        reinterpret_cast<device uchar*>(output) + route * a.output_stride_bytes) + first;
+    const uint expert = indices[route];
+    if (expert >= a.experts) {
+        if (!lane) {
+            atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+            for (uint row = 0u; row < Outputs && first + row < a.rows; ++row) dest[row] = 0.0f;
+        }
+        return;
+    }
+
+    device const uchar* gate_or_down_exp = nullptr;
+    device const uchar* up_exp = nullptr;
+    if (GateUp) {
+        const uint half_e = a.experts >> 1u;
+        device const uchar* half_base = (expert < half_e) ? lo_or_down : hi_weights;
+        const uint local_e = (expert < half_e) ? expert : (expert - half_e);
+        gate_or_down_exp = half_base + ulong(2u * local_e) * a.planar_expert_bytes;
+        up_exp = gate_or_down_exp + a.planar_expert_bytes;
+    } else {
+        gate_or_down_exp = lo_or_down + ulong(expert) * a.planar_expert_bytes;
+    }
+
+    const ulong in_row = GateUp ? ulong(group.z) : route;
+    device const float* x = reinterpret_cast<device const float*>(
+        reinterpret_cast<device const uchar*>(input) + in_row * a.input_stride_bytes);
+
+    const uint nb = a.columns >> 8u;
+    device const half2* g_dm = reinterpret_cast<device const half2*>(gate_or_down_exp + a.dm_offset);
+    device const uchar* g_sm = gate_or_down_exp + a.sm_offset;
+    device const uchar* g_qs = gate_or_down_exp + a.qs_offset;
+    device const half2* u_dm = GateUp ? reinterpret_cast<device const half2*>(up_exp + a.dm_offset) : nullptr;
+    device const uchar* u_sm = GateUp ? (up_exp + a.sm_offset) : nullptr;
+    device const uchar* u_qs = GateUp ? (up_exp + a.qs_offset) : nullptr;
+
+    float acc[Dots] = {};
+    for (uint block = 0u; block < nb; ++block) {
+        float y[8];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) y[i] = x[block * 256u + i * 32u + uint(lane)];
+        #pragma unroll
+        for (uint j = 0u; j < Dots; ++j) {
+            const uint row = min(j % Outputs, a.rows - first - 1u);
+            const ulong blk = ulong(first + row) * ulong(nb) + ulong(block);
+            const bool is_up = GateUp && (j >= Outputs);
+            const half2 dm_pair = (is_up ? u_dm : g_dm)[blk];
+            const float d = float(dm_pair.x);
+            const float dm = float(dm_pair.y);
+            device const uchar* sm = (is_up ? u_sm : g_sm) + blk * 16ul;
+            device const uchar* qs = (is_up ? u_qs : g_qs) + blk * 128ul;
+            #pragma unroll
+            for (uint pair = 0u; pair < 4u; ++pair) {
+                const uint bits = qs[pair * 32u + uint(lane)];
+                const float w0 = (d * float(sm[2u * pair])) * float(bits & 15u) - dm * float(sm[8u + 2u * pair]);
+                const float w1 = (d * float(sm[2u * pair + 1u])) * float(bits >> 4u) - dm * float(sm[8u + 2u * pair + 1u]);
+                acc[j] += w0 * y[2u * pair];
+                acc[j] += w1 * y[2u * pair + 1u];
+            }
+        }
+    }
+    #pragma unroll
+    for (uint row = 0u; row < Outputs; ++row) {
+        float value = simd_sum(acc[row]);
+        if (GateUp) {
+            const float u = simd_sum(acc[row + Outputs]);
+            const float e = exp(-abs(value));
+            const float sigmoid = (value >= 0.0f ? 1.0f : e) / (1.0f + e);
+            value = (value * sigmoid) * u;
+        }
+        if (!lane && first + row < a.rows) {
+            if (!isfinite(value)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+            dest[row] = value;
+        }
+    }
+}
+
 } // namespace planar_v3_detail
+
+kernel void planar_q4k_ordered_gate_up_swiglu_rows(device const uchar* pair_lo [[buffer(0)]],
+                                                   device const uchar* pair_hi [[buffer(1)]],
+                                                   device const float* input [[buffer(2)]],
+                                                   device float* expert_hidden [[buffer(3)]],
+                                                   device const uint* indices [[buffer(4)]],
+                                                   constant planar_v3_detail::PlanarSmallMoeArgs& a [[buffer(5)]],
+                                                   device atomic_uint* error [[buffer(7)]],
+                                                   uint3 group [[threadgroup_position_in_grid]],
+                                                   ushort sg [[simdgroup_index_in_threadgroup]],
+                                                   ushort lane [[thread_index_in_simdgroup]]) {
+    planar_v3_detail::planar_q4k_ordered_batch_impl<true>(
+        pair_lo, pair_hi, input, expert_hidden, a, indices, error, group, sg, lane);
+}
+
+kernel void planar_q4k_ordered_down_rows(device const uchar* down_weights [[buffer(0)]],
+                                         device const float* expert_hidden [[buffer(1)]],
+                                         device float* expert_down [[buffer(2)]],
+                                         device const uint* indices [[buffer(3)]],
+                                         constant planar_v3_detail::PlanarSmallMoeArgs& a [[buffer(4)]],
+                                         device atomic_uint* error [[buffer(7)]],
+                                         uint3 group [[threadgroup_position_in_grid]],
+                                         ushort sg [[simdgroup_index_in_threadgroup]],
+                                         ushort lane [[thread_index_in_simdgroup]]) {
+    planar_v3_detail::planar_q4k_ordered_batch_impl<false>(
+        down_weights, down_weights, expert_hidden, expert_down, a, indices, error, group, sg, lane);
+}
 
 kernel void planar_q4k_gate_up_swiglu_rows(device const uchar* pair_lo [[buffer(0)]],
                                            device const uchar* pair_hi [[buffer(1)]],

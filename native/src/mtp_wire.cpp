@@ -1,3 +1,4 @@
+#include "tokspur/context_length.hpp"
 #include "tokspur/mtp_wire.hpp"
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
 #include "tokspur/gguf.hpp"
@@ -54,7 +55,7 @@ uint64_t ready_context_limit(const Json& ready) {
     const auto* field = ready.find("context_length");
     if (!field) return 65536;
     const auto ctx = field->unsigned_integer();
-    need(ctx == 8192 || ctx == 32768 || ctx == 65536 || ctx == 131072, "MTP context length bound");
+    need(is_supported_context_length(ctx), "MTP context length bound");
     return ctx;
 }
 void final_logits_state(const Json& value, bool available) {

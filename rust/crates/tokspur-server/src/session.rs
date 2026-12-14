@@ -3,7 +3,8 @@
 //! CPU-only seams: production binds the codec to the owned tokenizer and renderer and the target to exactly one owned worker; tests supply deterministic fixtures.
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, atomic::AtomicBool};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tokspur_json::{Json, JsonError, Kind};
 use tokspur_text::chat::RenderedChat;
@@ -275,6 +276,8 @@ pub struct ServeSession {
     pub overlap_prefill: bool,
     /// Name the whole prompt on a fresh packet so the worker can park and restore whole conversations.
     pub lane_parking: bool,
+    /// Sampled retries can diverge in fast maths mode. Private probes only.
+    pub(crate) sampled_prompt_retry: bool,
     /// Reasoning this session generated, keyed by the assistant message's ordinal in the request history.
     saved_reasoning: Vec<(usize, Vec<u8>)>,
     /// Reasoning saved from conversations parked on a lane switch, verified against their exact committed token IDs.
@@ -496,6 +499,7 @@ impl ServeSession {
             mtp_stage_a_controller: None,
             overlap_prefill: options.overlap_prefill,
             lane_parking: options.lane_parking && mtp,
+            sampled_prompt_retry: false,
             saved_reasoning: Vec::new(),
             parked_reasoning: Vec::new(),
             phase_stamps_enabled: false,
@@ -612,6 +616,42 @@ impl ServeSession {
         self.phase_stamps = PhaseStamps::default();
     }
 
+    // Only the one-shot, forced verifier tool can forgo parking. A draft,
+    // repair or ordinarily sampled tool call may have a later continuation.
+    fn transient_verifier(&self, request: &AdmittedChat) -> Result<bool> {
+        Ok(self.lane_parking
+            && !request.stream
+            && !request.thinking
+            // Admission normalises a zero budget to disabled thinking.
+            && request.thinking_budget.is_none()
+            && request.named_tool_choice
+            && request.single_tool_call
+            && request.names.len() == 1
+            && request.tool_choice == b"verify_claims"
+            && (self.qwen4 || tokspur_wire::mtp_wire::mtp_depth(&self.mtp_ready)? == 7)
+            && number(field(&request.sampling, "temperature")?, 0.0, 100.0)? == 0.0
+            && self
+                .mtp_ready
+                .find("transient_verifier_v1")?
+                .map(Json::boolean)
+                .transpose()?
+                .unwrap_or(false))
+    }
+
+    fn can_retry_prompt(&self, temperature: f64) -> Result<bool> {
+        // The depth-seven worker restores the DFlash2 window as well as target logits.
+        // Leave the Flash-Next MTP sidecar and sampled requests on their normal path.
+        Ok(self.lane_parking
+            && (temperature == 0.0 || (self.qwen4 && self.sampled_prompt_retry))
+            && (self.qwen4 || tokspur_wire::mtp_wire::mtp_depth(&self.mtp_ready)? == 7)
+            && self
+                .mtp_ready
+                .find("prompt_retry_v1")?
+                .map(Json::boolean)
+                .transpose()?
+                .unwrap_or(false))
+    }
+
     /// Toggles the opt-in tail-repetition circuit-breaker on this session.
     pub fn set_repetition_guard(&mut self, enabled: bool) {
         self.repetition_guard = enabled;
@@ -677,6 +717,11 @@ impl ServeSession {
             ));
         }
         Json::Object(out)
+    }
+
+    /// Clears stashed request-level prefill checkpoint telemetry once emitted.
+    pub fn clear_request_telemetry(&mut self) {
+        self.last_req_telemetry = None;
     }
 
     /// The first output packet's worker command has returned; `batches` counts packets so far.
@@ -867,7 +912,9 @@ impl ServeSession {
             target,
             sink,
             &mut None,
-        )
+            None,
+        )?
+        .ok_or_else(|| AdmissionError::Refused("unexpected generation yield").into())
     }
 
     /// Serves an already-admitted request under `protocol` (`ChatCompletions`, `AnthropicMessages`, or `OpenAiResponses`).
@@ -896,6 +943,185 @@ impl ServeSession {
             target,
             sink,
             &mut named_chunk,
+            None,
+        )?
+        .ok_or_else(|| AdmissionError::Refused("unexpected generation yield").into())
+    }
+
+    /// Only deterministic, bounded, buffered chat can yield. A quantum
+    /// always closes an MTP generation including its speculative carry.
+    pub(crate) fn can_slice(&self, request: &AdmittedChat) -> bool {
+        self.mtp
+            && self.lane_parking
+            && (self.qwen4
+                || self
+                    .mtp_ready
+                    .find("resident_rows_v1")
+                    .is_ok_and(|flag| flag.is_some_and(|v| v.boolean().is_ok_and(|b| b))))
+            && !request.stream
+            && !request.thinking
+            && request.names.is_empty()
+            && request.stop_sequences.is_empty()
+            && (AGENT_QUANTUM + 1..=512).contains(&(request.maximum_tokens as usize))
+            && field(&request.sampling, "temperature")
+                .is_ok_and(|v| number(v, 0.0, 100.0).is_ok_and(|t| t == 0.0))
+    }
+
+    pub(crate) fn can_batch(&self, request: &AdmittedChat) -> bool {
+        self.can_slice(request)
+            && request.maximum_tokens <= 128
+            && self.codec.control_ids.len() == tokspur_text::response::CONTROL_MARKERS.len()
+            && self.broker_epoch == 0
+            && self
+                .mtp_ready
+                .find("agent_batch_v2")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v.boolean().is_ok_and(|b| b))
+            && field(&request.render, "messages")
+                .and_then(|m| Ok(m.array()?))
+                .is_ok_and(|messages| {
+                    messages.len() == 1
+                        && field(&messages[0], "role")
+                            .is_ok_and(|role| role.string().is_ok_and(|r| r == b"user"))
+                })
+    }
+
+    /// Fork only an exact token prefix. Every suffix includes at least
+    /// one token so the first prediction comes from its own branch.
+    pub(crate) fn batch_turns(
+        &mut self,
+        requests: &[&AdmittedChat],
+        target: ServeTarget<'_>,
+        sink: &mut ServeSink<'_>,
+    ) -> Result<Option<Vec<AgentTurn>>> {
+        let Some(first) = requests.first() else {
+            return Ok(None);
+        };
+        if !(2..=8).contains(&requests.len())
+            || requests.iter().any(|r| {
+                !self.can_batch(r)
+                    || r.maximum_tokens != first.maximum_tokens
+                    || r.seed != first.seed
+                    || r.sampling != first.sampling
+            })
+        {
+            return Ok(None);
+        }
+        let mut prompts = Vec::with_capacity(requests.len());
+        for request in requests {
+            let ids = (self.codec.encode)(&(self.codec.render)(&request.render)?)?;
+            if ids.len() + first.maximum_tokens as usize > self.context_length as usize {
+                return Ok(None);
+            }
+            prompts.push(ids);
+        }
+        let Some(common) = shared_boundary(&prompts) else {
+            return Ok(None);
+        };
+        let suffixes = prompts
+            .iter()
+            .map(|p| {
+                Json::Array(
+                    p[common..]
+                        .iter()
+                        .map(|&id| Json::integer(u64::from(id)))
+                        .collect(),
+                )
+            })
+            .collect();
+        let admission = self.codec.admission;
+        let mut leader = AgentTurn {
+            tokens: prompts[0][..common].to_vec(),
+            batch: Some(Json::new_object([
+                ("max_tokens", Json::integer(u64::from(first.maximum_tokens))),
+                // These turns have neither reasoning nor tools. Prevent the
+                // four added frame tokens from consuming reply positions.
+                // Ordinary tokens spelling the same text remain available.
+                (
+                    "frame_ids",
+                    Json::Array(
+                        self.codec
+                            .control_ids
+                            .iter()
+                            .map(|&id| Json::integer(u64::from(id)))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "stop_ids",
+                    Json::Array(vec![
+                        Json::integer(u64::from(admission.im_end)),
+                        Json::integer(u64::from(admission.end_of_text)),
+                    ]),
+                ),
+                ("suffixes", Json::Array(suffixes)),
+            ])),
+            ..AgentTurn::default()
+        };
+        let start = std::time::Instant::now();
+        let response = self
+            .complete_turn(first, b"private-batch", target, sink, &mut leader)?
+            .ok_or(AdmissionError::Refused("unexpected batch yield"))?;
+        let cached = field(&response, "cached")?.unsigned_integer()? as usize;
+        let answers = field(field(&response, "result")?, "answers")?.array()?;
+        require(
+            answers.len() == prompts.len() && cached <= common,
+            "invalid agent reply counts",
+        )?;
+        let wave_telemetry_emitted = Arc::new(AtomicBool::new(false));
+        let mut turns = Vec::with_capacity(answers.len());
+        for (ids, answer) in prompts.into_iter().zip(answers) {
+            let mut generated = Vec::new();
+            for id in answer.array()? {
+                generated.push(id.unsigned_integer()? as u32);
+            }
+            turns.push(AgentTurn {
+                tokens: ids,
+                cached,
+                generated,
+                batch_start: Some(start),
+                first_start: Some(start),
+                wave_telemetry_emitted: Some(Arc::clone(&wave_telemetry_emitted)),
+                ..AgentTurn::default()
+            });
+        }
+        Ok(Some(turns))
+    }
+
+    pub(crate) fn complete_turn(
+        &mut self,
+        request: &AdmittedChat,
+        response_id: &[u8],
+        target: ServeTarget<'_>,
+        sink: &mut ServeSink<'_>,
+        turn: &mut AgentTurn,
+    ) -> Result<Option<Json>> {
+        require(self.can_slice(request), "unsupported agent generation")?;
+        let now = Instant::now();
+        let start = if let Some(batch_start) = turn.batch_start {
+            batch_start
+        } else if turn.yields == 0 {
+            *turn.first_start.get_or_insert(now)
+        } else {
+            turn.first_start.unwrap_or(now)
+        };
+        if turn.batch_start.is_none() {
+            self.last_req_telemetry = None;
+        }
+        self.phase_stamps = PhaseStamps {
+            request_start: Some(start),
+            ..PhaseStamps::default()
+        };
+        self.complete_admitted_inner(
+            start,
+            request,
+            ApiProtocol::ChatCompletions,
+            response_id,
+            target,
+            sink,
+            &mut None,
+            Some(turn),
         )
     }
 
@@ -909,7 +1135,8 @@ impl ServeSession {
         target: ServeTarget<'_>,
         sink: &mut ServeSink<'_>,
         named_chunk: &mut Option<EventChunkSink<'_>>,
-    ) -> Result<Json> {
+        mut turn: Option<&mut AgentTurn>,
+    ) -> Result<Option<Json>> {
         crate::admission::validate_calibrated_sampling(&request.sampling, &self.mtp_ready)?;
         if !self.mtp && self.verify8_mode() {
             require(
@@ -922,13 +1149,23 @@ impl ServeSession {
         let compatible_sampling =
             self.sampling == policy && request.seed.is_none_or(|seed| seed == self.seed);
         type CachedReasoningPrompt<'a> = (&'a [(usize, Vec<u8>)], Option<Vec<u32>>);
-        let rendered = (self.codec.render)(&request.render)?;
-        let base_prompt = (self.codec.encode)(&rendered)?;
-        let mut prompt = base_prompt.clone();
+        let resume = turn.as_ref().is_some_and(|t| t.yields > 0);
+        let in_batch = turn
+            .as_ref()
+            .is_some_and(|t| t.batch.is_some() || t.batch_start.is_some());
+        let base_prompt = if resume || in_batch {
+            Vec::new()
+        } else {
+            (self.codec.encode)(&(self.codec.render)(&request.render)?)?
+        };
+        let mut prompt = match turn.as_deref_mut() {
+            Some(t) if resume || in_batch => std::mem::take(&mut t.tokens),
+            _ => base_prompt.clone(),
+        };
         let mut restored_reasoning: Option<Vec<(usize, Vec<u8>)>> = None;
         let mut restored_lane_idx: Option<usize> = None;
         let mut cached_by_turns: Vec<CachedReasoningPrompt<'_>> = Vec::new();
-        if self.reusable && !prompt.starts_with(&self.committed) {
+        if !resume && !in_batch && self.reusable && !prompt.starts_with(&self.committed) {
             let mut restored = None;
             if !self.saved_reasoning.is_empty() {
                 if let Some(filled) =
@@ -956,7 +1193,9 @@ impl ServeSession {
                 prompt = respelled;
             }
         }
-        if self.lane_parking
+        if !resume
+            && !in_batch
+            && self.lane_parking
             && (!self.reusable || !compatible_sampling || !prompt.starts_with(&self.committed))
             && !self.parked_reasoning.is_empty()
         {
@@ -1026,12 +1265,19 @@ impl ServeSession {
             match self.context_length {
                 8_192 => "request leaves no generation space in the 8K context",
                 32_768 => "request leaves no generation space in the 32K context",
+                262_144 | 524_288 | 1_048_576 => {
+                    "request leaves no generation space in the long context"
+                }
                 131_072 => "request leaves no generation space in the 128K context",
                 _ => "request leaves no generation space in the 64K context",
             },
         )?;
-        let maximum_tokens =
-            (request.maximum_tokens as usize).min(context_cap - prompt.len()) as u32;
+        let prompt_len = turn
+            .as_ref()
+            .filter(|_| resume)
+            .map_or(prompt.len(), |t| t.prompt_len);
+        require(prompt_len <= prompt.len(), "invalid agent prefix")?;
+        let maximum_tokens = (request.maximum_tokens as usize).min(context_cap - prompt_len) as u32;
         for &id in &prompt {
             require(
                 id < self.codec.admission.vocabulary,
@@ -1042,7 +1288,12 @@ impl ServeSession {
             .duration_since(UNIX_EPOCH)
             .map_err(AdmissionError::Clock)?
             .as_secs();
-        let append = self.reusable
+        let repeat_batch = turn.as_ref().is_some_and(|t| t.batch.is_some())
+            && self.mtp_previous.find("agent_batch")?.is_some()
+            && prompt == self.committed;
+        let append = !resume
+            && (!in_batch || repeat_batch)
+            && self.reusable
             && compatible_sampling
             && prompt.len() >= self.committed.len()
             && prompt.starts_with(&self.committed);
@@ -1056,7 +1307,9 @@ impl ServeSession {
                 common += 1;
             }
         }
-        let seed = if append {
+        let seed = if let Some(t) = turn.as_ref().filter(|_| resume) {
+            t.seed
+        } else if append {
             self.seed
         } else if let Some(seed) = request.seed {
             seed
@@ -1092,6 +1345,7 @@ impl ServeSession {
                 )
             });
         let mut completion = Completion {
+            plain_start: turn.is_some() && !resume && !in_batch && self.can_slice(request),
             request_start,
             maximum_tokens,
             request,
@@ -1125,7 +1379,7 @@ impl ServeSession {
             restored_lane_idx,
             counters: Counters::default(),
         };
-        let result = completion.run(self, target, sink, named_chunk);
+        let result = completion.run(self, target, sink, named_chunk, turn.as_deref_mut());
         if result.is_ok() && self.mtp && completion.counters.input_batches > 0 {
             self.last_req_telemetry = Some(RequestCheckpointTelemetry {
                 ssd_restored: completion.counters.ssd_restored,
@@ -1135,8 +1389,21 @@ impl ServeSession {
             });
         }
         if self.phase_stamps_enabled {
-            self.phase_stamps.output_packets = completion.counters.output_batches;
-            self.phase_stamps.max_packet_tokens = completion.counters.output_width as u64;
+            let (prior_packets, prior_max_pkt, prior_first_pkt) = match turn.as_ref() {
+                Some(t) if t.yields > 0 && matches!(result, Ok(Some(_))) => (
+                    t.accumulated_output_packets,
+                    t.accumulated_max_packet_tokens,
+                    t.first_packet,
+                ),
+                _ => (0, 0, None),
+            };
+            if let Some((done_at, pkt_tokens)) = prior_first_pkt {
+                self.phase_stamps.first_packet_done = Some(done_at);
+                self.phase_stamps.first_packet_tokens = pkt_tokens;
+            }
+            self.phase_stamps.output_packets = prior_packets + completion.counters.output_batches;
+            self.phase_stamps.max_packet_tokens =
+                prior_max_pkt.max(completion.counters.output_width as u64);
             self.phase_stamps.completion_tokens = completion.generated.len() as u64;
             self.phase_stamps.reasoning_tokens = completion.reasoning_tokens;
         }
@@ -1212,8 +1479,67 @@ impl StreamCursor {
     }
 }
 
+/// Reason a batched wave failed on the worker before individual response delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaveFailure {
+    HostMemoryPressure,
+    GenerationFailed,
+}
+
+/// Only the generation thread owns these IDs. A peer cannot provide a
+/// continuation, a cached token count or a worker checkpoint identifier.
+#[derive(Default)]
+pub(crate) struct AgentTurn {
+    tokens: Vec<u32>,
+    prompt_len: usize,
+    cached: usize,
+    seed: u64,
+    pub(crate) yields: u32,
+    batch: Option<Json>,
+    generated: Vec<u32>,
+    // Whole-batch start, including suffix prefill. Never count only
+    // response serialisation time as generation throughput.
+    pub(crate) batch_start: Option<Instant>,
+    // Initial start captured on `yields == 0` so cooperative 32-token yields
+    // report true end-to-end request prefill and generation elapsed time.
+    pub(crate) first_start: Option<Instant>,
+    first_prefill_start: Option<Instant>,
+    first_generation_start: Option<Instant>,
+    first_packet: Option<(Instant, u64)>,
+    accumulated_output_packets: u64,
+    accumulated_max_packet_tokens: u64,
+    pub(crate) wave_failure: Option<WaveFailure>,
+    pub(crate) wave_telemetry_emitted: Option<Arc<AtomicBool>>,
+}
+
+impl fmt::Debug for AgentTurn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentTurn")
+            .field("token_count", &self.tokens.len())
+            .field("yields", &self.yields)
+            .finish_non_exhaustive()
+    }
+}
+
+const AGENT_QUANTUM: usize = 32;
+
+fn shared_boundary(prompts: &[Vec<u32>]) -> Option<usize> {
+    let first = prompts.first()?;
+    let mut n = first.len().checked_sub(1)?;
+    for ids in &prompts[1..] {
+        n = first[..n]
+            .iter()
+            .zip(ids)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(ids.len().checked_sub(1)?);
+    }
+    (n >= 4096 && prompts.iter().all(|ids| ids.len() - n <= 128)).then_some(n)
+}
+
 /// The per-request state the C++ lambdas capture by reference.
 struct Completion<'r> {
+    plain_start: bool,
     request_start: std::time::Instant,
     maximum_tokens: u32,
     request: &'r AdmittedChat,
@@ -1780,7 +2106,7 @@ impl Completion<'_> {
             for id in inputs {
                 session.committed.push(id.unsigned_integer()? as u32);
             }
-        } else {
+        } else if job.find("agent_batch")?.is_none() {
             let outputs = field(&done, "generated_ids")?.array()?;
             self.counters.output_batches += 1;
             self.counters.output_width = self.counters.output_width.max(outputs.len());
@@ -2152,6 +2478,22 @@ impl Completion<'_> {
                         phase_budget as u64,
                     )?;
                     job.push((b"mtp_generation".to_vec(), gen_obj));
+                    if self.plain_start
+                        && self.generated.is_empty()
+                        && session.codec.control_ids.len() == 4
+                        && session
+                            .mtp_ready
+                            .find("agent_plain_start_v1")?
+                            .is_some_and(|value| value.boolean().is_ok_and(|b| b))
+                    {
+                        let ids = session
+                            .codec
+                            .control_ids
+                            .iter()
+                            .map(|&id| Json::integer(u64::from(id)))
+                            .collect();
+                        job.push((b"plain_start_frames".to_vec(), Json::Array(ids)));
+                    }
                 }
                 let done = self.run_mtp(session, target, sink, Json::Object(job))?;
                 let outputs = field(&done, "generated_ids")?.array()?;
@@ -2460,91 +2802,17 @@ impl Completion<'_> {
     }
 
     /// The C++ `try` block of `complete`.
-    fn run(
+    fn prefill(
         &mut self,
         session: &mut ServeSession,
-        mut target: ServeTarget<'_>,
+        target: &mut ServeTarget<'_>,
         sink: &mut ServeSink<'_>,
-        named_chunk: &mut Option<EventChunkSink<'_>>,
-    ) -> Result<Json> {
-        let target = &mut target;
+        batch: Option<&Json>,
+    ) -> Result<(usize, Option<Json>)> {
+        self.state_touched = true;
+        let mut result = None;
         let request = self.request;
         let prompt = self.prompt;
-        cancelled(sink)?;
-        if let Some(trace) = sink.prefix_trace.as_mut() {
-            let ids = Json::Array(
-                prompt
-                    .iter()
-                    .map(|&id| Json::integer(u64::from(id)))
-                    .collect(),
-            );
-            let prior = Json::Array(
-                session
-                    .committed
-                    .iter()
-                    .map(|&id| Json::integer(u64::from(id)))
-                    .collect(),
-            );
-            let event = Json::new_object([
-                ("event", Json::from("prompt_prefix")),
-                ("schema", Json::integer(1)),
-                ("response_id", Json::from(self.response_id)),
-                ("prompt_ids", ids),
-                ("prior_committed_ids", prior),
-                (
-                    "prior_committed_tokens",
-                    Json::integer(session.committed.len() as u64),
-                ),
-                ("common_prefix", Json::integer(self.common as u64)),
-                ("reusable", Json::Bool(session.reusable)),
-                ("append", Json::Bool(self.append)),
-                (
-                    "sampling_matches",
-                    Json::Bool(session.sampling == self.policy),
-                ),
-                (
-                    "seed_matches",
-                    Json::Bool(self.request.seed.is_none_or(|s| s == session.seed)),
-                ),
-                ("prompt_tokens", Json::integer(prompt.len() as u64)),
-                ("cached_tokens", Json::integer(self.cached_prefix as u64)),
-                (
-                    "new_tokens",
-                    Json::integer((prompt.len() - self.cached_prefix) as u64),
-                ),
-            ]);
-            trace(&event)?;
-        }
-        if request.stream {
-            match self.protocol {
-                ApiProtocol::ChatCompletions => {
-                    self.emit_chat_chunk(
-                        session,
-                        sink,
-                        named_chunk,
-                        Json::new_object([("role", Json::from("assistant"))]),
-                        Json::Null,
-                    )?;
-                }
-                ApiProtocol::AnthropicMessages => {
-                    require(named_chunk.is_some(), "missing streaming sink")?;
-                    cancelled(sink)?;
-                }
-                ApiProtocol::OpenAiResponses => {
-                    let Some(emitter) = self.responses_stream.as_mut() else {
-                        return Err(AdmissionError::Refused("missing streaming sink").into());
-                    };
-                    emitter.ensure_started(&mut |ev, val| {
-                        Self::send_named_event(sink, named_chunk, ev, val)
-                    })?;
-                }
-            }
-        }
-        self.state_touched = true;
-        let prefill_start = std::time::Instant::now();
-        if session.phase_stamps_enabled {
-            session.phase_stamps.prefill_start = Some(prefill_start);
-        }
         self.position = if self.append {
             session.committed.len()
         } else {
@@ -2604,6 +2872,16 @@ impl Completion<'_> {
             session.reusable = false;
         }
         let input_start = self.position;
+        if let Some(plan) = batch.filter(|_| self.append && self.position == prompt.len()) {
+            let request = Json::new_object([
+                ("tokens", Json::Array(Vec::new())),
+                ("generate", Json::integer(0)),
+                ("reset", Json::Bool(false)),
+                ("agent_batch", plan.clone()),
+            ]);
+            let done = self.run_mtp(session, target, sink, request)?;
+            result = Some(field(&done, "agent_batch")?.clone());
+        }
         if session.mtp {
             while self.position < prompt.len() {
                 cancelled(sink)?;
@@ -2628,6 +2906,21 @@ impl Completion<'_> {
                     job.push((b"sampling".to_vec(), request.sampling.clone()));
                     job.push((b"seed".to_vec(), Json::integer(self.seed)));
                 }
+                if session.transient_verifier(request)? {
+                    job.push((b"transient_verifier".to_vec(), Json::Bool(true)));
+                } else if fresh
+                    && batch.is_none()
+                    && session.can_retry_prompt(number(
+                        field(&request.sampling, "temperature")?,
+                        0.0,
+                        100.0,
+                    )?)?
+                {
+                    job.push((
+                        b"retry_prompt".to_vec(),
+                        Json::Bool(request.thinking && request.thinking_budget.is_some()),
+                    ));
+                }
                 if fresh && session.lane_parking && request.seed.is_none() {
                     job.push((b"lane_inherit_seed".to_vec(), Json::Bool(true)));
                 }
@@ -2646,11 +2939,18 @@ impl Completion<'_> {
                     ));
                 }
                 let packet_end = self.position + n;
-                self.run_mtp(session, target, sink, Json::Object(job))?;
+                let final_batch = batch.filter(|_| packet_end == prompt.len());
+                if let Some(plan) = final_batch {
+                    job.push((b"agent_batch".to_vec(), plan.clone()));
+                }
+                let done = self.run_mtp(session, target, sink, Json::Object(job))?;
+                if final_batch.is_some() {
+                    result = Some(field(&done, "agent_batch")?.clone());
+                }
                 if lane_prompt && self.position > packet_end {
                     // The worker restored a parked conversation past this packet; its tokens are this prompt's prefix.
                     require(
-                        self.position < prompt.len() && session.committed.len() == packet_end,
+                        self.position <= prompt.len() && session.committed.len() == packet_end,
                         "parked-lane restore exceeds the prompt",
                     )?;
                     session
@@ -2740,6 +3040,137 @@ impl Completion<'_> {
             "restored input accounting exceeds uncached prompt",
         )?;
         cached_prefix += self.counters.restored_input_tokens as usize;
+        Ok((cached_prefix, result))
+    }
+
+    fn run(
+        &mut self,
+        session: &mut ServeSession,
+        mut target: ServeTarget<'_>,
+        sink: &mut ServeSink<'_>,
+        named_chunk: &mut Option<EventChunkSink<'_>>,
+        mut turn: Option<&mut AgentTurn>,
+    ) -> Result<Option<Json>> {
+        let target = &mut target;
+        let request = self.request;
+        let prompt = self.prompt;
+        cancelled(sink)?;
+        if let Some(trace) = sink.prefix_trace.as_mut() {
+            let ids = Json::Array(
+                prompt
+                    .iter()
+                    .map(|&id| Json::integer(u64::from(id)))
+                    .collect(),
+            );
+            let prior = Json::Array(
+                session
+                    .committed
+                    .iter()
+                    .map(|&id| Json::integer(u64::from(id)))
+                    .collect(),
+            );
+            let event = Json::new_object([
+                ("event", Json::from("prompt_prefix")),
+                ("schema", Json::integer(1)),
+                ("response_id", Json::from(self.response_id)),
+                ("prompt_ids", ids),
+                ("prior_committed_ids", prior),
+                (
+                    "prior_committed_tokens",
+                    Json::integer(session.committed.len() as u64),
+                ),
+                ("common_prefix", Json::integer(self.common as u64)),
+                ("reusable", Json::Bool(session.reusable)),
+                ("append", Json::Bool(self.append)),
+                (
+                    "sampling_matches",
+                    Json::Bool(session.sampling == self.policy),
+                ),
+                (
+                    "seed_matches",
+                    Json::Bool(self.request.seed.is_none_or(|s| s == session.seed)),
+                ),
+                ("prompt_tokens", Json::integer(prompt.len() as u64)),
+                ("cached_tokens", Json::integer(self.cached_prefix as u64)),
+                (
+                    "new_tokens",
+                    Json::integer((prompt.len() - self.cached_prefix) as u64),
+                ),
+            ]);
+            trace(&event)?;
+        }
+        if request.stream {
+            match self.protocol {
+                ApiProtocol::ChatCompletions => {
+                    self.emit_chat_chunk(
+                        session,
+                        sink,
+                        named_chunk,
+                        Json::new_object([("role", Json::from("assistant"))]),
+                        Json::Null,
+                    )?;
+                }
+                ApiProtocol::AnthropicMessages => {
+                    require(named_chunk.is_some(), "missing streaming sink")?;
+                    cancelled(sink)?;
+                }
+                ApiProtocol::OpenAiResponses => {
+                    let Some(emitter) = self.responses_stream.as_mut() else {
+                        return Err(AdmissionError::Refused("missing streaming sink").into());
+                    };
+                    emitter.ensure_started(&mut |ev, val| {
+                        Self::send_named_event(sink, named_chunk, ev, val)
+                    })?;
+                }
+            }
+        }
+        let completed = turn.as_ref().and_then(|t| t.batch_start);
+        let resume_yield = turn
+            .as_ref()
+            .is_some_and(|t| t.yields > 0 && completed.is_none());
+        let now_prefill = Instant::now();
+        let prefill_start = if let Some(batch_start) = completed {
+            batch_start
+        } else if resume_yield {
+            turn.as_ref()
+                .and_then(|t| t.first_prefill_start)
+                .unwrap_or(now_prefill)
+        } else {
+            now_prefill
+        };
+        if let Some(t) = turn.as_deref_mut()
+            && t.yields == 0
+            && completed.is_none()
+        {
+            t.first_prefill_start.get_or_insert(prefill_start);
+        }
+        if session.phase_stamps_enabled {
+            session.phase_stamps.prefill_start = Some(prefill_start);
+        }
+        let mut cached_prefix = if let Some(t) = turn.as_ref().filter(|_| completed.is_some()) {
+            t.cached
+        } else {
+            let batch = turn.as_ref().and_then(|t| t.batch.as_ref());
+            let (cached, replies) = self.prefill(session, target, sink, batch)?;
+            if batch.is_some() {
+                // The native stack is still exactly at the common prompt.
+                // No output, PLE history or recurrent state became live.
+                require(
+                    session.committed == prompt,
+                    "batched prompt identity changed",
+                )?;
+                session.sampling = self.policy.to_vec();
+                session.seed = self.seed;
+                session.saved_reasoning.clear();
+                session.reusable = true;
+                let reply = replies.ok_or(AdmissionError::Refused("missing batch results"))?;
+                return Ok(Some(Json::new_object([
+                    ("cached", Json::integer(cached as u64)),
+                    ("result", reply),
+                ])));
+            }
+            cached
+        };
         self.effective_cached_prefix = cached_prefix;
         if request.stream && self.protocol == ApiProtocol::AnthropicMessages {
             let Some(emitter) = self.anthropic_stream.as_mut() else {
@@ -2750,14 +3181,83 @@ impl Completion<'_> {
             })?;
         }
         let admission = session.codec.admission;
-        let generation_start = std::time::Instant::now();
+        let now_gen = Instant::now();
+        let generation_start = if let Some(batch_start) = completed {
+            batch_start
+        } else if resume_yield {
+            turn.as_ref()
+                .and_then(|t| t.first_generation_start)
+                .unwrap_or(now_gen)
+        } else {
+            now_gen
+        };
+        if let Some(t) = turn.as_deref_mut()
+            && t.yields == 0
+            && completed.is_none()
+        {
+            t.first_generation_start.get_or_insert(generation_start);
+        }
         if session.phase_stamps_enabled {
             session.phase_stamps.generation_start = Some(generation_start);
         }
         let mut stopped = false;
         let mut forced_thinking_close_index = None;
         let max_total = self.maximum_tokens as usize;
-        if let Some(budget) = request.thinking_budget
+        let mut original_prompt_len = prompt.len();
+        if let Some(t) = turn.as_ref().filter(|_| completed.is_some()) {
+            require(
+                !t.generated.is_empty() && t.generated.len() <= max_total,
+                "agent reply length",
+            )?;
+            for (idx, &id) in t.generated.iter().enumerate() {
+                require(
+                    id < admission.vocabulary && id != admission.im_start && !stopped,
+                    "unexpected batched role or terminal",
+                )?;
+                stopped = admission.is_stop(id);
+                self.generated.push(id);
+                self.feed(session, sink, named_chunk, id, false)?;
+                if self.check_early_halt(session, &mut stopped, idx, t.generated.len()) {
+                    break;
+                }
+            }
+        } else if let Some(t) = turn {
+            if t.yields == 0 {
+                t.prompt_len = prompt.len();
+                t.cached = cached_prefix;
+                t.seed = self.seed;
+            }
+            original_prompt_len = t.prompt_len;
+            cached_prefix = t.cached;
+            // Feed the original IDs to the parser only. The native input
+            // path already restored them or replayed them on a cache miss.
+            for &id in &prompt[t.prompt_len..] {
+                self.generated.push(id);
+                self.feed(session, sink, named_chunk, id, false)?;
+            }
+            let limit = max_total.min(self.generated.len() + AGENT_QUANTUM);
+            self.run_generation_phase(session, target, sink, named_chunk, limit, &mut stopped)?;
+            if !stopped && !self.early_halt && self.generated.len() < max_total {
+                require(
+                    self.generated.len() == limit && session.mtp_pending == 0,
+                    "unfinished agent generation",
+                )?;
+                if t.first_packet.is_none()
+                    && let Some(done_at) = session.phase_stamps.first_packet_done
+                {
+                    t.first_packet = Some((done_at, session.phase_stamps.first_packet_tokens));
+                }
+                t.accumulated_output_packets += self.counters.output_batches;
+                t.accumulated_max_packet_tokens = t
+                    .accumulated_max_packet_tokens
+                    .max(self.counters.output_width as u64);
+                t.tokens = prompt[..t.prompt_len].to_vec();
+                t.tokens.extend_from_slice(&self.generated);
+                t.yields += 1;
+                session.reusable = false;
+                return Ok(None);
+            }
+        } else if let Some(budget) = request.thinking_budget
             && request.thinking
             && (budget as usize) < max_total
         {
@@ -2992,7 +3492,7 @@ impl Completion<'_> {
             "length"
         };
         let generated = self.generated.len() as u64;
-        let prompt_tokens = prompt.len() as u64;
+        let prompt_tokens = original_prompt_len as u64;
         let matched_stop_bytes = self.matched_stop.as_ref().map(|(_, s)| s.as_slice());
 
         let chat_calls: Vec<Json> = if self.protocol == ApiProtocol::ChatCompletions {
@@ -3099,9 +3599,9 @@ impl Completion<'_> {
             }
         };
 
-        if self.must_invalidate_session {
+        if self.must_invalidate_session && completed.is_none() {
             session.invalidate();
-        } else {
+        } else if completed.is_none() {
             session.sampling = self.policy.to_vec();
             session.seed = self.seed;
             session.reusable = true;
@@ -3201,7 +3701,7 @@ impl Completion<'_> {
             trace(&trace_event)?;
         }
         if let Some(buffered) = protocol_buffered {
-            return Ok(buffered);
+            return Ok(Some(buffered));
         }
         let mut message = vec![
             (b"role".to_vec(), Json::from("assistant")),
@@ -3258,7 +3758,7 @@ impl Completion<'_> {
             }
         }
         let result = self.private_details(session, result)?;
-        Ok(Json::Object(result))
+        Ok(Some(Json::Object(result)))
     }
 
     /// `tokspur_private`: scheduling counters, never a performance claim.
@@ -4012,6 +4512,100 @@ mod tests {
     }
 
     #[test]
+    fn forks_only_an_exact_prefix_and_keeps_one_private_row() {
+        let a = vec![9; 4321];
+        let mut b = a.clone();
+        assert_eq!(shared_boundary(&[a.clone(), b.clone()]), Some(4320));
+        b[4193] = 6;
+        assert_eq!(shared_boundary(&[a.clone(), b.clone()]), Some(4193));
+        b[4192] = 8;
+        assert_eq!(shared_boundary(&[a.clone(), b]), None);
+        assert_eq!(shared_boundary(&[a, vec![9; 4096]]), None);
+        assert_eq!(shared_boundary(&[vec![], vec![]]), None);
+    }
+
+    #[test]
+    fn agent_debug_withholds_ids_and_seed() {
+        let agent = AgentTurn {
+            tokens: vec![42077, 1066],
+            generated: vec![70912],
+            batch: Some(Json::from("private suffix")),
+            seed: 54321,
+            ..AgentTurn::default()
+        };
+        assert_eq!(
+            format!("{agent:?}"),
+            "AgentTurn { token_count: 2, yields: 0, .. }"
+        );
+    }
+
+    #[test]
+    fn verifier_and_cooperative_admission_are_disjoint() {
+        let mut session = ServeSession::new(
+            parked_reasoning_codec(),
+            SessionOptions {
+                mtp_ready: parked_mtp_ready(),
+                qwen4: true,
+                lane_parking: true,
+                ..SessionOptions::default()
+            },
+        )
+        .unwrap();
+        let req = tokspur_json::parse_json(
+            br#"{
+            "model":"tokspur","temperature":0,"max_tokens":96,
+            "messages":[{"role":"user","content":"check"}],
+            "enable_thinking":false,"thinking_budget":0,"parallel_tool_calls":false,
+            "tool_choice":{"type":"function","function":{"name":"verify_claims"}},
+            "tools":[{"type":"function","function":{"name":"verify_claims",
+                "parameters":{"type":"object","properties":{}}}}]
+        }"#,
+        )
+        .unwrap();
+        let mut admitted = admit_chat_for_model(
+            &req,
+            b"tokspur",
+            ToolEnumValidation::Strict,
+            ToolArgValidation::Strict,
+            65_536,
+            true,
+        )
+        .unwrap();
+        assert!(!session.transient_verifier(&admitted).unwrap());
+        if let Json::Object(fields) = &mut session.mtp_ready {
+            fields.push((b"transient_verifier_v1".to_vec(), Json::Bool(true)));
+        }
+        assert!(session.transient_verifier(&admitted).unwrap());
+        session.qwen4 = false;
+        assert!(!session.transient_verifier(&admitted).unwrap());
+        if let Json::Object(fields) = &mut session.mtp_ready {
+            fields
+                .iter_mut()
+                .find(|(k, _)| k == b"native_mtp_depth")
+                .unwrap()
+                .1 = Json::integer(7);
+        }
+        assert!(session.transient_verifier(&admitted).unwrap());
+        assert!(!session.can_slice(&admitted));
+        admitted.tool_choice = b"repair_claims".to_vec();
+        assert!(!session.transient_verifier(&admitted).unwrap());
+        admitted.names.clear();
+        admitted.named_tool_choice = false;
+        assert!(!session.can_slice(&admitted));
+        if let Json::Object(fields) = &mut session.mtp_ready {
+            fields.push((b"resident_rows_v1".to_vec(), Json::Bool(true)));
+        }
+        assert!(session.can_slice(&admitted));
+        session.qwen4 = true;
+        assert!(session.can_slice(&admitted));
+        admitted.stream = true;
+        assert!(!session.can_slice(&admitted));
+        admitted.stream = false;
+        admitted.thinking = true;
+        assert!(!session.can_slice(&admitted));
+    }
+
+    #[test]
     fn parked_lane_with_enable_thinking_false_parks_and_matches_respelled_prefix() {
         let mut session = ServeSession::new(
             parked_reasoning_codec(),
@@ -4239,6 +4833,46 @@ mod tests {
         assert_eq!(render_calls.load(Ordering::Relaxed), 2);
         assert_eq!(encode_calls.load(Ordering::Relaxed), 2);
         assert!(trace_ids(&trace).contains(&MERGED));
+    }
+
+    #[test]
+    fn prompt_retry_requires_capability_and_sampling_consent() {
+        let mut session = ServeSession::new(
+            parked_reasoning_codec(),
+            SessionOptions {
+                mtp_ready: parked_mtp_ready(),
+                lane_parking: true,
+                ..SessionOptions::default()
+            },
+        )
+        .unwrap();
+        session.qwen4 = true;
+        assert!(!session.can_retry_prompt(0.0).unwrap());
+        let Json::Object(fields) = &mut session.mtp_ready else {
+            unreachable!()
+        };
+        fields.push((b"prompt_retry_v1".to_vec(), Json::Bool(true)));
+        assert!(session.can_retry_prompt(0.0).unwrap());
+        assert!(!session.can_retry_prompt(0.65).unwrap());
+        session.sampled_prompt_retry = true;
+        assert!(session.can_retry_prompt(0.65).unwrap());
+        session.qwen4 = false;
+        assert!(!session.can_retry_prompt(0.0).unwrap());
+        let Json::Object(fields) = &mut session.mtp_ready else {
+            unreachable!()
+        };
+        fields
+            .iter_mut()
+            .find(|(key, _)| key == b"native_mtp_depth")
+            .unwrap()
+            .1 = Json::integer(7);
+        assert!(session.can_retry_prompt(0.0).unwrap());
+        assert!(!session.can_retry_prompt(0.65).unwrap());
+        session.lane_parking = false;
+        assert!(!session.can_retry_prompt(0.0).unwrap());
+        session.qwen4 = true;
+        session.lane_parking = false;
+        assert!(!session.can_retry_prompt(0.0).unwrap());
     }
 
     #[test]
@@ -4637,8 +5271,8 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn context_geometries_admit_8k_32k_64k_128k_and_emit_exact_overflow_refusals() {
-        for unsupported in [0, 4_096, 16_384, 100_000, 262_144] {
+    fn context_geometries_admit_supported_lengths_and_emit_exact_overflow_refusals() {
+        for unsupported in [0, 4_096, 16_384, 100_000, 262_145, 1_048_577] {
             let err = ServeSession::new(
                 parked_reasoning_codec(),
                 SessionOptions {
@@ -4667,6 +5301,18 @@ mod tests {
             (
                 131_072,
                 "request leaves no generation space in the 128K context",
+            ),
+            (
+                262_144,
+                "request leaves no generation space in the long context",
+            ),
+            (
+                524_288,
+                "request leaves no generation space in the long context",
+            ),
+            (
+                1_048_576,
+                "request leaves no generation space in the long context",
             ),
         ] {
             let mut session = ServeSession::new(
@@ -4703,5 +5349,412 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), expected_msg);
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn cooperative_yield_and_batched_wave_preserve_phase_stamps_and_request_telemetry() {
+        let mut ready = parked_mtp_ready();
+        if let Json::Object(fields) = &mut ready {
+            fields.push((b"resident_rows_v1".to_vec(), Json::Bool(true)));
+            fields.push((b"agent_batch_v2".to_vec(), Json::Bool(true)));
+        }
+        let ready_template = ready.clone();
+        let mut text = parked_reasoning_codec();
+        text.control_ids = vec![280, 281, 282, 283];
+
+        let mut session = ServeSession::new(
+            text,
+            SessionOptions {
+                mtp_ready: ready,
+                qwen4: true,
+                lane_parking: true,
+                ..SessionOptions::default()
+            },
+        )
+        .unwrap();
+        session.set_phase_stamps(true);
+
+        // Part 1: Cooperative 32-token yield preserves quantum-0 start/prefill/first-packet stamps and cumulative packets.
+        let req_json = tokspur_json::parse_json(
+            br#"{"model":"tokspur","temperature":0,"seed":7,"max_tokens":40,"enable_thinking":false,"messages":[{"role":"user","content":"hello"}]}"#,
+        )
+        .unwrap();
+        let admitted = admit_chat_for_model(
+            &req_json,
+            b"tokspur",
+            ToolEnumValidation::Strict,
+            ToolArgValidation::Strict,
+            65_536,
+            true,
+        )
+        .unwrap();
+        let mut turn = AgentTurn::default();
+        let gen_id = std::cell::Cell::new(0u64);
+        let committed = std::cell::Cell::new(0u64);
+        let prime_calls = std::cell::Cell::new(0u64);
+
+        let make_done = |extra: Vec<(&str, Json)>| -> Json {
+            let mut base = ready_template.object().unwrap().clone();
+            for (k, v) in extra {
+                base.retain(|(ek, _)| ek != k.as_bytes());
+                base.push((k.as_bytes().to_vec(), v));
+            }
+            Json::Object(base)
+        };
+
+        let base_sampling = admitted.sampling.clone();
+        let make_target = |stop_second_quantum: bool| {
+            let gen_id = &gen_id;
+            let committed = &committed;
+            let prime_calls = &prime_calls;
+            let make_done = &make_done;
+            let base_sampling = &base_sampling;
+            move |job: &Json, event: TokenCallback<'_>| -> Result<Json> {
+                let generate = field(job, "generate")?.unsigned_integer()?;
+                let reset = field(job, "reset")?.boolean()?;
+                let tokens = field(job, "tokens")?.array()?;
+                if reset {
+                    committed.set(0);
+                }
+                let mk_sampling = |prefix: u64| -> Json {
+                    let mut s = base_sampling.object().unwrap().clone();
+                    s.push((b"valid".to_vec(), Json::Bool(true)));
+                    s.push((b"seed".to_vec(), Json::integer(7)));
+                    s.push((b"entropy_words".to_vec(), Json::integer(0)));
+                    s.push((b"entropy_prefix".to_vec(), Json::integer(prefix)));
+                    Json::Object(s)
+                };
+                let restored = if !tokens.is_empty() && tokens.len() >= 4000 {
+                    1024u64
+                } else {
+                    0u64
+                };
+                committed.set(committed.get() + tokens.len() as u64);
+                if !tokens.is_empty() {
+                    prime_calls.set(
+                        prime_calls.get() + (tokens.len() as u64).saturating_sub(u64::from(reset)),
+                    );
+                }
+                if let Some(batch) = job.find("agent_batch")? {
+                    let tails = field(batch, "suffixes")?.array()?;
+                    let prefill_rows: u64 =
+                        tails.iter().map(|t| t.array().unwrap().len() as u64).sum();
+                    let mut answers = Vec::with_capacity(tails.len());
+                    for (idx, _) in tails.iter().enumerate() {
+                        let ch = u64::from(b'a' + idx as u8) + 4;
+                        answers.push(Json::Array(vec![Json::integer(ch), Json::integer(1)]));
+                    }
+                    let decode_rows = tails.len() as u64;
+                    let batch_reply = Json::new_object([
+                        ("answers", Json::Array(answers)),
+                        ("prefill_rows", Json::integer(prefill_rows)),
+                        ("decode_rows", Json::integer(decode_rows)),
+                        ("submissions", Json::integer(2)),
+                        ("dispatches", Json::integer(128)),
+                        ("frame_reselections", Json::integer(0)),
+                    ]);
+                    return Ok(make_done(vec![
+                        ("event", Json::from("done")),
+                        ("status", Json::from("prefilled")),
+                        ("stop_id", Json::Null),
+                        ("committed_prefix", Json::integer(committed.get())),
+                        ("checkpoint_restored_tokens", Json::integer(restored)),
+                        (
+                            "replayed_input_tokens",
+                            Json::integer(tokens.len() as u64 - restored),
+                        ),
+                        ("generated_ids", Json::Array(Vec::new())),
+                        ("continuation_allowed", Json::Bool(true)),
+                        ("agent_batch", batch_reply),
+                        ("sampling", mk_sampling(committed.get())),
+                        ("native_mtp_priming_batch_submits", Json::integer(1)),
+                        ("native_mtp_prime_calls", Json::integer(prime_calls.get())),
+                        (
+                            "native_mtp_generation",
+                            Json::new_object([
+                                ("id", Json::integer(gen_id.get())),
+                                ("active", Json::Bool(false)),
+                                ("remaining", Json::integer(0)),
+                                ("pending", Json::Bool(false)),
+                            ]),
+                        ),
+                    ]));
+                }
+                if generate == 0 {
+                    let mut fields = vec![
+                        ("event", Json::from("done")),
+                        ("status", Json::from("prefilled")),
+                        ("stop_id", Json::Null),
+                        ("committed_prefix", Json::integer(committed.get())),
+                        ("checkpoint_restored_tokens", Json::integer(restored)),
+                        (
+                            "replayed_input_tokens",
+                            Json::integer(tokens.len() as u64 - restored),
+                        ),
+                        ("generated_ids", Json::Array(Vec::new())),
+                        ("continuation_allowed", Json::Bool(true)),
+                        ("sampling", mk_sampling(committed.get())),
+                        ("native_mtp_priming_batch_submits", Json::integer(1)),
+                        ("native_mtp_prime_calls", Json::integer(prime_calls.get())),
+                        (
+                            "native_mtp_generation",
+                            Json::new_object([
+                                ("id", Json::integer(gen_id.get())),
+                                ("active", Json::Bool(false)),
+                                ("remaining", Json::integer(0)),
+                                ("pending", Json::Bool(false)),
+                            ]),
+                        ),
+                    ];
+                    if restored > 0 {
+                        fields.push(("checkpoint_ssd_restored", Json::Bool(true)));
+                        fields.push(("checkpoint_reuse", Json::from("ssd_restored")));
+                    }
+                    return Ok(make_done(fields));
+                }
+                let gen_scope = field(job, "mtp_generation")?;
+                if field(gen_scope, "begin")?.boolean()? {
+                    gen_id.set(gen_id.get() + 1);
+                }
+                let remaining_before = field(gen_scope, "remaining")?.unsigned_integer()?;
+                let mut emitted = Vec::new();
+                if stop_second_quantum {
+                    emitted.push(u64::from(b'Z') + 4);
+                    emitted.push(1);
+                } else {
+                    for _ in 0..generate {
+                        emitted.push(u64::from(b'x') + 4);
+                    }
+                }
+                for &tok in &emitted {
+                    committed.set(committed.get() + 1);
+                    prime_calls.set(prime_calls.get() + 1);
+                    let tok_ev = Json::new_object([
+                        ("event", Json::from("token")),
+                        ("id", Json::integer(tok)),
+                        ("entropy_words", Json::integer(0)),
+                        ("committed_prefix", Json::integer(committed.get())),
+                    ]);
+                    event(&tok_ev)?;
+                }
+                let stopped = stop_second_quantum;
+                let rem_after = if stopped {
+                    0
+                } else {
+                    remaining_before.saturating_sub(emitted.len() as u64)
+                };
+                Ok(make_done(vec![
+                    ("event", Json::from("done")),
+                    (
+                        "status",
+                        Json::from(if stopped { "stopped" } else { "length" }),
+                    ),
+                    (
+                        "stop_id",
+                        if stopped {
+                            Json::integer(1)
+                        } else {
+                            Json::Null
+                        },
+                    ),
+                    ("committed_prefix", Json::integer(committed.get())),
+                    (
+                        "generated_ids",
+                        Json::Array(emitted.into_iter().map(Json::integer).collect()),
+                    ),
+                    ("continuation_allowed", Json::Bool(!stopped)),
+                    ("sampling", mk_sampling(committed.get())),
+                    ("native_mtp_priming_batch_submits", Json::integer(1)),
+                    ("native_mtp_prime_calls", Json::integer(prime_calls.get())),
+                    (
+                        "native_mtp_generation",
+                        Json::new_object([
+                            ("id", Json::integer(gen_id.get())),
+                            ("active", Json::Bool(rem_after > 0)),
+                            ("remaining", Json::integer(rem_after)),
+                            ("pending", Json::Bool(false)),
+                        ]),
+                    ),
+                ]))
+            }
+        };
+
+        {
+            let mut target = make_target(false);
+            let mut cancelled = || false;
+            let mut seed = || 7u64;
+            let mut sink = ServeSink {
+                chunk: None,
+                cancelled: &mut cancelled,
+                new_seed: &mut seed,
+                prefix_trace: None,
+            };
+            let q0 = session
+                .complete_turn(&admitted, b"coop-1", &mut target, &mut sink, &mut turn)
+                .unwrap();
+            assert!(q0.is_none(), "expected 32-token quantum yield");
+        }
+        assert_eq!(turn.yields, 1);
+        let q0_start = turn.first_start.unwrap();
+        let q0_prefill = turn.first_prefill_start.unwrap();
+        let q0_gen = turn.first_generation_start.unwrap();
+        let (q0_first_pkt, q0_first_pkt_toks) = turn.first_packet.unwrap();
+        assert!(turn.accumulated_output_packets >= 4);
+
+        std::thread::sleep(std::time::Duration::from_millis(12));
+
+        let final_reply = {
+            let mut target = make_target(true);
+            let mut cancelled = || false;
+            let mut seed = || 7u64;
+            let mut sink = ServeSink {
+                chunk: None,
+                cancelled: &mut cancelled,
+                new_seed: &mut seed,
+                prefix_trace: None,
+            };
+            session
+                .complete_turn(&admitted, b"coop-1", &mut target, &mut sink, &mut turn)
+                .unwrap()
+                .expect("expected final completion on second quantum")
+        };
+        assert_eq!(turn.first_start, Some(q0_start));
+        let stamps = session.phase_stamps();
+        assert_eq!(stamps.request_start, Some(q0_start));
+        assert_eq!(stamps.prefill_start, Some(q0_prefill));
+        assert_eq!(stamps.generation_start, Some(q0_gen));
+        assert_eq!(stamps.first_packet_done, Some(q0_first_pkt));
+        assert_eq!(stamps.first_packet_tokens, q0_first_pkt_toks);
+        assert!(
+            stamps.output_packets > turn.accumulated_output_packets,
+            "cumulative output_packets must include both quanta"
+        );
+        assert!(
+            stamps
+                .generation_end
+                .unwrap()
+                .saturating_duration_since(q0_start)
+                >= std::time::Duration::from_millis(10)
+        );
+        let msg_content = field(
+            field(
+                &field(&final_reply, "choices").unwrap().array().unwrap()[0],
+                "message",
+            )
+            .unwrap(),
+            "content",
+        )
+        .unwrap()
+        .string()
+        .unwrap();
+        assert_eq!(msg_content.len(), 33);
+
+        // Part 2: Multi-packet `batch_turns` preserves `last_req_telemetry` across peer `complete_turn` calls.
+        let shared = "P".repeat(4250);
+        let mk_peer = |suffix: &str| -> AdmittedChat {
+            let raw = Json::new_object([
+                ("model", Json::from("tokspur")),
+                ("temperature", Json::integer(0)),
+                ("seed", Json::integer(7)),
+                ("max_tokens", Json::integer(64)),
+                ("enable_thinking", Json::Bool(false)),
+                (
+                    "messages",
+                    Json::Array(vec![Json::new_object([
+                        ("role", Json::from("user")),
+                        ("content", Json::from(format!("{shared}{suffix}").as_str())),
+                    ])]),
+                ),
+            ]);
+            admit_chat_for_model(
+                &raw,
+                b"tokspur",
+                ToolEnumValidation::Strict,
+                ToolArgValidation::Strict,
+                65_536,
+                true,
+            )
+            .unwrap()
+        };
+        let peer_a = mk_peer("A");
+        let peer_b = mk_peer("B");
+        let mut turns = {
+            let mut target = make_target(false);
+            let mut cancelled = || false;
+            let mut seed = || 7u64;
+            let mut sink = ServeSink {
+                chunk: None,
+                cancelled: &mut cancelled,
+                new_seed: &mut seed,
+                prefix_trace: None,
+            };
+            session
+                .batch_turns(&[&peer_a, &peer_b], &mut target, &mut sink)
+                .unwrap()
+                .expect("expected batched wave")
+        };
+        assert_eq!(turns.len(), 2);
+        assert!(
+            Arc::ptr_eq(
+                turns[0].wave_telemetry_emitted.as_ref().unwrap(),
+                turns[1].wave_telemetry_emitted.as_ref().unwrap(),
+            ),
+            "wave peers must share one atomic telemetry emission guard"
+        );
+        // Simulate a multi-packet prefill SSD restore stashed during `batch_turns`.
+        session.last_req_telemetry = Some(RequestCheckpointTelemetry {
+            ssd_restored: true,
+            reuse: Some("ssd_restored"),
+            restored_tokens: 4096,
+            replayed_tokens: 154,
+        });
+        for (idx, (peer, mut peer_turn)) in [(&peer_a, turns.remove(0)), (&peer_b, turns.remove(0))]
+            .into_iter()
+            .enumerate()
+        {
+            let mut target = |_job: &Json, _event: TokenCallback<'_>| -> Result<Json> {
+                panic!("completed batch turn must not call target worker again")
+            };
+            let mut cancelled = || false;
+            let mut seed = || 7u64;
+            let mut sink = ServeSink {
+                chunk: None,
+                cancelled: &mut cancelled,
+                new_seed: &mut seed,
+                prefix_trace: None,
+            };
+            let out = session
+                .complete_turn(peer, b"wave", &mut target, &mut sink, &mut peer_turn)
+                .unwrap()
+                .unwrap();
+            let text_out = field(
+                field(
+                    &field(&out, "choices").unwrap().array().unwrap()[0],
+                    "message",
+                )
+                .unwrap(),
+                "content",
+            )
+            .unwrap()
+            .string()
+            .unwrap();
+            assert_eq!(text_out, &[b'a' + idx as u8]);
+        }
+        // `complete_turn` for batched wave peers MUST NOT wipe `last_req_telemetry` before telemetry emission!
+        let done_event = tokspur_json::parse_json(
+            br#"{"event":"done","checkpoint_reuse":"off","checkpoint_ssd_restored":false,"checkpoint_restored_tokens":0,"replayed_input_tokens":0}"#,
+        )
+        .unwrap();
+        let enriched = session.apply_request_telemetry(&done_event);
+        assert_eq!(
+            field(&enriched, "checkpoint_restored_tokens")
+                .unwrap()
+                .unsigned_integer()
+                .unwrap(),
+            4096
+        );
+        session.clear_request_telemetry();
+        assert_eq!(session.apply_request_telemetry(&done_event), done_event);
     }
 }

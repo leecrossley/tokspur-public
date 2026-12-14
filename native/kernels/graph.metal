@@ -1,6 +1,30 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// One SIMD group scans a stripe of a greedy row. Compare the FP32 bits
+// as ordered unsigned integers to preserve subnormals and lowest-ID ties.
+// Zero ranks below every finite value and is only used for padding.
+kernel void graph_agent_argmax(device const uint* logits [[buffer(0)]],
+    device uint2* winners [[buffer(1)]], constant uint2& shape [[buffer(2)]],
+    device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint stripe = group.x * 4 + sg;
+    if (stripe >= shape.y) return;
+    uint rank = 0, id = UINT_MAX;
+    uint invalid = 0;
+    for (uint col = stripe * 32 + lane; col < shape.x; col += shape.y * 32) {
+        const uint bits = logits[group.y * shape.x + col];
+        const uint mag = bits & 0x7fffffffu;
+        invalid |= uint(mag >= 0x7f800000u);
+        const uint score = (bits >> 31) && mag ? ~bits : (mag | 0x80000000u);
+        if (score > rank) { rank = score; id = col; }
+    }
+    if (invalid) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+    const uint high = simd_max(rank);
+    const uint first = simd_min(rank == high ? id : UINT_MAX);
+    if (!lane) winners[group.y * shape.y + stripe] = uint2(high, first);
+}
+
 float sigmoid_value(float x) {
     if (x >= 0) return 1.0f / (1.0f + exp(-x));
     const float e = exp(x);
@@ -477,6 +501,13 @@ kernel void graph_rms_sigmoid_gate(device const float* input [[buffer(0)]],
         }
         checked_store(output, base + i, norm_val * sigmoid_value(g), error);
     }
+}
+
+kernel void graph_copy_words(device const uint* source [[buffer(0)]],
+                             device uint* destination [[buffer(1)]],
+                             constant uint& count [[buffer(2)]],
+                             uint i [[thread_position_in_grid]]) {
+    if (i < count) destination[i] = source[i];
 }
 
 kernel void graph_activate(device const float* input [[buffer(0)]],

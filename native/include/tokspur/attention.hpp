@@ -13,6 +13,10 @@ struct QsaWeights {
 // and all-layer publication remain the caller's responsibility, not this slice.
 struct QsaCache {
     GpuView keys, values, index_keys;
+    // Temporary BF16 append rows never enter a snapshot or an agent tail.
+    std::array<GpuView, 2> staging{};
+    [[nodiscard]] std::array<GpuView, 2> append(MetalGraph&, QsaShape, uint32_t base, uint32_t rows) const;
+    void publish(MetalGraph&, QsaShape, uint32_t base, uint32_t rows) const;
     [[nodiscard]] std::array<GpuView, 3> views() const;
 };
 struct QsaScratch {

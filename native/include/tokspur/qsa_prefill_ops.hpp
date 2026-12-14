@@ -26,9 +26,10 @@ inline constexpr std::array qsa_prefill_operations{QsaPrefillOp::bf16_project, Q
 // index_pool: N,D,base,raw_stride,pool_stride,pool_count,compression. Buffers: raw,accepted_sum,pools,candidate_sum.
 // index_scores: stripe_N,stripe_base,H,D,score_stride,query_stride,budget. Buffers: Q,BF16 pools,scores.
 // select_sort: stripe_N,stripe_base,score_stride,slot_stride,budget. Buffers: scores,sorted_scores,sorted_ids.
-// select_merge: stripe_N,stripe_base,slot_stride,budget,span. Buffers: in_scores,in_ids,out_scores,out_ids.
+// select_merge: stripe_N,stripe_base,slot_stride,budget,span,merge_top512. Buffers: in_scores,in_ids,out_scores,out_ids.
 // select_ids: stripe_N,stripe_base,input_slot_stride,output_id_stride,budget. Buffers: ranked_ids,canonical_ids.
-// attention_partial128: stripe_N,stripe_base,QH,KVH,D,compression,budget,query_stride,id_stride,max_tiles. Buffers: Q,K,V,ids,partials.
+// prep_kv: word 10 selects exact packed Flash-Next output rows (800 bytes per plane).
+// attention_partial128: stripe_N,stripe_base,QH,KVH,D,compression,budget,query_stride,id_stride,max_tiles,compact_kv. Buffers: Q,K,V,ids,partials.
 // attention_reduce: stripe_N,stripe_base,QH,D,compression,budget,max_tiles,output_stride. Buffers: partials,Y.
 using QsaPrefillParams = std::array<uint32_t, 16>;
 struct QsaPrefillDispatchSpec {

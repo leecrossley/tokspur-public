@@ -6,6 +6,7 @@
 #include "tokspur/sampling.hpp"
 #include "tokspur/speculative_controls.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <variant>
@@ -238,6 +239,18 @@ public:
     void prepare_chunked_prefill(GdnChunkMode mode, uint64_t budget_bytes, bool legacy_order = false);
     [[nodiscard]] bool chunked_prefill_enabled() const;
     [[nodiscard]] uint64_t chunked_prefill_bytes() const;
+    struct AgentResult {
+        std::vector<std::vector<uint32_t>> tokens;
+        uint64_t prefill_rows = 0, decode_rows = 0, submissions = 0, dispatches = 0;
+        uint64_t frame_reselections = 0;
+        uint64_t proposed = 0, accepted = 0, replays = 0, discarded_rows = 0;
+        double prefill_ms = 0, decode_ms = 0, gpu_ms = 0;
+    };
+    using AgentLookup = std::function<void(NgramHistory&, std::span<const uint32_t>, std::span<float>, std::span<float>)>;
+    // Read-only fork of the committed prompt. No branch is published to it.
+    AgentResult greedy_agents(std::span<const std::vector<uint32_t>> suffixes,
+        std::span<const uint32_t> stops, std::span<const uint32_t> frames, uint32_t limit, const AgentLookup& lookup,
+        bool speculate = false);
     // Bounded generated-data diagnostic only, including unpublished capacity bytes.
     [[nodiscard]] std::vector<std::byte> chunked_cache_snapshot() const;
 #endif
@@ -390,10 +403,16 @@ public:
     uint32_t restore_checkpoint(StackCheckpoint checkpoint);
     // Truncates in-place shared KV prefix to an ancestor position, invalidating descendants.
     void truncate_shared_kv(uint32_t prefix);
-    [[nodiscard]] uint64_t ssd_checkpoint_payload_bytes(uint32_t prefix) const;
+    // SSD always uses resident=0. A private RAM lane may exclude the
+    // immutable rows held by its current worker. The owner checks lineage.
+    [[nodiscard]] uint64_t ssd_checkpoint_payload_bytes(uint32_t prefix, uint32_t resident = 0) const;
     [[nodiscard]] uint64_t ssd_checkpoint_payload_bytes() const;
-    [[nodiscard]] bool read_ssd_checkpoint_span(uint64_t offset, std::span<std::byte> target) const;
-    [[nodiscard]] bool write_ssd_checkpoint_span(uint32_t target_prefix, uint64_t offset, std::span<const std::byte> source);
+    [[nodiscard]] bool read_ssd_checkpoint_span(uint64_t offset, std::span<std::byte> target, uint32_t resident = 0) const;
+    // Reconstitute a saved retry from its private bytes and still-sealed
+    // rows before another prefix takes over the allocation.
+    [[nodiscard]] bool materialize_resident_checkpoint(uint32_t prefix, uint32_t resident,
+        std::span<const std::byte> saved, std::span<std::byte> full) const;
+    [[nodiscard]] bool write_ssd_checkpoint_span(uint32_t target_prefix, uint64_t offset, std::span<const std::byte> source, uint32_t resident = 0);
     // Explicit, bounded development diagnostic, never full model checkpoint I/O.
     [[nodiscard]] std::vector<std::byte> accepted_snapshot() const;
 #ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH

@@ -1,13 +1,10 @@
 #pragma once
 
+#include "tokspur/context_length.hpp"
 #include "tokspur/gguf.hpp"
 #include "tokspur/json.hpp"
 
 namespace tokspur {
-
-[[nodiscard]] constexpr bool is_supported_context_length(uint32_t n) noexcept {
-    return n == 8192u || n == 32768u || n == 65536u || n == 131072u;
-}
 
 struct TensorRequirement {
     std::string name;

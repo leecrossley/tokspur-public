@@ -16,7 +16,17 @@ if (dflash2 && mtp_depth == 7) {
 #endif
     auto random = sampler.random();
     const auto& current = retained.get(base);
-    const auto anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy), random);
+    auto anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy), random);
+    if (plain_start && generated.empty()) {
+        ++agent_plain_starts;
+        require(!pending && current.logits.size()==shape.vocabulary, "plain start requires target logits");
+        if (std::find(start_frames.begin(),start_frames.end(),anchor)!=start_frames.end()) {
+            // Choose before drafting. Removing the marker from the text later
+            // would waste a position and leave a different committed history.
+            anchor = agent_plain_token(current.logits, start_frames);
+            ++agent_start_reselections;
+        }
+    }
     const auto anchor_score = pending ? pending->source_logit : current.logits[anchor];
     const bool anchor_stop = std::find(job.stops.begin(), job.stops.end(), anchor) != job.stops.end();
     const auto* carried_metrics = pending ? mtp_anchor.peek_metrics(base) : nullptr;
@@ -332,6 +342,20 @@ if (dflash2 && mtp_depth == 7) {
     if (mtp_lookup) {
         round_obj.emplace_back("head_calls", Json::integer(lookup_round ? 0u : k));
         round_obj.emplace_back("prime_extra", Json::integer(0));
+    }
+    // The opt-in trace covers both direct and multi-packet audit replay.
+    // The HTTP worker environment does not forward the tracing flag.
+    if (!lookup_round && draft.trace_depth) {
+        Json::Array primary, sibling;
+        for (uint32_t t = 0; t < draft.evaluated_proposals; ++t)
+            primary.push_back(Json::integer(draft.proposals[t].selected));
+        for (uint32_t t = 0; t < draft.trace_depth; ++t)
+            sibling.push_back(Json::integer(draft.trace_sibling[t]));
+        round_obj.emplace_back("tree_anchor", Json::integer(anchor));
+        round_obj.emplace_back("tree_primary", Json(std::move(primary)));
+        round_obj.emplace_back("tree_sibling", Json(std::move(sibling)));
+        round_obj.emplace_back("prompt_delta_rows", Json::integer(dflash2->prompt_vocab_rows()));
+        round_obj.emplace_back("prompt_full_head", Json(dflash2->prompt_full_head()));
     }
     round_obj.emplace_back("draft_wall_ms", number(draft_wall));
     round_obj.emplace_back("draft_gpu_ms", number(draft_gpu));

@@ -63,7 +63,8 @@ pub fn validate_qsa_shape(s: QsaShape) -> Result<(), QsaError> {
         || !s.token_budget.is_multiple_of(s.compression)
         || s.token_budget / s.compression > 512
         || s.capacity == 0
-        || s.capacity > 131072;
+        || (s.capacity > 131_072
+            && (s.compression != 4 || !matches!(s.capacity, 262_144 | 524_288 | 1_048_576)));
     if invalid {
         Err(QsaError::Shape)
     } else {

@@ -21,3 +21,5 @@ native/third_party/sources.json records source paths, revisions and hashes for t
 The Rust standard library is compiled into the Rust host binaries. The library-specific copyright and dependency licences from the pinned Rust 1.99.1 distribution are retained in third_party/rust/COPYRIGHT-library.html and distributed with staged packages and release archives. The document covers library sources and dependencies across supported platforms, including components beyond this Mac binary. It is retained as supplied. The Rust compiler is not redistributed.
 
 The native tokenizer includes normalisation data derived from the Unicode 9.0.0 Character Database. Copyright 1991-2016 Unicode, Inc. The Unicode data licence is in native/data/UNICODE-LICENSE.txt.
+
+The review character table derives from Unicode 17.0 Unihan data, © 2025 Unicode, Inc. See third_party/UNICODE-LICENSE.txt.

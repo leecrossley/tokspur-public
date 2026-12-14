@@ -959,3 +959,90 @@ fn checker_flags_a_stale_epoch_reply_the_session_accepted() {
     // Assert
     assert_eq!(property, Property::MonotonicEpochs);
 }
+
+#[path = "../src/agent_queue.rs"]
+mod agent_queue;
+
+#[test]
+fn running_batch_keeps_slots_and_restores_unrelated_peers_in_order() {
+    use agent_queue::AgentQueue;
+    use shuttle::sync::{Arc, Mutex};
+    shuttle::check_random(
+        || {
+            let mut q = AgentQueue::new(4);
+            for id in 1..=3 {
+                q.admit(id);
+            }
+            assert_eq!(q.front(), Some(&1));
+            assert_eq!(q.take(), Some(1));
+            let peers = q.take_peers(|&id| id == 2);
+            assert_eq!(peers, [2]);
+            let jobs = Arc::new(Mutex::new(q));
+            let other = Arc::clone(&jobs);
+            let add = thread::spawn(move || {
+                let mut q = other.lock().unwrap();
+                q.admit(4);
+                assert!(q.is_full());
+            });
+            jobs.lock().unwrap().restore_peers(peers);
+            add.join().unwrap();
+            let mut q = jobs.lock().unwrap();
+            assert!(q.is_full());
+            q.finish(None);
+            assert_eq!(q.take(), Some(2));
+            assert_eq!(q.take_peers(|_| true), [3, 4]);
+            for _ in 0..3 {
+                q.finish(None);
+            }
+            assert!(!q.is_full());
+        },
+        64,
+    );
+}
+
+#[test]
+fn agent_turn_preserves_capacity_and_fifo_across_cancellation() {
+    use agent_queue::AgentQueue;
+    use shuttle::sync::{Arc, Mutex};
+    shuttle::check_random(
+        || {
+            let mut queue = AgentQueue::new(4);
+            assert_eq!(queue.waiting(), 3);
+            for id in 1..=3 {
+                queue.admit(id);
+            }
+            assert_eq!(
+                format!("{queue:?}"),
+                "AgentQueue { queued: 3, running: 0, .. }"
+            );
+            let shared = Arc::new(Mutex::new(queue));
+            let peers = Arc::clone(&shared);
+            let peer = thread::spawn(move || {
+                let mut q = peers.lock().unwrap();
+                assert!(!q.is_full());
+                q.admit(4);
+                assert!(q.is_full());
+            });
+            let running = shared.lock().unwrap().take().unwrap();
+            thread::yield_now();
+            shared.lock().unwrap().finish(Some(running));
+            peer.join().unwrap();
+            let mut q = shared.lock().unwrap();
+            assert!(q.is_full());
+            assert_eq!(q.take(), Some(2));
+            q.finish(None); // Disconnected while waiting.
+            assert!(!q.is_full());
+            assert_eq!(q.take(), Some(3));
+            q.finish(None);
+            let a = q.take().unwrap();
+            q.finish(None);
+            let b = q.take().unwrap();
+            q.finish(None);
+            assert!(matches!((a, b), (4, 1) | (1, 4)));
+            q.admit(5);
+            q.drain();
+            assert!(q.is_empty());
+        },
+        100,
+    );
+}

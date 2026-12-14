@@ -865,6 +865,113 @@ pub fn validate_mtp_ready(
     Ok(())
 }
 
+fn validate_agent_frames(frames: &[Json], stops: &[Json]) -> Result<()> {
+    need(frames.len() == 4, "agent frame count")?;
+    for (i, id) in frames.iter().enumerate() {
+        need(
+            id.unsigned_integer()? < 248_320 && !stops.contains(id) && !frames[..i].contains(id),
+            "invalid agent frame token",
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_agent_batch(batch: &Json, reply: Option<&Json>, lookup: bool) -> Result<()> {
+    keys(batch, &["max_tokens", "suffixes", "stop_ids", "frame_ids"])?;
+    let limit = integer(batch, "max_tokens")?;
+    let tails = get(batch, "suffixes")?.array()?;
+    let stops = get(batch, "stop_ids")?.array()?;
+    let frames = get(batch, "frame_ids")?.array()?;
+    need(
+        (1..=128).contains(&limit)
+            && (2..=8).contains(&tails.len())
+            && stops.len() == 2
+            && frames.len() == 4
+            && stops[0] != stops[1],
+        "agent batch geometry",
+    )?;
+    validate_agent_frames(frames, stops)?;
+    let mut rows = 0;
+    for tail in tails {
+        let tokens = tail.array()?;
+        need((1..=128).contains(&tokens.len()), "agent suffix length")?;
+        for id in tokens.iter().chain(stops) {
+            need(
+                id.unsigned_integer()? < 248_320,
+                "agent token outside vocabulary",
+            )?;
+        }
+        rows += tokens.len() as u64;
+    }
+    if let Some(result) = reply {
+        let answers = get(result, "answers")?.array()?;
+        need(
+            answers.len() == tails.len() && integer(result, "prefill_rows")? == rows,
+            "agent batch cardinality",
+        )?;
+        let mut decode = 0;
+        let mut longest = 0;
+        for answer in answers {
+            let tokens = answer.array()?;
+            let len = tokens.len() as u64;
+            need((1..=limit).contains(&len), "agent output length")?;
+            for (i, token) in tokens.iter().enumerate() {
+                need(
+                    token.unsigned_integer()? < 248_320
+                        && !frames.contains(token)
+                        && (i + 1 == tokens.len() || !stops.contains(token)),
+                    "invalid agent output token",
+                )?;
+            }
+            need(
+                len == limit || tokens.last().is_some_and(|t| stops.contains(t)),
+                "agent stopped early",
+            )?;
+            decode += len - 1;
+            longest = longest.max(len);
+        }
+        let submits = integer(result, "submissions")?;
+        let counter = |name| -> Result<u64> {
+            if lookup || result.find(name)?.is_some() {
+                integer(result, name)
+            } else {
+                Ok(0)
+            }
+        };
+        let proposed = counter("proposed")?;
+        let accepted = counter("accepted")?;
+        let replays = counter("replays")?;
+        let discarded = counter("discarded_rows")?;
+        // Each successful round advances every live client by one to four
+        // rows. Each failed attempt must be followed by an ordinary step.
+        need(
+            (lookup || (proposed == 0 && accepted == 0 && replays == 0 && discarded == 0))
+                && replays < longest
+                && accepted <= decode
+                && accepted <= proposed
+                && (replays..=replays * 24).contains(&(proposed - accepted))
+                && (replays..=replays * answers.len() as u64)
+                    .contains(&discarded.saturating_sub(proposed - accepted))
+                && discarded >= proposed - accepted
+                && submits > replays
+                && submits <= longest + 1 + replays,
+            "agent lookup counters",
+        )?;
+        let progress = submits - replays;
+        need(
+            integer(result, "decode_rows")? == decode
+                && integer(result, "frame_reselections")? <= decode + answers.len() as u64
+                && progress + accepted >= longest
+                && progress > replays
+                && (progress - 1) * 4 + 1 >= longest
+                && accepted <= (progress - 1 - replays) * 3 * answers.len() as u64
+                && integer(result, "dispatches")? >= submits,
+            "agent batch work counters",
+        )?;
+    }
+    Ok(())
+}
+
 fn stop(id: u32, job: &Json) -> Result<bool> {
     if let Some(stops) = job.find("stop_ids")? {
         for item in stops.array()? {
@@ -926,7 +1033,10 @@ fn ready_context_limit(ready: &Json) -> Result<u64> {
     };
     let ctx = field.unsigned_integer()?;
     need(
-        matches!(ctx, 8_192 | 32_768 | 65_536 | 131_072),
+        matches!(
+            ctx,
+            8_192 | 32_768 | 65_536 | 131_072 | 262_144 | 524_288 | 1_048_576
+        ),
         "MTP context length bound",
     )?;
     Ok(ctx)
@@ -954,6 +1064,10 @@ impl<'a> MtpWireReply<'a> {
                     "prefill_final",
                     "lane_prompt",
                     "lane_inherit_seed",
+                    "retry_prompt",
+                    "transient_verifier",
+                    "agent_batch",
+                    "plain_start_frames",
                 ],
             )?;
         } else {
@@ -968,6 +1082,8 @@ impl<'a> MtpWireReply<'a> {
                     "seed",
                     "lane_prompt",
                     "lane_inherit_seed",
+                    "retry_prompt",
+                    "transient_verifier",
                 ],
             )?;
         }
@@ -984,6 +1100,20 @@ impl<'a> MtpWireReply<'a> {
         let tokens = get(job, "tokens")?.array()?;
         let inputs = tokens.len() as u32;
         let outputs = integer(job, "generate")?;
+        if let Some(ids) = job.find("plain_start_frames")? {
+            need(
+                depth == 7
+                    && get(ready, "agent_plain_start_v1")?.boolean()?
+                    && real(get(previous, "sampling")?, "temperature")? == 0.0
+                    && generation.begin
+                    && !abort
+                    && !reset
+                    && inputs == 0
+                    && outputs > 0,
+                "plain frames require negotiated generation start",
+            )?;
+            validate_agent_frames(ids.array()?, get(job, "stop_ids")?.array()?)?;
+        }
         if let Some(inherit) = job.find("lane_inherit_seed")? {
             need(
                 inherit.boolean()? && reset && inputs > 0 && outputs == 0,
@@ -991,13 +1121,36 @@ impl<'a> MtpWireReply<'a> {
             )?;
         }
 
+        if let Some(flag) = job.find("transient_verifier")? {
+            need(
+                flag.boolean()?
+                    && inputs > 0
+                    && outputs == 0
+                    && job.find("retry_prompt")?.is_none()
+                    && get(ready, "transient_verifier_v1")?.boolean()?,
+                "transient verifier requires negotiated input without retry",
+            )?;
+        }
+        if let Some(retry) = job.find("retry_prompt")? {
+            need(
+                reset && inputs > 0 && outputs == 0 && get(ready, "prompt_retry_v1")?.boolean()?,
+                "prompt retry needs a negotiated fresh input packet",
+            )?;
+            retry.boolean()?;
+        }
+        let repeat_batch = inputs == 0
+            && !reset
+            && job.find("agent_batch")?.is_some()
+            && previous.find("agent_batch")?.is_some()
+            && !resync;
         let input_packet_limit = mtp_input_packet(ready)?;
         let output_packet_limit = mtp_output_packet(ready)?;
 
         need(
             (inputs >= 1 && inputs <= input_packet_limit && outputs == 0)
                 || (inputs == 0 && outputs >= 1 && outputs <= u64::from(output_packet_limit))
-                || (abort && inputs == 0 && outputs == 0),
+                || (abort && inputs == 0 && outputs == 0)
+                || (repeat_batch && outputs == 0),
             "MTP packet exceeds negotiated input or output bound",
         )?;
 
@@ -1009,6 +1162,20 @@ impl<'a> MtpWireReply<'a> {
                 "MTP final-input flag presence differs",
             )?;
             final_input = final_val.boolean()?;
+        }
+
+        if let Some(batch) = job.find("agent_batch")? {
+            need(
+                (inputs > 0 || repeat_batch)
+                    && outputs == 0
+                    && final_input
+                    && scoped
+                    && get(ready, "agent_batch_v2")?.boolean()?
+                    && job.find("transient_verifier")?.is_none()
+                    && job.find("retry_prompt")?.is_none(),
+                "agent batch needs negotiated final input",
+            )?;
+            validate_agent_batch(batch, None, false)?;
         }
 
         let event = get(previous, "event")?.string()?;
@@ -1106,7 +1273,11 @@ impl<'a> MtpWireReply<'a> {
             let previous_remaining = integer(previous_generation, "remaining")?;
             let active = get(previous_generation, "active")?.boolean()?;
             let pending = get(previous_generation, "pending")?.boolean()?;
-            if inputs > 0 {
+            if inputs > 0 || repeat_batch {
+                need(
+                    !repeat_batch || (!active && !pending),
+                    "agent batch has speculative carry",
+                )?;
                 need(
                     job.find("mtp_generation")?.is_none(),
                     "known inputs cannot carry MTP generation commands",
@@ -1385,6 +1556,19 @@ impl<'a> MtpWireReply<'a> {
     }
 
     pub fn finish(&mut self, done: &Json) -> Result<()> {
+        match (self.job.find("agent_batch")?, done.find("agent_batch")?) {
+            (Some(batch), Some(reply)) => validate_agent_batch(
+                batch,
+                Some(reply),
+                self.ready
+                    .find("agent_lookup_v1")?
+                    .map(Json::boolean)
+                    .transpose()?
+                    .unwrap_or(false),
+            )?,
+            (None, None) => (),
+            _ => return Err(MtpWireError::Refused("agent batch reply presence differs")),
+        }
         validate_mapped_weight_identity(self.ready, done)?;
         validate_runtime_policy_identity(self.ready, done)?;
         validate_measured_timing_packet(
@@ -1413,7 +1597,23 @@ impl<'a> MtpWireReply<'a> {
             u64::from(self.base + self.inputs + count)
         };
         let actual_prefix = integer(done, "committed_prefix")?;
-        // A parked conversation restored past the packet end: the prefix jumps to its length, which stays short of the named prompt.
+        // A proper prefix still needs a final prefill. Only a negotiated,
+        // complete prompt hit may jump past the packet and publish logits.
+        let exact = match done.find("exact_prompt_logits")? {
+            None => false,
+            Some(value) => {
+                need(
+                    value.boolean()?
+                        && self.job.find("retry_prompt")?.is_some()
+                        && done.find("lane_restored_prefix")?.is_some() == (self.lane_prompt != 0)
+                        && get(done, "logits_available")?.boolean()?
+                        && integer(get(done, "sampling")?, "seed")? == integer(self.job, "seed")?
+                        && integer(get(done, "sampling")?, "entropy_words")? == 0,
+                    "unexpected exact prompt restore",
+                )?;
+                true
+            }
+        };
         let lane_restored = match done.find("lane_restored_prefix")? {
             None => None,
             Some(value) => {
@@ -1421,9 +1621,13 @@ impl<'a> MtpWireReply<'a> {
                 need(
                     self.lane_prompt > 0
                         && length > expected_prefix
-                        && length < u64::from(self.lane_prompt)
+                        && (if exact {
+                            length == u64::from(self.lane_prompt)
+                        } else {
+                            length < u64::from(self.lane_prompt)
+                        })
                         && actual_prefix == length
-                        && !get(done, "continuation_allowed")?.boolean()?,
+                        && get(done, "continuation_allowed")?.boolean()? == exact,
                     "MTP parked-lane restore differs from its lane prompt",
                 )?;
                 Some(length as u32)
@@ -1465,7 +1669,11 @@ impl<'a> MtpWireReply<'a> {
             }
         };
 
-        let inherit_seed = self.job.find("lane_inherit_seed")?.is_some();
+        need(
+            !exact || restored_input_tokens == self.inputs,
+            "incomplete exact prompt restore",
+        )?;
+        let inherit_seed = !exact && self.job.find("lane_inherit_seed")?.is_some();
         let lane_seed = match (done.find("lane_seed")?, done.find("lane_restored_tokens")?) {
             (None, None) => {
                 need(
@@ -1515,14 +1723,15 @@ impl<'a> MtpWireReply<'a> {
             "MTP sampler ancestry differs",
         )?;
 
-        let available = (!self.final_input_logits || self.inputs == 0 || self.final_input)
-            && lane_restored.is_none();
+        let available = exact
+            || ((!self.final_input_logits || self.inputs == 0 || self.final_input)
+                && lane_restored.is_none());
         need(
             get(done, "continuation_allowed")?.boolean()? == (available && !self.stopped),
             "MTP continuation flag differs",
         )?;
 
-        if self.inputs > 0 || self.abort {
+        if self.inputs > 0 || self.abort || self.job.find("agent_batch")?.is_some() {
             need(
                 get(done, "status")?.string()? == b"prefilled",
                 "MTP input emitted terminal state",
@@ -1877,6 +2086,110 @@ mod tests {
     }
 
     #[test]
+    fn plain_start_requires_a_fresh_greedy_target_and_four_distinct_frames() {
+        let gen_ready = parse(
+            r#"{"event":"ready","mapped_weight_region_limit_bytes":0,"agent_plain_start_v1":true,"native_mtp_depth":7,"native_mtp_carry_scope":"http-generation-v1","native_mtp_generation":{"id":0,"active":false,"remaining":0,"pending":false}}"#,
+        );
+        let gen_prior = parse(
+            r#"{"event":"done","mapped_weight_region_limit_bytes":0,"committed_prefix":4,"continuation_allowed":true,"sampling":{"temperature":0,"valid":true,"entropy_prefix":4,"entropy_words":0},"native_mtp_generation":{"id":0,"active":false,"remaining":0,"pending":false},"native_mtp_head_calls":0,"native_mtp_prime_calls":4,"native_mtp_rounds":0,"native_mtp_proposed":0,"native_mtp_accepted":0,"native_mtp_recovery_rounds":0,"native_mtp_carried_anchors":0,"native_mtp_discarded_anchors":0}"#,
+        );
+        let gen_job = parse(
+            r#"{"tokens":[],"generate":4,"stop_ids":[11,12],"plain_start_frames":[6,7,8,9],"reset":false,"mtp_generation":{"id":1,"begin":true,"remaining":4}}"#,
+        );
+
+        assert!(MtpWireReply::new(&gen_ready, &gen_prior, &gen_job, false).is_ok());
+        for ids in ["[]", "[6,6,7,8]", "[6,7,8,12]", "[6,7,8,248320]"] {
+            let job = with(&gen_job, "plain_start_frames", parse(ids));
+            assert!(MtpWireReply::new(&gen_ready, &gen_prior, &job, false).is_err());
+        }
+        let sampled = with(
+            &gen_prior,
+            "sampling",
+            with(
+                gen_prior.find("sampling").unwrap().unwrap(),
+                "temperature",
+                parse("0.2"),
+            ),
+        );
+        assert!(MtpWireReply::new(&gen_ready, &sampled, &gen_job, false).is_err());
+        let old = with(&gen_ready, "agent_plain_start_v1", Json::Bool(false));
+        assert!(MtpWireReply::new(&old, &gen_prior, &gen_job, false).is_err());
+        let continued = with(
+            &gen_job,
+            "mtp_generation",
+            parse(r#"{"id":1,"begin":false,"remaining":4}"#),
+        );
+        assert!(MtpWireReply::new(&gen_ready, &gen_prior, &continued, false).is_err());
+    }
+
+    #[test]
+    fn batch_admission_requires_complete_isolated_answers() {
+        let plan = parse(
+            r#"{"max_tokens":2,"stop_ids":[7,8],"frame_ids":[10,11,12,13],"suffixes":[[1,2],[3]]}"#,
+        );
+        let valid = parse(
+            r#"{"answers":[[1,2],[8]],"prefill_rows":3,"decode_rows":1,"submissions":2,"dispatches":128,"frame_reselections":1}"#,
+        );
+        assert!(validate_agent_batch(&plan, Some(&valid), false).is_ok());
+        let longer = with(&plan, "max_tokens", Json::integer(5));
+        let hit = parse(
+            r#"{"answers":[[1,2,3,4,5],[8]],"prefill_rows":3,"decode_rows":4,"submissions":2,"dispatches":120,"frame_reselections":0,"proposed":3,"accepted":3,"replays":0,"discarded_rows":0}"#,
+        );
+        assert!(validate_agent_batch(&longer, Some(&hit), true).is_ok());
+        assert!(validate_agent_batch(&longer, Some(&hit), false).is_err());
+        let miss = parse(
+            r#"{"answers":[[1,2,3,4,5],[8]],"prefill_rows":3,"decode_rows":4,"submissions":6,"dispatches":120,"frame_reselections":0,"proposed":2,"accepted":0,"replays":1,"discarded_rows":3}"#,
+        );
+        assert!(validate_agent_batch(&longer, Some(&miss), true).is_ok());
+        for name in [
+            "accepted",
+            "proposed",
+            "replays",
+            "submissions",
+            "discarded_rows",
+        ] {
+            assert!(
+                validate_agent_batch(
+                    &longer,
+                    Some(&with(&miss, name, Json::integer(u64::MAX))),
+                    true
+                )
+                .is_err()
+            );
+        }
+        for ids in ["[]", "[1,1,2,3]", "[7,1,2,3]", "[10,11,12,248320]"] {
+            assert!(
+                validate_agent_batch(&with(&plan, "frame_ids", parse(ids)), None, false).is_err()
+            );
+        }
+        let excess = with(&valid, "frame_reselections", Json::integer(4));
+        assert!(validate_agent_batch(&plan, Some(&excess), false).is_err());
+        for bad in [
+            "[[11,2],[8]]",
+            "[[1,13],[8]]",
+            "[[1,2]]",
+            "[[7,2],[8]]",
+            "[[1],[8]]",
+            "[[1,2],[8,9]]",
+            "[[1,248320],[8]]",
+        ] {
+            let broken = with(&valid, "answers", parse(bad));
+            assert!(validate_agent_batch(&plan, Some(&broken), false).is_err());
+        }
+        for name in ["prefill_rows", "decode_rows", "submissions", "dispatches"] {
+            assert!(
+                validate_agent_batch(&plan, Some(&with(&valid, name, Json::integer(0))), false)
+                    .is_err()
+            );
+        }
+        for tails in ["[[],[1]]", "[[1]]", "[[248320],[1]]"] {
+            assert!(
+                validate_agent_batch(&with(&plan, "suffixes", parse(tails)), None, false).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn lane_prompt_admits_only_a_parked_restore_inside_the_named_prompt() {
         let ready = prefill_ready(2048, 2, "f32", "f32");
         let fresh = r#""generate":0,"reset":true,"sampling":{"temperature":0,"top_k":0,"top_p":1,"min_p":0},"seed":0"#;
@@ -1971,6 +2284,68 @@ mod tests {
         for malformed in [Json::Bool(false), Json::Null, Json::integer(1)] {
             let bad = with(&job, "lane_inherit_seed", malformed);
             assert!(MtpWireReply::new(&ready, &ready, &bad, false).is_err());
+        }
+        let temp = with(&opted_in, "transient_verifier", Json::Bool(true));
+        let negotiated = with(&ready, "transient_verifier_v1", Json::Bool(true));
+        assert!(MtpWireReply::new(&ready, &ready, &temp, false).is_err());
+        assert!(MtpWireReply::new(&negotiated, &negotiated, &temp, false).is_ok());
+        for invalid in [
+            with(&temp, "retry_prompt", Json::Bool(true)),
+            with(&opted_in, "transient_verifier", Json::Bool(false)),
+        ] {
+            assert!(MtpWireReply::new(&negotiated, &negotiated, &invalid, false).is_err());
+        }
+        // A complete jump must restore logits with a new sampling stream.
+        let retry = with(&opted_in, "retry_prompt", Json::Bool(false));
+        assert!(MtpWireReply::new(&ready, &ready, &retry, false).is_err());
+        let capable = with(&ready, "prompt_retry_v1", Json::Bool(true));
+        let mut exact = done_at(6, true, Some(6));
+        let sampling = with(get(&exact, "sampling").unwrap(), "seed", Json::integer(0));
+        for (key, value) in [
+            ("checkpoint_restored_tokens", Json::integer(2)),
+            ("replayed_input_tokens", Json::integer(0)),
+            ("exact_prompt_logits", Json::Bool(true)),
+            ("logits_available", Json::Bool(true)),
+            ("sampling", sampling.clone()),
+        ] {
+            exact = with(&exact, key, value);
+        }
+        let restore = |request, done: &Json| {
+            let mut reply = MtpWireReply::new(&capable, &capable, request, false).unwrap();
+            reply.finish(done)?;
+            reply.lane_restored_prefix()
+        };
+        assert_eq!(restore(&retry, &exact).unwrap(), 6);
+        let single = with(&plain, "retry_prompt", Json::Bool(true));
+        let mut full_packet = done_at(2, true, None);
+        for key in [
+            "checkpoint_restored_tokens",
+            "replayed_input_tokens",
+            "exact_prompt_logits",
+            "logits_available",
+        ] {
+            full_packet = with(&full_packet, key, get(&exact, key).unwrap().clone());
+        }
+        let fresh_sampling = with(&sampling, "entropy_prefix", Json::integer(2));
+        full_packet = with(&full_packet, "sampling", fresh_sampling);
+        assert_eq!(restore(&single, &full_packet).unwrap(), 0);
+        assert!(restore(&retry, &full_packet).is_err());
+        assert!(restore(&single, &exact).is_err());
+        assert!(restore(&opted_in, &exact).is_err());
+        for (key, value) in [
+            ("exact_prompt_logits", Json::Bool(false)),
+            ("logits_available", Json::Bool(false)),
+            ("lane_restored_prefix", Json::integer(5)),
+            ("checkpoint_restored_tokens", Json::integer(1)),
+            ("continuation_allowed", Json::Bool(false)),
+            ("lane_seed", Json::integer(0)),
+            ("sampling", with(&sampling, "seed", Json::integer(1))),
+            (
+                "sampling",
+                with(&sampling, "entropy_words", Json::integer(1)),
+            ),
+        ] {
+            assert!(restore(&retry, &with(&exact, key, value)).is_err(), "{key}");
         }
         // The lane prompt must extend its own fresh packet.
         for bad in [

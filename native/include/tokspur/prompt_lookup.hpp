@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tokspur/context_length.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,7 @@ namespace tokspur {
 // source only and is unrelated to the model's n-gram embedding history.
 inline constexpr uint32_t maximum_match_tokens = 64;
 inline constexpr uint32_t maximum_proposal_tokens = 16;
-inline constexpr uint32_t maximum_history_tokens = 131072;
+inline constexpr uint32_t maximum_history_tokens = maximum_qwen4_context;
 inline constexpr uint32_t maximum_lookup_buckets = 1u << 22;
 inline constexpr uint32_t maximum_lookup_work = 1u << 20;
 inline constexpr uint64_t maximum_lookup_budget_bytes = 1ull << 30;

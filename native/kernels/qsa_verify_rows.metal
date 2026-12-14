@@ -1,3 +1,4 @@
+#include "qsa_kv.h"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -33,10 +34,12 @@ kernel void qsa_verify_rows_score(device const float* query [[buffer(0)]], devic
     if (item >= tokens) return;
     uint token;
     if (!qsa_rows_token(item, ids + row * p.y, s, causal, token, error)) return;
-    const uint key_head = head / (s.x / s.y), row_width = s.y * s.z;
-    const uint base = token * row_width + key_head * s.z, query_base = row * s.x * s.z;
+    const uint heads = s.y & 65535u;
+    const uint key_head = head / (s.x / heads), row_width = heads * s.z;
+    const ulong base = ulong(token) * row_width + key_head * s.z;
+    const uint query_base = row * s.x * s.z;
     float dot = 0;
-    for (uint d = lane; d < s.z; d += 32) dot += query[query_base + head * s.z + d] * qsa_rows_bf16(keys[base + d]);
+    for (uint d = lane; d < s.z; d += 32) dot += query[query_base + head * s.z + d] * qsa_rows_bf16(qsa_kv::read(keys, base + d, s.y > 65535));
     const float score = simd_sum(dot) * rsqrt(float(s.z));
     if (!isfinite(score)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
     if (lane == 0) scores[row * 24 * p.w + head * p.w + item] = score;
@@ -102,7 +105,8 @@ kernel void qsa_verify_rows_channels(device const float2* factors [[buffer(0)]],
     const uint causal_prefix = p.x + row + 1, score_base = (row * 24 + head) * p.w;
     ids += row * p.y;
     const uint blocks = causal_prefix / s.w, selected = min(blocks, p.y), tokens = selected * s.w + causal_prefix % s.w;
-    const uint key_head = head / (s.x / s.y), row_width = s.y * s.z;
+    const uint heads = s.y & 65535u;
+    const uint key_head = head / (s.x / heads), row_width = heads * s.z;
     float denominator = 0, sum = 0;
     for (uint item = 0; item < tokens; ++item) {
         uint token;
@@ -114,7 +118,7 @@ kernel void qsa_verify_rows_channels(device const float2* factors [[buffer(0)]],
             token = id * s.w + item % s.w;
         } else token = blocks * s.w + item - selected * s.w;
         const float2 pair = factors[score_base + item];
-        const float value = as_type<float>(uint(values[token * row_width + key_head * s.z + channel]) << 16);
+        const float value = as_type<float>(uint(qsa_kv::read(values, ulong(token) * row_width + key_head * s.z + channel, s.y > 65535)) << 16);
         if (!all(isfinite(pair)) || !isfinite(value)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
         // Same operations, token chronology and final divide as the original.
         // There is no parallel sum/reduction, denominator reassociation or sum[8].

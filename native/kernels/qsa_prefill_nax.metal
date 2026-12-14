@@ -52,12 +52,21 @@ kernel void qsa_prefill_bf16_project_nax(device const ushort* weights [[buffer(0
 }
 
 kernel void nax_qsa_index_scores(device const float* query [[buffer(0)]],device const ushort* keys [[buffer(1)]],
-    device float* output [[buffer(2)]],constant QsaPrefillParams& p [[buffer(6)]],device atomic_uint* error [[buffer(7)]],
-    uint2 group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]]) {
-    const uint b_base=group.x*32u,tok_base=group.y*8u;
+    device float* output [[buffer(2)]],constant uint* branches [[buffer(5)]],constant QsaPrefillParams& p [[buffer(6)]],device atomic_uint* error [[buffer(7)]],
+    uint3 group [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]],
+    ushort tid [[thread_index_in_threadgroup]]) {
+    // Score complete 32-key prefix tiles once for the whole query batch.
+    // A tile crossing the fork uses the corresponding private key rows.
+    const bool batch = branches[1] > 1u;
+    const uint shared = branches[0] / 128u;
+    const bool tail = batch && group.x >= shared;
+    const uint tiles = max(1u, ((p.v[1] + p.v[0]) / 4u + 31u) / 32u - shared);
+    const uint b_base = (tail ? shared + (group.x - shared) % tiles : group.x + group.z * grid.x) * 32u;
+    const uint tok_base = tail ? (group.x - shared) / tiles : group.y * 8u;
     if(tok_base>=p.v[0])return;
-    const uint end_tok=min(p.v[0],tok_base+8u);
-    const uint tile_max_blocks=(p.v[1]+end_tok)/4u;
+    const uint end_tok = min(p.v[0], tok_base + (tail ? 1u : 8u));
+    const uint tile_max_blocks = (tail ? branches[2 + tok_base] : p.v[1] + (batch ? p.v[0] : end_tok)) / 4u;
+    const uint shift = branches[10 + (tail ? tok_base : 0u)] / 4u;
     if(tile_max_blocks<=p.v[6] || b_base>=tile_max_blocks)return;
     threadgroup float l[32*33],r[32*33];
     auto left=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>(l,dextents<int32_t,2>(32,32),array<int32_t,2>{1,33});
@@ -76,9 +85,10 @@ kernel void nax_qsa_index_scores(device const float* query [[buffer(0)]],device 
         for (ushort p_idx = 0; p_idx < 8; ++p_idx) {
             const uint row_local = uint(p_idx) * 4u + sg_row;
             const uint b_col = b_base + row_local;
-            const float kv = b_col < tile_max_blocks ? qpf_nax_bf16(keys[ulong(b_col) * 128ul + at + k_local]) : 0.0f;
+            const uint physical = b_col >= branches[0] / 4u ? b_col + shift : b_col;
+            const float kv = b_col < tile_max_blocks ? qpf_nax_bf16(keys[ulong(physical) * 128ul + at + k_local]) : 0.0f;
             const uint tok = tok_base + (row_local >> 2u), h = row_local & 3u;
-            const float qv = tok < p.v[0] ? query[ulong(tok) * p.v[5] + h * 128u + at + k_local] : 0.0f;
+            const float qv = tok < end_tok ? query[ulong(tok) * p.v[5] + h * 128u + at + k_local] : 0.0f;
             if (((as_type<uint>(kv) & 0x7f800000u) == 0x7f800000u) || ((as_type<uint>(qv) & 0x7f800000u) == 0x7f800000u)) bad = 1u;
             kv_dst[p_idx] = kv;
             qv_dst[p_idx] = qv;
@@ -108,8 +118,8 @@ kernel void nax_qsa_index_scores(device const float* query [[buffer(0)]],device 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint tok_local=uint(tid)>>4u,kb_pair=(uint(tid)&15u)*2u;
     const uint tok=tok_base+tok_local;
-    if(tok<p.v[0]) {
-        const uint blocks=(p.v[1]+tok+1u)/4u;
+    if(tok<end_tok) {
+        const uint blocks=(batch ? branches[2+tok] : p.v[1]+tok+1u)/4u;
         if(blocks>p.v[6]) {
             for(ushort sub=0;sub<2;++sub) {
                 const uint kb=kb_pair+sub,b=b_base+kb;

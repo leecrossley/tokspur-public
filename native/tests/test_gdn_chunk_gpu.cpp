@@ -57,5 +57,67 @@ void core(MetalGraph&g,uint32_t n,uint32_t heads,uint32_t dv,bool cs64,bool stro
  else{const auto prefix=a.zero(heads*64),lower=a.zero(heads*64*64),attention=a.zero(heads*64*64),residual=a.zero(64*heads*dv),sa=a.zero(state_count),sb=a.zero(state_count);auto current=accepted;uint32_t chunk=0;g.begin();for(uint32_t offset=0;offset<n;offset+=64,++chunk){p.offset=offset;p.count=std::min(64u,n-offset);auto destination=offset+p.count==n?next:(chunk%2?sb:sa);emit(g,GdnChunkOp::prefix64,p,{{0,gv},{1,prefix}});emit(g,GdnChunkOp::coefficients64,p,{{0,qv},{1,kv},{2,prefix},{3,bv},{4,lower},{5,attention}});emit(g,GdnChunkOp::solve64,p,{{0,current},{1,kv},{2,vv},{3,prefix},{4,bv},{5,lower},{6,residual}});emit(g,GdnChunkOp::emit64,p,{{0,current},{1,qv},{2,kv},{3,prefix},{4,attention},{5,residual},{6,destination},{8,out}});current=destination;}submit(g,4*((n+63)/64));}
  auto actual=read(g,out),actual_state=read(g,next);for(uint32_t t=0;t<n;++t)for(uint32_t j=0;j<heads*dv;++j)close(actual[t*vs+j],expected.output[size_t(t)*heads*dv+j]);for(size_t i=0;i<actual_state.size();++i)close(actual_state[i],expected.state[i]);for(uint32_t t=0;t<=n;++t)for(uint32_t j=t<n?heads*dv:0;j<vs;++j)need(actual[t*vs+j]==sentinel,"recurrence wrote tail");need(read(g,accepted)==s,"accepted matrix changed");a.guards();
 }
+void independent_scans(MetalGraph& g, uint32_t heads, uint32_t keys) {
+    Arena a{g,{}};
+    const uint32_t width=128, qk=keys*128, v=heads*width;
+    const uint32_t raw=2*qk+v, matrix=v*128;
+    std::array<GdnSequence,8> lanes{};
+    uint32_t total = 0;
+    for (auto& run : lanes) {
+        run.rows = 1 + total % 5;
+        total += run.rows;
+        run.accepted = {a.values(std::vector<float>(matrix, float(total)*0.001f)),
+                        a.values(std::vector<float>(raw*3, float(total)*0.01f))};
+        run.candidate = {a.output(matrix),a.output(raw*3)};
+    }
+    const auto input = a.values(std::vector<float>(total*raw,0.5f));
+    const auto weight = a.values(std::vector<float>(raw*4,0.125f));
+    const auto decay = a.values(std::vector<float>(total*heads,-0.01f));
+    const auto beta = a.values(std::vector<float>(total*heads,0.8f));
+    const auto batch = a.output(total*v);
+    const auto q = a.output(total*qk), k = a.output(total*qk), value = a.output(total*v);
+    const auto encode = [&](std::span<const GdnSequence> runs, uint32_t first, uint32_t rows, GpuView out, bool grouped) {
+        const auto part = [&](GpuView b,uint32_t dim) {return g.slice(b,first*dim*4,rows*dim*4);};
+        const auto& lane = runs.front();
+        GdnChunkParams p{};
+        p.rows=rows; p.heads=heads; p.key_heads=keys; p.key_width=128; p.value_width=width;
+        p.input_stride=raw*4; p.output_stride=qk*4; p.auxiliary_stride=v*4; p.gate_stride=heads*4;
+        p.query_scale=0.125f; p.l2_epsilon=1e-6f; p.mode=1;
+        GdnChunkDispatch d{};
+        d.op=GdnChunkOp::conv_silu_prepare; d.params=p;
+        d.buffers={lane.accepted.convolution,part(input,raw),weight,lane.candidate.convolution,q,k,value};
+        if (grouped) g.gdn_sequences(d,runs); else g.gdn_chunk(d);
+        d.op=GdnChunkOp::fused; d.params.input_stride=qk*4; d.params.output_stride=v*4;
+        d.buffers={lane.accepted.matrix,q,k,value,part(decay,heads),part(beta,heads),lane.candidate.matrix,{},out};
+        if (grouped) g.gdn_sequences(d,runs); else g.gdn_chunk(d);
+    };
+    g.begin();
+    encode(lanes,0,total,batch,true);
+    submit(g,2);
+    uint32_t first=0;
+    for (const auto& lane:lanes) {
+        GdnSequence ref{lane.rows,lane.accepted,{a.output(matrix),a.output(raw*3)}};
+        const auto out=a.output(ref.rows*v);
+        g.begin();
+        encode({&ref,1},first,ref.rows,out,false);
+        submit(g,2);
+        need(g.read(out)==g.read(g.slice(batch,first*v*4,ref.rows*v*4)),"agent outputs differ");
+        need(g.read(ref.candidate.convolution)==g.read(lane.candidate.convolution),"agent histories differ");
+        need(g.read(ref.candidate.matrix)==g.read(lane.candidate.matrix),"agent matrices differ");
+        first+=ref.rows;
+    }
+    for (int trial=0; trial<3; ++trial) {
+        auto bad=lanes;
+        if (trial==0) bad[2].rows=0;
+        if (trial==1) bad[3].candidate=bad[2].candidate;
+        if (trial==2) ++bad.back().rows;
+        bool rejected=false;
+        g.begin();
+        try { encode(bad,0,total,batch,true); } catch (const FormatError&) { rejected=true; }
+        g.abort();
+        need(rejected,"invalid GDN lane admitted");
+    }
+    a.guards();
 }
-int main(int argc,char**argv){try{if(argc!=4||std::string(argv[1])!="--allow-gpu"||(std::string(argv[3])!="quick"&&std::string(argv[3])!="target"))throw std::runtime_error("usage: --allow-gpu OWNED_METALLIB quick|target; requires the root exclusive GPU owner");MetalGraph g(argv[2],512ull*1024*1024);g.prepare_gdn_chunk();const auto initial=g.memory().live_bytes;for(uint32_t n:{1,2,3,7,8,31,63,64,65,127,128,129,255,256,511,512}){convolution(g,n,31);projection_and_rms(g,n);core(g,n,3,7,false);core(g,n,3,7,true);}for(uint32_t n:{1,3,65})preparation_and_gates(g,n);core(g,65,1,3,false,true);core(g,65,1,3,true,true);active_nonfinite(g);if(std::string(argv[3])=="target"){convolution(g,512,10240);core(g,512,48,128,false);core(g,512,48,128,true);}need(g.memory().live_bytes==initial,"GDN component leaked buffers");std::cout<<"GDN generated GPU checks "<<checks<<", batches "<<batches<<", worst scaled error "<<worst<<", fixed gate "<<gate<<" pass; no model or admission\n";}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+}
+int main(int argc,char**argv){try{if(argc!=4||std::string(argv[1])!="--allow-gpu"||(std::string(argv[3])!="quick"&&std::string(argv[3])!="target"))throw std::runtime_error("usage: --allow-gpu OWNED_METALLIB quick|target; requires the root exclusive GPU owner");MetalGraph g(argv[2],512ull*1024*1024);g.prepare_gdn_chunk();independent_scans(g,4,2);independent_scans(g,48,16);const auto initial=g.memory().live_bytes;for(uint32_t n:{1,2,3,7,8,31,63,64,65,127,128,129,255,256,511,512}){convolution(g,n,31);projection_and_rms(g,n);core(g,n,3,7,false);core(g,n,3,7,true);}for(uint32_t n:{1,3,65})preparation_and_gates(g,n);core(g,65,1,3,false,true);core(g,65,1,3,true,true);active_nonfinite(g);if(std::string(argv[3])=="target"){convolution(g,512,10240);core(g,512,48,128,false);core(g,512,48,128,true);}need(g.memory().live_bytes==initial,"GDN component leaked buffers");std::cout<<"GDN generated GPU checks "<<checks<<", batches "<<batches<<", worst scaled error "<<worst<<", fixed gate "<<gate<<" pass; no model or admission\n";}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}

@@ -1,4 +1,4 @@
-//! Evidence-bound local reference corpus ingestion, deterministic lexical + CJK 2-gram search,
+//! Evidence-bound local reference corpus ingestion, deterministic lexical and CJK BM25 search,
 //! canonical `<DOC_ID>.P1..Pn` span segmentation, and session persistence (`--corpus <path>`).
 
 use std::cmp::Reverse;
@@ -12,8 +12,8 @@ use crate::error::CliError;
 use crate::layout::ensure_no_symlink_components;
 use crate::review::ingest::extract_document_text;
 use crate::review::ledger::{
-    EvidenceSpan, MAX_SPANS, RetrievedSource, SentenceRange, fold_fullwidth_ascii_pub, json_str,
-    sentence_ranges, sha256_hex, tagged_source,
+    EvidenceSpan, MAX_SPANS, RetrievedSource, SentenceRange, json_str, sentence_ranges, sha256_hex,
+    tagged_source,
 };
 use crate::review::session::write_private_atomic;
 use crate::state::{format_pretty_sorted_json, read_json_file};
@@ -40,6 +40,13 @@ impl Default for CorpusBudget {
 }
 
 impl CorpusBudget {
+    fn charge_label(&mut self, label: &str) -> Result<(), CliError> {
+        self.labels = self
+            .labels
+            .checked_sub(label.len())
+            .ok_or_else(|| CliError::Validation("corpus exceeds aggregate label limit".into()))?;
+        Ok(())
+    }
     fn charge(&mut self, title: &str, text: &str, count: usize) -> Result<(), CliError> {
         let exceeded =
             || CliError::Validation("corpus exceeds the aggregate text or span limit".to_owned());
@@ -47,10 +54,6 @@ impl CorpusBudget {
             .text
             .checked_sub(text.len())
             .and_then(|n| n.checked_sub(title.len()))
-            .ok_or_else(exceeded)?;
-        self.labels = self
-            .labels
-            .checked_sub(title.len().saturating_mul(count))
             .ok_or_else(exceeded)?;
         self.spans = self.spans.checked_sub(count).ok_or_else(exceeded)?;
         Ok(())
@@ -127,7 +130,8 @@ impl CorpusDocument {
         }
 
         let source_sha256 = sha256_hex(text.as_bytes());
-        let label = format!("{id} — {clean_title}");
+        let base_label = format!("{id} — {clean_title}");
+        let mut label = base_label.clone();
         let mut spans = Vec::with_capacity(ranges.len());
         for (
             idx,
@@ -144,6 +148,10 @@ impl CorpusDocument {
                     "corpus document '{id}' sentence span fell outside UTF-8 boundaries"
                 ))
             })?;
+            if let Some(key) = super::locators::heading(slice) {
+                label = format!("{base_label} > {key}");
+            }
+            budget.charge_label(&label)?;
             let span_num = idx + 1;
             spans.push(EvidenceSpan {
                 id: format!("{id}.P{span_num}"),
@@ -310,6 +318,9 @@ impl Corpus {
         let mut by_id = HashMap::with_capacity(documents.len());
         for (index, doc) in documents.iter().enumerate() {
             budget.charge(&doc.title, &doc.text, doc.spans.len())?;
+            for span in &doc.spans {
+                budget.charge_label(&span.label)?;
+            }
             if by_id.insert(doc.id.clone(), index).is_some() {
                 return Err(CliError::Validation(format!(
                     "duplicate corpus document id '{}'",
@@ -376,13 +387,28 @@ impl Corpus {
         })?;
         let entries = parse_corpus_json_entries(&parsed)?;
         let mut loaded = Self::from_raw_entries(entries)?;
-        // The first format duplicated every quote in the span index.
-        // Accept it only if the full original representation can be regenerated.
-        if loaded.corpus_sha256 != expected_sha256
-            && format_pretty_sorted_json(&serialize_corpus_json(&loaded.documents, 1))? == raw_bytes
-        {
-            loaded.canonical_bytes = raw_bytes;
-            loaded.corpus_sha256 = actual_sha;
+        // Legacy formats used the document title alone as a label. Only migrate an
+        // exact byte-for-byte regeneration. Keep original labels for existing receipts.
+        if loaded.corpus_sha256 != expected_sha256 {
+            let schema = parsed
+                .find("schema")
+                .ok()
+                .flatten()
+                .and_then(|v| v.unsigned_integer().ok())
+                .unwrap_or_default();
+            if matches!(schema, 1 | 2) {
+                for doc in &mut loaded.documents {
+                    for span in &mut doc.spans {
+                        span.label = format!("{} — {}", doc.id, doc.title);
+                    }
+                }
+                if format_pretty_sorted_json(&serialize_corpus_json(&loaded.documents, schema))?
+                    == raw_bytes
+                {
+                    loaded.canonical_bytes = raw_bytes;
+                    loaded.corpus_sha256 = actual_sha;
+                }
+            }
         }
         if loaded.corpus_sha256 != expected_sha256 {
             return Err(CliError::Validation(
@@ -438,13 +464,14 @@ impl Corpus {
 
     pub fn search_json(&self, query: &str, limit: usize) -> Json {
         let features = QueryFeatures::extract(query);
+        let scores = bm25(&self.documents, &features);
         let mut doc_hits: Vec<(u64, usize, Vec<usize>)> = Vec::new();
 
         for (doc_idx, doc) in self.documents.iter().enumerate() {
             let title_score = features.score_text(&doc.title, 6, 4, 10);
             let mut span_scores: Vec<(u64, usize)> = Vec::new();
             for (s_idx, span) in doc.spans.iter().enumerate() {
-                let s_score = features.score_text(&span.quote, 3, 2, 8);
+                let s_score = features.score_text(&span.quote, 3, 2, 8) + scores[doc_idx][s_idx];
                 if s_score > 0 {
                     span_scores.push((s_score, s_idx));
                 }
@@ -826,7 +853,7 @@ struct QueryFeatures {
 
 impl QueryFeatures {
     fn extract(raw_query: &str) -> Self {
-        let folded = fold_fullwidth_ascii_pub(raw_query).to_ascii_lowercase();
+        let folded = super::locators::normalise(raw_query).to_ascii_lowercase();
         let norm_phrase = folded.trim().to_owned();
         let words = extract_lexical_words(&folded);
         let cjk_grams = extract_cjk_ngrams(&folded);
@@ -844,7 +871,7 @@ impl QueryFeatures {
         cjk_weight: u64,
         phrase_bonus: u64,
     ) -> u64 {
-        let folded = fold_fullwidth_ascii_pub(raw_target).to_ascii_lowercase();
+        let folded = super::locators::normalise(raw_target).to_ascii_lowercase();
         let mut score = 0u64;
         if self.norm_phrase.chars().count() >= 2 && folded.contains(&self.norm_phrase) {
             score += phrase_bonus;
@@ -902,6 +929,82 @@ fn is_cjk_index_char(ch: char) -> bool {
     )
 }
 
+// Retain only query term frequencies. Memory use is independent of the number of
+// distinct identifiers in untrusted sources. Quantise scores before deterministic ties.
+fn bm25(docs: &[CorpusDocument], q: &QueryFeatures) -> Vec<Vec<u64>> {
+    let query: HashMap<&str, usize> = q
+        .words
+        .iter()
+        .chain(&q.cjk_grams)
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+    let mut df = vec![0usize; query.len()];
+    let mut total = 0usize;
+    let mut n = 0usize;
+    let stats: Vec<Vec<_>> = docs
+        .iter()
+        .map(|d| {
+            d.spans
+                .iter()
+                .map(|sp| {
+                    let text = super::locators::normalise(&format!("{} {}", sp.label, sp.quote))
+                        .to_ascii_lowercase();
+                    let mut freq = std::collections::BTreeMap::<usize, usize>::new();
+                    let mut len = 0;
+                    let mut push = |term: &str| {
+                        len += 1;
+                        if let Some(&idx) = query.get(term) {
+                            *freq.entry(idx).or_default() += 1
+                        }
+                    };
+                    for word in text
+                        .split(|ch: char| !ch.is_ascii_alphanumeric())
+                        .filter(|w| !w.is_empty())
+                    {
+                        push(word)
+                    }
+                    for run in text
+                        .split(|ch| !is_cjk_index_char(ch))
+                        .filter(|r| !r.is_empty())
+                    {
+                        let chars: Vec<_> = run.chars().collect();
+                        for k in [2, 3] {
+                            for gram in chars.windows(k) {
+                                push(&gram.iter().collect::<String>());
+                            }
+                        }
+                    }
+                    for idx in freq.keys() {
+                        df[*idx] += 1
+                    }
+                    total += len;
+                    n += 1;
+                    (len, freq)
+                })
+                .collect()
+        })
+        .collect();
+    let mean = total.max(1) as f64 / n.max(1) as f64;
+    stats
+        .into_iter()
+        .map(|doc| {
+            doc.into_iter()
+                .map(|(len, freq)| {
+                    let norm = 1.2 * (0.25 + 0.75 * len as f64 / mean);
+                    freq.into_iter()
+                        .map(|(i, tf)| {
+                            let idf =
+                                (1.0 + (n as f64 - df[i] as f64 + 0.5) / (df[i] as f64 + 0.5)).ln();
+                            (1000.0 * idf * 2.2 * (tf as f64) / (tf as f64 + norm)).round() as u64
+                        })
+                        .sum()
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn extract_cjk_ngrams(text: &str) -> Vec<String> {
     let mut set = BTreeSet::new();
     let mut run: Vec<char> = Vec::new();
@@ -909,6 +1012,9 @@ fn extract_cjk_ngrams(text: &str) -> Vec<String> {
         if chars.len() == 1 {
             out.insert(chars[0].to_string());
         } else if chars.len() >= 2 {
+            for win in chars.windows(3) {
+                out.insert(win.iter().collect());
+            }
             for win in chars.windows(2) {
                 let mut s = String::with_capacity(win[0].len_utf8() + win[1].len_utf8());
                 s.push(win[0]);

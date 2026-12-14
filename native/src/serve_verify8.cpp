@@ -1,3 +1,4 @@
+#include "tokspur/context_length.hpp"
 #include "tokspur/serve_verify8.hpp"
 #include "tokspur/gguf.hpp"
 #ifdef TOKSPUR_PRIVATE_HTTP_SCALAR_CHANNEL
@@ -180,7 +181,7 @@ uint32_t ready_context_limit(const Json& v) {
     if (v.kind() != Json::Kind::object) return 65536;
     if (const auto* field = v.find("context_length")) {
         const auto ctx = field->unsigned_integer();
-        need(ctx == 8192 || ctx == 32768 || ctx == 65536 || ctx == 131072, "private V8 capability");
+        need(is_supported_context_length(ctx), "private V8 capability");
         if (const auto* hist = v.find("lookup_history_tokens")) {
             const auto h = hist->unsigned_integer();
             need(!h || h == ctx, "private V8 capability");
@@ -190,7 +191,7 @@ uint32_t ready_context_limit(const Json& v) {
     if (const auto* hist = v.find("lookup_history_tokens")) {
         const auto h = hist->unsigned_integer();
         if (h) {
-            need(h == 8192 || h == 32768 || h == 65536 || h == 131072, "private V8 capability");
+            need(is_supported_context_length(h), "private V8 capability");
             return uint32_t(h);
         }
     }
@@ -236,7 +237,7 @@ void ready(const Json& v, bool branch8) {
     const auto history_tokens = integer(v, "lookup_history_tokens");
     const auto context_limit = uint64_t(ready_context_limit(v));
     need(integer(v, "lookup_match_tokens") == 16 &&
-        (history_tokens == 8192 || history_tokens == 32768 || history_tokens == 65536 || history_tokens == 131072) &&
+        (is_supported_context_length(history_tokens)) &&
         history_tokens == context_limit &&
         integer(v, "lookup_proposal_tokens") == 7 && integer(v, "lookup_verification_budget_bytes") == (128ull << 20), "private V8 capability");
     uint64_t total = 0;
@@ -500,7 +501,7 @@ const Json& branch8_session(const Json& reply) {
 #ifdef TOKSPUR_PRIVATE_HTTP_FAST_MATH
     static_cast<void>(fast_metadata(state));
 #endif
-    const auto prefix = integer(state, "committed_prefix"); need(prefix <= 131072 && integer(state, "lookup_history_epoch"), "private branch8 state prefix/epoch");
+    const auto prefix = integer(state, "committed_prefix"); need(prefix <= maximum_qwen4_context && integer(state, "lookup_history_epoch"), "private branch8 state prefix/epoch");
     for (const auto name : cost_fields) static_cast<void>(integer(state, name));
     for (const auto name : graph_fields) static_cast<void>(integer(state, name));
     hc_shape(get(state, "hc_exact_routes"));

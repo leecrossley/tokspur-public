@@ -118,6 +118,10 @@ int main() {
         try { static_cast<void>(parse_dflash2_vocab_gather("0-255", 256)); } catch (const FormatError&) { ++gather_refused; }
         try { static_cast<void>(parse_dflash2_vocab_gather("0-255", 0)); } catch (const FormatError&) { ++gather_refused; }
         if (gather_refused != 18) throw FormatError("unsupported gathered draft vocabulary admitted");
+        const auto frequency = resolve_dflash2_vocab_gather("fr48k", 248320);
+        if (frequency.size() != 49152 || frequency.back() != 248076 ||
+            frequency != resolve_dflash2_vocab_gather("fr48k-prompt", 248320))
+            throw FormatError("frequency preset rows differ");
         const auto ctrl32k = resolve_dflash2_vocab_gather("control32k", 248320);
         if (ctrl32k.size() != 32768 || ctrl32k[32734] != 32734 || ctrl32k[32735] != 248044 || ctrl32k.back() != 248076) {
             throw FormatError("control32k preset mismatch");

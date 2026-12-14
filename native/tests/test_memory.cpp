@@ -90,6 +90,22 @@ int main() {
         {
             // Report-only memory plan room: exact below the limit, saturating at zero above it.
             constexpr uint64_t gib = uint64_t(1) << 30;
+            require(context_bytes_per_token(12, false, 131072, false) == 12 * 2112 + 2048 &&
+                    context_bytes_per_token(12, false, 524288, false) == 12 * 2112 &&
+                    context_bytes_per_token(10, true, 1048576, false) == 10 * 2112,
+                    "MTP admission only within the supported Flash-Next window");
+            require((context_bytes_per_token(12, false, 1048576, false) -
+                     context_bytes_per_token(12, false, 1048576, true)) * 1048576 == 21 * gib / 4,
+                    "compact Flash-Next KV storage saving");
+            const auto tile = admission_overhead(true, true, 0);
+            const auto standard = admission_overhead(true, false, 0);
+            constexpr auto headroom = 3 * gib;
+            require(tile.host == 5 * gib && standard.host == 5 * gib / 2, "Qwen4 Tile64 overhead");
+            require(standard.host <= headroom && headroom < tile.host, "Metal 3.2 fits the headroom boundary");
+            require(admission_overhead(true, false, gib).native == 3 * gib &&
+                admission_overhead(true, true, gib).native == 4 * gib, "short context savings only without Tile64");
+            require(admission_overhead(true, false, 4 * gib).host == gib / 2, "host overhead cannot underflow");
+            require(admission_overhead(false, false, 0).host == 5 * gib, "Flash-Next keeps its budget");
             const auto plan = memory_plan_room(96 * gib, 40 * gib, 8 * gib);
             require(plan.room == 48 * gib && plan.room + 40 * gib + 8 * gib == 96 * gib, "memory plan room keeps the reserve");
             require(plan.would_allow_cache_bytes == 24 * gib, "memory plan half-of-room rule");

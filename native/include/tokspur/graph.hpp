@@ -73,6 +73,7 @@
 #endif
 
 namespace tokspur {
+const char* read_env_with_alias(const char* primary, const char* legacy_alias);
 // Explicit three-bit capability mask for QSA sparse-attention tile widths (BN8, BN16, BN32).
 // Avoids `1u << bn` undefined behaviour on 32-bit masks when `bn == 32`.
 inline constexpr uint32_t kQsaSparseBn8Bit = 1u << 0;
@@ -115,7 +116,14 @@ inline constexpr bool verify_nax_batch_top10_mixture_enabled = false;
 class ModelFiles;
 enum class PrefillWeightLayout : uint32_t;
 enum class QsaPrefillOp : uint32_t;
+// The root is immutable. Shifts are physical row offsets, never RoPE positions.
+// count=0 is contiguous, count=1 maps a whole sequence, otherwise one entry per query.
+struct QsaBranches {
+    uint32_t root = 0, count = 0;
+    std::array<uint32_t, 8> end{}, shift{};
+};
 struct GdnChunkDispatch;
+struct GdnSequence;
 struct GpuLogitTopKRow;
 
 // Opaque, checked capabilities. A released or foreign view is never silently
@@ -491,6 +499,7 @@ public:
     [[nodiscard]] GpuView slice(GpuView buffer, uint64_t offset, uint64_t bytes) const;
     [[nodiscard]] GpuView suballocate_draft_output_slice(GpuView output_weight_view, uint32_t entries = 32768, uint32_t channels = 2560);
     // Gathered draft vocabulary: copies the listed rows of a Q8_0 output projection into a new immutable matrix in the parent's layout, so result row r is parent row token_ids[r]. The IDs must be strictly ascending. The caller owns the result and releases it before choosing another draft slice; the parent is not referenced afterwards.
+    void refresh_draft_rows(GpuView parent, GpuView delta, std::span<const uint32_t> ids, uint32_t channels);
     [[nodiscard]] GpuView gather_draft_output_slice(GpuView output_weight_view, std::span<const uint32_t> token_ids, uint32_t channels = 2560);
     [[nodiscard]] GpuView allocate_draft_embedding_slice(uint32_t entries = 32768, uint32_t channels = 2560);
     [[nodiscard]] GpuView draft_output_slice() const noexcept;
@@ -515,9 +524,11 @@ public:
     void planar_moe_routed_m8(GpuView pair_lo, GpuView pair_hi, GpuView down_weights, GpuView indices,
                               GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down,
                               uint32_t experts, uint32_t selected);
+    enum class RawQ4kReduction { superblock, scalar_gemv };
     void planar_moe_q4k_direct_m8(GpuView pair_lo, GpuView pair_hi, GpuView down_weights, GpuView indices,
                                   GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down,
-                                  uint32_t experts, uint32_t selected);
+                                  uint32_t experts, uint32_t selected,
+                                  RawQ4kReduction reduction = RawQ4kReduction::superblock);
     void planar_nax_grouped_moe(GpuView pair_lo, GpuView pair_hi, GpuView down_weights, GpuView indices,
                                 GpuRowsF32 input, GpuRowsF32 expert_down,
                                 GpuView token_map, GpuView counts, GpuView tasks,
@@ -535,14 +546,20 @@ public:
     // writable destinations and no destination overlap with any source or
     // other destination. No allocation, encoding or intermediate payload.
     void copy(std::span<const GraphCopy> copies);
+    // In-encoder copy of packed KV words. No floating-point conversion.
+    void copy_words(GpuView source, GpuView destination);
     void release(GpuView full_buffer);
     [[nodiscard]] GraphMemory memory() const;
-    void configure_q8_tile64_cache(bool enabled);
+    void configure_q8_tile64_cache(bool enabled, bool compact = false);
+    void finish_compact_q8();
     [[nodiscard]] bool q8_tile64_cache() const;
     // Allocates a telemetry snapshot only; never called on encoding paths.
     [[nodiscard]] Q8Tile64CacheStats q8_tile64_cache_stats() const;
     [[nodiscard]] std::string device_name() const;
+    // Same capability decision as graph creation, before reserving model memory.
+    [[nodiscard]] static bool metal4_available(const std::filesystem::path& owned_library);
     [[nodiscard]] bool supports_metal4() const noexcept;
+    [[nodiscard]] uint32_t qsa_range_mode() const noexcept { return qsa_range_mode_; }
     void set_allow_metal4_for_test(bool allow);
     // Opt-in diagnostic only. Stage-only devices use one encoder per operation;
     // this deliberately perturbs timing and is never an uninstrumented benchmark.
@@ -872,7 +889,6 @@ public:
 #ifdef TOKSPUR_PRIVATE_RAW_DECODE
     [[nodiscard]] bool use_raw_q4_k_moe(uint32_t up_type, PrefillWeightLayout up_layout, uint32_t down_type,
         PrefillWeightLayout down_layout, uint32_t channels, uint32_t hidden, uint32_t experts, uint64_t activation_bytes) const;
-    enum class RawQ4kReduction { superblock, scalar_gemv };
     [[nodiscard]] bool raw_q4k_moe_direct_ready() const;
     void raw_moe_q4k_direct_m8(GpuView gate_matrices, GpuView up_matrices, GpuView down_matrices, GpuView indices,
         GpuRowsF32 input, GpuRowsF32 expert_hidden, GpuRowsF32 expert_down, uint32_t experts, uint32_t selected,
@@ -969,6 +985,7 @@ public:
 #ifdef TOKSPUR_PRIVATE_GDN_CHUNK
     void prepare_gdn_chunk();
     void gdn_chunk(const GdnChunkDispatch& dispatch);
+    void gdn_sequences(const GdnChunkDispatch& dispatch, std::span<const GdnSequence> runs);
 #ifdef TOKSPUR_PRIVATE_GDN_LEGACY_BATCH
     void prepare_gdn_legacy_batch();
     void gdn_legacy_batch(const GdnChunkDispatch& dispatch);
@@ -1017,9 +1034,10 @@ public:
     [[nodiscard]] bool nax_qsa_attention_supported(QsaShape shape) const;
     [[nodiscard]] bool verify_nax_qsa_attention_supported(QsaShape shape, uint32_t base = 0) const;
     void nax_qsa_select_blocks(GpuView rotary_index_query, GpuView bf16_index_keys, GpuView selected_ids,
-        uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget);
+        uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget, const QsaBranches& branches = {});
     void nax_qsa_attention(GpuView query, GpuView bf16_keys, GpuView bf16_values, GpuView selected_ids,
-        GpuView output, uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget, GpuView gate = {});
+        GpuView output, uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget, GpuView gate = {},
+        std::span<const QsaBranches> tiles = {});
 #endif
 #ifdef TOKSPUR_PRIVATE_Q8_MPP
     // Experimental O-tier TensorOps, no target routing or capture support.
@@ -1240,6 +1258,11 @@ public:
     void split_query_gate(GpuView packed, GpuView query, GpuView gate, uint32_t heads, uint32_t width, QueryPacking packing);
     void rotary(GpuView input, GpuView frequencies, GpuView output, uint32_t heads, uint32_t width, uint32_t position, RotaryPairs pairs);
     void store_bf16(GpuView input, GpuView destination_row);
+    // Pairs of (ordered FP32 score, token) per stripe. Read after submission.
+    static constexpr uint32_t agent_stripes = 256;
+    void agent_argmax(GpuView logits, GpuView winners, uint32_t rows, uint32_t vocab);
+    void read_agent_argmax(GpuView winners, uint32_t vocab, std::span<uint32_t> ids) const;
+    void pack_qsa_kv(GpuView keys, GpuView values, GpuView packed_keys, GpuView packed_values);
     void index_accumulate(GpuView current_sum, GpuView key, GpuView next_sum, GpuView pooled, uint32_t position, uint32_t compression);
     void index_scores(GpuView query, GpuView bf16_keys, GpuView scores, uint32_t heads, uint32_t width, uint32_t blocks);
     void select_blocks(GpuView scores, GpuView selected_ids, SelectionScratch scratch, uint32_t blocks, uint32_t budget);
@@ -1303,8 +1326,12 @@ public:
 #endif
 
 private:
+#ifdef TOKSPUR_PRIVATE_QSA_PREFILL
+    void qsa_dispatch(QsaPrefillOp, std::span<const GpuView>, const std::array<uint32_t,16>&, const QsaBranches&);
+#endif
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    uint32_t qsa_range_mode_ = 0;
 };
 
 } // namespace tokspur

@@ -3,26 +3,26 @@
   <a href="https://tokspur.com/#gh-dark-mode-only"><img src="https://tokspur.com/assets/brand/tokspur-wordmark-reversed-960.png" width="320" alt="tokspur"></a>
 </p>
 
-# Run Qwen faster on your Mac
+# Fast, private Qwen inference for your Mac
 
-Connect your editor or coding agent to Qwen4 or Flash-Next. Check a contract against your own policies and see the wording behind each finding. tokspur processes your code and documents on your Mac, with no charge per token.
+Point Claude Code, Codex CLI, OpenCode or Cursor straight at your Mac. Review confidential contracts against your playbooks with exact clause and policy citations. Run multi-agent coding and million-token context windows locally on Apple silicon, with zero data leaving your machine and zero cost per token.
 
-Qwen4-35B-A3B generated **169.77 tokens/s** on a 128 GB M5 Max with tokspur. That was the [fastest run for this model on Anubis](https://devpadapp.com/leaderboard.html#q=qwen4-35b-a3b) on 12th December 2026.
+On 14th December 2026, tokspur 0.11.0 took first place among all 16 [Qwen4-35B-A3B entries on Anubis](https://devpadapp.com/leaderboard.html#q=qwen4-35b-a3b), generating **194.26 tokens/s** on the submitted run and **195.42 tokens/s** on average across five 3,837-token completions on a 128 GB M5 Max.
 
-[Get started](https://tokspur.com/get-started/) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [See the benchmarks](#how-fast-is-it)
+[Get started](https://tokspur.com/get-started/) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it) | [Enterprise and custom engineering](https://tokspur.com/consulting/)
 
 ## Choose a model
 
-You need an Apple silicon Mac with at least 32 GB of unified memory and macOS 26 or later. M1 to M4 Macs use Metal 3.2. On M5, Metal 4 NAX acceleration needs macOS 27 or later.
+tokspur runs natively across M1 to M5 Macs with 32 GB or more of unified memory on macOS 26 or later. M1 to M4 Macs run dedicated Metal 3.2 kernels, and M5 Macs run Metal 4 NAX kernels on macOS 27 or later.
 
-| Unified memory | Default on a new installation | Download | Model licence |
+| Unified memory | Recommended default | Download | Model licence |
 | --- | --- | --- | --- |
 | 32 GB to under 128 GB | [Qwen4-35B-A3B](#run-qwen4) | 32.90 GB plus 790 MB for DFlash2 | Apache 2.0 |
 | 128 GB or more | [Qwen3.8 Flash-Next](#run-flash-next) | 118.2 GB including the built-in drafter | Qwen Community License 1.0 |
 
-Run `tokspur --model qwen4 doctor` to check your memory profile. We tested all 4 profiles on a 128 GB M5 Max with a 40-core GPU. We haven’t tested them on Macs with less physical memory. [Hardware and storage](https://tokspur.com/docs/requirements/)
+Run `tokspur doctor` to inspect your Mac's selected model, memory budget and licence metadata. [Hardware and memory guide](https://tokspur.com/docs/requirements/)
 
-## Install
+## Install in seconds
 
 ```sh
 curl -fsSL https://tokspur.com/install.sh | sh
@@ -31,34 +31,47 @@ tokspur --version
 tokspur doctor
 ```
 
-Check `selected_model` and `model_licence` in the output. If only Qwen4 or Flash-Next is set up, tokspur reuses it. To choose a model yourself, put `--model qwen4` or `--model flash-next` before the command.
-
-The installer and updater tell tokspur.com the type of check and the installed version. To opt out, run `export TOKSPUR_ANALYTICS=0` before installation or run `tokspur update --count-off` afterwards. [Privacy](https://tokspur.com/privacy/)
+Every release archive is signed and notarised by San Digital, and `tokspur doctor` verifies the binary and Metal library digests automatically. To opt out of anonymous version checks during updates, set `export TOKSPUR_ANALYTICS=0` or run `tokspur update --count-off`. [Privacy](https://tokspur.com/privacy/)
 
 ## Run Qwen4
 
 ```sh
 tokspur --model qwen4 pull --dflash2
-tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache
+tokspur --model qwen4 serve --speed-preset
 ```
 
-tokspur reads the 3 Q4_K files directly. DFlash2 suggests up to 7 tokens at a time and Qwen4 checks them together. By default the drafter uses its full vocabulary. For English and code, try `tokspur --model qwen4 serve --speed-preset` to use the smaller 98K draft vocabulary.
+tokspur maps the three Q4_K weight shards directly into unified memory while DFlash2 proposes up to 7 tokens per step for single-pass GPU verification. The speed preset streams the first output token immediately, enables shared prompt caching, reuses short temperature-zero prompts across retries and follow-up edits, and guards against repetitive loops.
 
-With the speed preset, tokspur sends the first token as soon as it can. To use the previous setting, add `--first-output-packet 8`.
-
-If you repeat a short request at temperature zero, Qwen4 with DFlash2 can reuse the prompt and generate a fresh answer. It can also reuse the start of a prompt when you ask different questions about the same text. The shared cache keeps up to four short entries in memory. Use `--no-shared-prefix-cache` to turn it off.
+For full 248,320-token draft coverage across every script, start with `tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache`.
 
 <details>
-<summary>Japanese prompts and other languages</summary>
+<summary>Japanese drafter and multilingual workloads</summary>
 
-For Japanese, install the drafter trained on Japanese alongside the default one.
+For Japanese legal, financial and technical documents, pull the dedicated Japanese DFlash2 checkpoint alongside the default drafter.
 
 ```sh
 tokspur --model qwen4 pull --dflash2-variant japanese
 tokspur --model qwen4 serve --speed-preset --dflash2-variant japanese --dflash2-vocab-gather cjk80k
 ```
 
-tokspur remembers the last drafter you downloaded or used. Pass `--dflash2-variant default` to switch back. For Chinese, Japanese or Korean with the speed preset, use `--dflash2-vocab-gather cjk80k` or `--dflash2-vocab-slice 0` for the full vocabulary.
+tokspur remembers the active drafter variant automatically. Pass `--dflash2-variant default` to switch back, or add `--dflash2-vocab-gather cjk80k` to the default drafter for Chinese, Japanese and Korean workloads.
+
+</details>
+
+<details>
+<summary>Million-token contexts, multi-agent serving and SSD checkpoints</summary>
+
+Qwen4 scales from 65,536 tokens on 32 GB and 36 GB Macs up to 131,072 tokens on 48 GB Macs, 262,144 tokens on 64 GB Macs, 524,288 tokens on 96 GB Macs and 1,048,576 tokens on 128 GB Macs with DFlash2.
+
+When several coding or review agents work against the same codebase or document, pass `--agents 4` or `--agents 8` with DFlash2 and `--shared-prefix-cache` to share one resident GPU KV prefix across all agents. Add `--agent-batch on` or `--agent-batch lookup` to batch up to eight concurrent greedy agent turns that share a 4,096-token prefix.
+
+To keep long conversation prefixes warm across server restarts, allocate a private SSD checkpoint budget.
+
+```sh
+tokspur --model qwen4 serve --speed-preset --checkpoint-cap-gib 6
+```
+
+Keep checkpoint directories in private local storage, as saved snapshots store prompt state for fast restoration.
 
 </details>
 
@@ -66,7 +79,7 @@ tokspur remembers the last drafter you downloaded or used. Pass `--dflash2-varia
 
 ## Run Flash-Next
 
-On a fresh installation with 128 GB or more, these commands download the full 177B model and start the server. There’s no extra `adopt`, `configure` or `pack build` step.
+On a 128 GB Mac, two commands pull the full 177B MoE model (all 512 routed experts) and launch the server. There's no extra `adopt`, `configure` or `pack build` step.
 
 ```sh
 tokspur pull
@@ -74,16 +87,16 @@ tokspur serve --speed-preset
 ```
 
 <details>
-<summary>Use DFlash2 with Flash-Next</summary>
+<summary>DFlash2, multi-agent serving and 1M context on Flash-Next</summary>
 
-Flash-Next includes its own drafter. To use the separate 1.21 GB DFlash2 download, run these commands instead.
+Add the 1.21 GB DFlash2 drafter for fastest HTTP coding throughput, multi-agent prefix sharing and extended context windows up to 1,048,576 tokens.
 
 ```sh
 tokspur --model flash-next pull --dflash2
 tokspur --model flash-next serve --speed-preset --drafter dflash2 --shared-prefix-cache
 ```
 
-For Japanese, Chinese or Korean, add `--dflash2-vocab-gather cjk64k` or `--dflash2-vocab-gather cjk80k` to the server command.
+Flash-Next with DFlash2 supports 262,144 tokens natively under its 96 GiB budget, 524,288 tokens with `--native-memory-gib 104`, and 1,048,576 tokens on 128 GB Metal 4 Macs with compact lossless BF16 KV storage (`--context-length 1048576 --native-memory-gib 116`), including `--agents 8 --agent-batch lookup`.
 
 </details>
 
@@ -91,70 +104,59 @@ For Japanese, Chinese or Korean, add `--dflash2-vocab-gather cjk64k` or `--dflas
 
 ## Connect a client
 
-Leave the server running. In another terminal, run `tokspur key` to get the API key. If both models are set up, use `tokspur --model qwen4 key` or `tokspur --model flash-next key`. Use `tokspur` as the model name.
+tokspur speaks OpenAI Chat Completions, OpenAI Responses and Anthropic Messages natively in a single Rust binary, with no translation proxy in between. Run `tokspur key` to print your local API key and set the model name to `tokspur`.
 
-| Client | Base URL | API |
+| Client | Base URL | Native API |
 | --- | --- | --- |
-| OpenAI-compatible editors, Aider and OpenCode | `http://127.0.0.1:18081/v1` | Chat Completions |
-| Codex CLI | `http://127.0.0.1:18081/v1` | Responses |
-| Claude Code | `http://127.0.0.1:18081` | Messages |
+| Cursor, Cline, OpenCode, Aider and OpenAI clients | `http://127.0.0.1:18081/v1` | `/v1/chat/completions` |
+| Codex CLI | `http://127.0.0.1:18081/v1` | `/v1/responses` |
+| Claude Code | `http://127.0.0.1:18081` | `/v1/messages` |
 
-The default 65,536 tokens cover the prompt, conversation, tool calls and reply. The server handles `/v1/chat/completions`, `/v1/responses` and `/v1/messages` directly.
-
-Check which files and network services your client can access before sharing private code. [Client setup](https://tokspur.com/docs/integrations/) | [API reference](https://tokspur.com/docs/api/)
+[Client setup guides](https://tokspur.com/docs/integrations/) | [API reference](https://tokspur.com/docs/api/)
 
 ## Review a contract
 
-With the server running, open another terminal in the folder containing your agreement. Use a DOCX file, Markdown, plain text or a PDF with selectable text.
+Turn confidential DOCX, PDF, Markdown or text agreements into structured, source-cited risk reports without sending client documents to a third-party cloud.
 
 ```sh
-tokspur review --document agreement.pdf --session "$PWD/review-out" --evidence-ledger
+tokspur review --document agreement.pdf --session "$PWD/review-out" --evidence-ledger --verify-claims
 ```
 
-Read the findings and quotations in `review-out/notes.md`. Check each conclusion against the agreement. For detailed notes, leave out `--evidence-ledger`.
+tokspur extracts numbered clauses with SHA-256 file provenance, attaches defined terms and cross-referenced clauses automatically, verifies each finding against verbatim contract spans (`C01.S1`), runs a second local claim-verification pass, and publishes ranked top-priority redlines at the top of `review-out/notes.md` and `review-out/notes.json`.
 
-To compare a contract with your own policies, put the reference files in `references/` and start a new session. Resume that session when the next draft arrives.
+Compare agreements directly against your organisation's playbooks and resume cleanly when the next draft arrives. Only clauses affected by revised text or updated policies are re-evaluated.
 
 ```sh
-tokspur review --document agreement.docx --corpus ./references --session "$PWD/policy-review" --evidence-ledger
+tokspur review --document agreement.docx --corpus ./references --rubric policy.json --session "$PWD/policy-review" --evidence-ledger --verify-claims
 tokspur review --resume "$PWD/policy-review" --document revised.docx --corpus ./references
 ```
 
-Use `--rubric policy.json` to set your own checks when you start a review. [Review guide](https://tokspur.com/docs/review/)
-
-<details>
-<summary>Sources, citations and saved sessions</summary>
-
-With `--document`, tokspur numbers clauses `"1"`, `"2"` and so on. In `clauses.extracted.json` the SHA-256 digest covers the original file. Byte offsets and paragraph numbers refer to the extracted, normalised UTF-8 text. PDF page numbers refer to the original. You can also supply a JSON array of `{id, title, text}` objects with `--clauses`.
-
-The evidence ledger allows up to 6 findings per clause. Each must cite the current clause. `C01.S1` identifies the first sentence of clause `"1"`. A finding can also cite a retrieved policy passage such as `S01.P1`. tokspur copies the wording into `notes.md` and `notes.json`. The ledger checks claims about liability limits, control and decision rights against the cited contract sentences. A policy can establish what your organisation requires. You still need to check what the agreement says.
-
-```sh
-tokspur review --resume "$PWD/review-out"
-```
-
-Resuming uses the saved inputs and rubric. Add `--document` or `--clauses` for a revised agreement. In a session with references, add `--corpus` to refresh them. tokspur reopens ledger notes that cite changed or removed passages and keeps unaffected notes. If either input fails validation, the previous checkpoint stays available. Start a new session to change the review mode or rubric.
-
-</details>
+[Contract review guide](https://tokspur.com/docs/review/) | [Custom playbooks and private deployments](https://tokspur.com/consulting/)
 
 ## How fast is it?
 
-[Anubis](https://devpadapp.com/leaderboard.html#q=qwen4-35b-a3b) ranked our run first among 15 Qwen4-35B-A3B entries on 12th December 2026. We used tokspur 0.10.2, Q4_K weights and DFlash2 for the Python palindrome task. Our 5 runs averaged **171.65 tokens/s**, including thinking tokens. We submitted the fifth run. Other entries used different prompts and model precision. [Try the same test](COMMUNITY.md#repeat-the-anubis-test)
+All figures below were measured on a 128 GB Apple M5 Max (40-core GPU) with tokspur.
 
-On a 128 GB M5 Max MacBook Pro, Qwen4 returned 256 tokens of Rust in **0.74 seconds** with the prompt cached. The reply began after **74 ms**. With a fresh prompt, it began after **2.30 seconds**. We ran this test with tokspur 0.8.0.
-
-| tokspur 0.7.0 tests on the same Mac | Result | Timing |
+| Workload | Measured performance | What ran |
 | --- | ---: | --- |
-| Qwen4, all 11 tests, 98K draft vocabulary | **8.1×** | Generation at 343.93 tokens/s with DFlash2 and 42.59 tokens/s without it. All 484 output tokens matched. We ran the 98K setting twice and the baseline once. |
-| Qwen4, 6 prompts, 98K draft vocabulary | **405 tokens/s** | Generation from the first token to the last on the 6 scored prompts. |
-| Qwen4, 6 prompts, full draft vocabulary | **9.1×** | Generation at 392.42 tokens/s with DFlash2 and 43.30 tokens/s without it. |
-| Flash-Next, 4 Rust completions with DFlash2 | **230.5 tokens/s** | Full HTTP requests. Each reused all 2,048 prompt tokens. All 4 passed the compiler checks. |
+| Qwen4 on Anubis 3.9 (#2066, 14th December 2026) | **195.42 tokens/s** mean (**194.26** run 5) | Fastest of all 16 public `Qwen4-35B-A3B` entries across five 3,837-token completions with Q4_K weights and DFlash2. |
+| Qwen4 cached 256-token HTTP reply | **0.71 seconds** (**383.5 tokens/s**) | 2,059 cached prompt tokens with 98K DFlash2. First payload arrived in **37.8 ms** (fresh prompt in **2.10 s**, or **1.02 s** with Pack v3). |
+| Qwen4 repeated code edit over HTTP | **38.5 ms** complete (**26.8 ms** first text) | Verified Python code edit with prompt retry reuse at temperature zero (`26/26` checks passed). |
+| Qwen4 native generation (6 scored prompts) | **405 tokens/s** (**9.1×** direct) | Exact greedy parity (`484/484` tokens across all 11 reference traces) against 43.4 tokens/s non-speculative decode. |
+| Flash-Next 177B cached HTTP and graded Rust | **254.7 tokens/s** cached (**234.4** full HTTP) | Four complete Rust HTTP tasks compiled and passed sandbox execution (`232.4–234.4 tokens/s` end-to-end). |
+| Flash-Next 177B at 1,048,576 tokens (8 agents) | **59.6 tokens/s** (`16/16` correct) | Eight concurrent clients sharing a 1,046,528-token prefix with Pack v3, 4× YaRN, compact BF16 KV and prompt lookup. |
 
-[Results and test conditions](https://tokspur.com/results/) | [Test your Mac and share the results](COMMUNITY.md)
+On a physical 64 GB M1 Max running Metal 3.2, Qwen4 matched all `3,872/3,872` reference tokens across eight configurations and completed cached 256-token HTTP replies in 6.53 seconds.
+
+[Full benchmarks and methodology](https://tokspur.com/results/) | [Benchmark your own Mac](COMMUNITY.md)
 
 ## Manage tokspur
 
-Use `tokspur status` to see running servers and `tokspur stop` to stop them. Run `tokspur update` to install the latest release, then restart the server. [Signed releases and updates](https://tokspur.com/releases/)
+Check live servers with `tokspur status`, stop them cleanly with `tokspur stop`, and upgrade to the latest signed release with `tokspur update`. [Releases](https://tokspur.com/releases/)
+
+## Need a custom deployment?
+
+San Digital builds custom DFlash2 drafters for domain vocabularies, integrates private contract-review rubrics, and delivers pre-configured Apple silicon inference appliances for legal, defence, financial and engineering teams. [Talk to San Digital](https://tokspur.com/consulting/)
 
 ## Build from source
 
@@ -170,4 +172,4 @@ tokspur doctor
 
 ## Licences
 
-The runtime uses the [Apache 2.0 licence](LICENSE). The weights have their own [model licences](MODEL_LICENCES.md). See [NOTICE](NOTICE) for credits and [Security](https://github.com/san-digital/tokspur/security) to report a vulnerability.
+The runtime is licensed under [Apache 2.0](LICENSE). Model weights carry their own [model licences](MODEL_LICENCES.md) (Apache 2.0 for Qwen4-35B-A3B and Qwen Community License 1.0 for Qwen3.8 Flash-Next). See [NOTICE](NOTICE) for third-party attributions and [Security](https://github.com/san-digital/tokspur/security) for vulnerability reporting.

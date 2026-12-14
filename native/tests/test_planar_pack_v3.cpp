@@ -1651,6 +1651,17 @@ void test_qwen4_q4k_down_parity_and_pack_v3(const char* metallib) {
                     static_cast<void>(g.submit());
                     need(g.read(raw_hidden) == g.read(ordinary_hidden), "raw Q4_K gate/up differs from direct greedy");
                     need(g.read(raw_output) == g.read(ordinary_down), "raw Q4_K down differs from direct greedy");
+                    const auto planar_ord_hidden = a.zeros(vh2.bytes), planar_ord_output = a.zeros(vy2.bytes);
+                    g.begin();
+                    g.planar_moe_q4k_direct_m8(
+                        v_lo, v_hi, v_dn, vix,
+                        {vx, m, channels, uint64_t(channels) * 4u},
+                        {planar_ord_hidden, m * selected, hidden, uint64_t(hidden) * 4u},
+                        {planar_ord_output, m * selected, channels, uint64_t(channels) * 4u},
+                        experts, selected, MetalGraph::RawQ4kReduction::scalar_gemv);
+                    need(g.submit().dispatches == 2u, "scalar-order planar Q4_K known rows must use two dispatches");
+                    need(g.read(planar_ord_hidden) == g.read(ordinary_hidden), "planar Q4_K gate/up differs from direct greedy");
+                    need(g.read(planar_ord_output) == g.read(ordinary_down), "planar Q4_K down differs from direct greedy");
                 }
 #endif
             }

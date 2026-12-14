@@ -93,7 +93,11 @@ Request parse(std::string_view body, uint32_t prefix = 0, bool has_logits = fals
               uint32_t block = 0, bool sampling_matches = true) {
     return request(parse_json(body), prefix, small, block, allow, has_logits, continuable, sampling_matches);
 }
-struct FakeParkedLane { std::vector<uint32_t> tokens; bool has_logits; TargetSampling lane_sampling; };
+struct FakeParkedLane { std::vector<uint32_t> tokens; bool has_logits; TargetSampling lane_sampling;
+    bool retry_boundary = false, retry_root = false;
+    uint64_t last_access_tick = 0;
+    uint64_t ram_bytes() const { return 10; }
+};
 void check_parked_lanes() {
     const auto input = [](std::string_view body, bool enabled = true) {
         return request(parse_json(body), 0, 0, 0, false, false, false, true, 0, false, false,
@@ -129,6 +133,32 @@ void check_parked_lanes() {
     check(parked.find(inherited).first == 2, "unique longest history can adopt its seed");
     parked.lanes.push_back({{2,4,6,8}, true, same});
     check(parked.find(long_job).first == 2, "a parked conversation cannot consume the final input");
+    auto retry = input(R"({"tokens":[2,4],"lane_prompt":[2,4,6,8],"generate":0,"reset":true,"seed":9,"retry_prompt":false})");
+    refuses([&] { input(R"({"tokens":[2],"generate":0,"reset":true,"retry_prompt":true})", false); }, "unnegotiated retry");
+    refuses([&] { input(R"({"tokens":[2],"generate":0,"reset":false,"retry_prompt":true})"); }, "retry on append");
+    auto& root = parked.lanes.back();
+    check(!retry.exact_retry_match(root), "unrelated boundary");
+    root.retry_boundary = root.retry_root = true;
+    check(retry.exact_retry_match(root) && !long_job.exact_retry_match(root), "retry requires explicit opt-in");
+    root.has_logits = false;
+    check(!retry.exact_retry_match(root), "retry requires cached logits");
+    root.has_logits = true;
+    retry.lane_prompt.back() = 9;
+    check(!retry.exact_retry_match(root), "partial prompt incorrectly matched");
+    const std::vector<FakeParkedLane> active{root, {{2,4,6,8,10}, true, same}};
+    const std::vector<uint32_t> next{2,4,6,8,10,12};
+    auto plan = plan_parked_lane_admission(active, 20, 20, next, true, same, 10);
+    check(plan.pre_copy_evictions == std::vector<size_t>{1}, "a tool call must retain the retry root");
+    auto competing = active;
+    competing[1].last_access_tick = root.last_access_tick + 1;
+    const std::vector<uint32_t> unrelated{8,4,2};
+    plan = plan_parked_lane_admission(competing, 20, 20, unrelated, true, same, 10);
+    check(plan.pre_copy_evictions == std::vector<size_t>{1}, "a different template preserves the last retry root");
+    competing[1].retry_root = true;
+    plan = plan_parked_lane_admission(competing, 20, 20, unrelated, true, same, 10);
+    check(plan.pre_copy_evictions == std::vector<size_t>{0}, "older retries still yield space");
+    plan = plan_parked_lane_admission(competing, 20, 20, unrelated, true, same, 20);
+    check(plan.pre_copy_evictions == std::vector<size_t>({0,1}), "retry retention may not exceed the cache budget");
     parked.bytes = 237;
     check(parked.reclaim() == 237 && parked.bytes == 0 && parked.lanes.empty() && parked.evictions == 4, "parked reclaim must release every accounted entry");
     check(parked.reclaim() == 0 && parked.evictions == 4, "repeated parked reclaim must be idempotent");
@@ -565,6 +595,7 @@ def main():
         print(f"CPU protocol extracted, not compiled or executed: {fingerprint}")
         return
     unit = (
+        '#include "tokspur/context_length.hpp"\n'
         '#include "tokspur/graph.hpp"\n#include "tokspur/json.hpp"\n#include "tokspur/gguf.hpp"\n#include "tokspur/sampling.hpp"\n#include "tokspur/prompt_lookup.hpp"\n'
         "#include <algorithm>\n#include <array>\n#include <charconv>\n#include <cmath>\n#include <limits>\n"
         "#include <chrono>\n#include <iostream>\n#include <optional>\n#include <set>\n#include <variant>\n"

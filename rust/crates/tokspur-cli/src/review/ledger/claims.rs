@@ -1,6 +1,8 @@
 //! Match each guarded assertion to a single attributed passage. Neither the
 //! actor nor the polarity may be borrowed from another sentence or citation.
 
+mod consent;
+
 use super::{
     APPROVAL_VERBS, CHOICE_VERBS, DECISION_VERBS, EvidenceSpan, RubricGuards,
     ascii_lower_normalized, contains_word_seq, has_approval_authority_claim,
@@ -24,6 +26,8 @@ enum Claim {
     Decision,
     Choice,
     Approval,
+    // Permission to act without consent is distinct from inability to approve.
+    ConsentWaiver,
 }
 
 impl Claim {
@@ -55,9 +59,11 @@ impl Claim {
             ]
             .iter()
             .any(|v| word.starts_with(v)),
-            Self::Approval => ["approv", "consent", "veto", "authoris", "authoriz"]
-                .iter()
-                .any(|v| word.starts_with(v)),
+            Self::Approval | Self::ConsentWaiver => {
+                ["approv", "consent", "veto", "authoris", "authoriz"]
+                    .iter()
+                    .any(|v| word.starts_with(v))
+            }
         }
     }
 
@@ -67,7 +73,7 @@ impl Claim {
             Self::Control => &["管理下", "支配下"],
             Self::Decision => &["判断", "決定", "裁定", "確定"],
             Self::Choice => &["選定", "選択", "指定", "指名"],
-            Self::Approval => &["承認", "承諾", "同意", "許可", "認可"],
+            Self::Approval | Self::ConsentWaiver => &["承認", "承諾", "同意", "許可", "認可"],
         }
     }
 
@@ -78,6 +84,9 @@ impl Claim {
             }
             Self::Control => {
                 "The evidence does not establish who controls the cause. Describe the contractual allocation of risk."
+            }
+            Self::ConsentWaiver => {
+                "The cited evidence does not waive this party's consent. Check whose consent is waived."
             }
             Self::Decision if referral => {
                 "The evidence describes referral or reporting. State the referral and its risk without assigning decision authority."
@@ -169,12 +178,145 @@ fn english_actor(kind: Claim, words: &[&str], i: usize) -> Option<Party> {
     }
 }
 
+// In 乙は甲の個別同意を得ず… the topic is the actor, not the consent holder.
+// Match only the possessive immediately before the approval noun.
+fn consent_holder(before: &str) -> Option<Party> {
+    let (i, party) = before.rmatch_indices(['甲', '乙']).next()?;
+    // Permit adjacent modifiers and their particles, but never step over
+    // another person (甲の代理人の同意) or a predicate to reach an actor.
+    let mut modifiers = before[i + party.len()..].strip_prefix('の')?;
+    while !modifiers.is_empty() {
+        let rest = ["個別", "事前", "書面", "明示的", "明示"]
+            .iter()
+            .find_map(|s| modifiers.strip_prefix(s))?;
+        modifiers = ["による", "での", "かつ", "の", "な"]
+            .iter()
+            .find_map(|s| rest.strip_prefix(s))
+            .unwrap_or(rest);
+    }
+    Some(if party == "甲" {
+        Party::Customer
+    } else {
+        Party::Supplier
+    })
+}
+
+// Consume only a local waiver. The same negative ending can qualify a
+// later predicate, so a sentence-wide search would reverse the wrong claim.
+fn consent_waiver_len(tail: &str) -> Option<usize> {
+    for stem in [
+        "を得る必要は",
+        "を得る必要が",
+        "を必要とし",
+        "を条件とし",
+        "を要し",
+        "が必要",
+        "は必要",
+    ] {
+        if let Some(rest) = tail.strip_prefix(stem)
+            && let Some(ending) = ["ではない", "ではありません", "ない", "ありません", "ません"]
+                .iter()
+                .find(|ending| rest.starts_with(**ending))
+        {
+            return Some(stem.len() + ending.len());
+        }
+    }
+    [
+        "を得ず",
+        "を得ることなく",
+        "を得ないで",
+        "なく",
+        "なし",
+        "無し",
+        "は不要",
+        "が不要",
+    ]
+    .into_iter()
+    .find(|phrase| tail.starts_with(phrase))
+    .map(str::len)
+}
+
+// Resolve each explicit requirement or waiver at its own noun. Remove the
+// matched predicate from the working copy so a second approval still gets
+// its own check. The original quotation and byte offsets remain untouched.
+fn japanese_consent(raw: &mut String, mut emit: impl FnMut(Assertion)) -> bool {
+    let mut matched = false;
+    for noun in Claim::Approval.japanese_terms() {
+        let mut offset = 0;
+        while let Some(relative) = raw[offset..].find(noun) {
+            let pos = offset + relative;
+            offset = pos + noun.len();
+            let Some(holder) = consent_holder(&raw[..pos]) else {
+                continue;
+            };
+            let tail = &raw[offset..];
+            let waiver = consent_waiver_len(tail);
+            let required = [
+                "を要する",
+                "を要し",
+                "が必要",
+                "は必要",
+                "を得る必要がある",
+                "を必要と",
+                "を条件と",
+                "を得なければならない",
+            ]
+            .iter()
+            .any(|s| tail.starts_with(s));
+            if waiver.is_none() && !required {
+                continue;
+            }
+            // 「同意なしには変更できない」requires consent. Stop at the
+            // permitted action or its consequence, e.g. 変更できるため…できない.
+            // The first boundary wins, so 不可能 precedes its suffix 可能.
+            let prohibited = [
+                ("できる", false),
+                ("ため", false),
+                ("ので", false),
+                ("結果", false),
+                ("可能", false),
+                ("場合", false),
+                ("不可能", true),
+                ("できない", true),
+                ("できません", true),
+                ("てはならない", true),
+                ("禁止され", true),
+            ]
+            .into_iter()
+            .filter_map(|(word, denied)| tail.find(word).map(|i| (i, denied)))
+            .min()
+            .is_some_and(|(_, denied)| denied);
+            emit(Assertion {
+                kind: if waiver.is_some() && !prohibited {
+                    Claim::ConsentWaiver
+                } else {
+                    Claim::Approval
+                },
+                party: Some(holder),
+                scope: consent::japanese(raw, Some(offset + waiver.unwrap_or(0))),
+                recheck_consent: true,
+                negated: false,
+                ambiguous: false,
+            });
+            raw.replace_range(pos..offset + waiver.unwrap_or(0), " ");
+            offset = pos + 1;
+            matched = true;
+        }
+    }
+    matched
+}
+
 fn japanese_actor(kind: Claim, raw: &str) -> Option<Party> {
     let i = kind
         .japanese_terms()
         .iter()
         .filter_map(|term| raw.find(term))
         .min()?;
+    if kind == Claim::Approval
+        && let Some(holder) = consent_holder(&raw[..i])
+    {
+        return Some(holder);
+    }
     let tail = &raw[i..];
     let delegated = ["委ね", "付与", "一任", "与え", "留保", "専権"]
         .iter()
@@ -303,6 +445,13 @@ fn segments(text: &str) -> String {
         .replace("は、", "は")
         .replace("甲が、", "甲が")
         .replace("乙が、", "乙が")
+        .replace("ときに限り、", "ときに限り")
+        .replace("なく、", "なく")
+        .replace("なしに、", "なしに")
+        .replace("得ずに、", "得ずに")
+        .replace(", without ", " without ")
+        .replace("consent,", "consent")
+        .replace("approval,", "approval")
         .replace("甲の、", "甲の")
         .replace("乙の、", "乙の");
     // A comma immediately after the source introduction belongs to the
@@ -347,10 +496,13 @@ fn segments(text: &str) -> String {
     text
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Assertion {
     kind: Claim,
+    scope: consent::Scope,
     party: Option<Party>,
+    // Only the new holder checks can reopen a previously saved assertion.
+    recheck_consent: bool,
     negated: bool,
     ambiguous: bool,
 }
@@ -435,7 +587,17 @@ fn assertions(
     inherited: Option<(Party, bool)>,
     mut emit: impl FnMut(Assertion),
 ) {
-    let normal = raw.replace("甲は", "甲が").replace("乙は", "乙が");
+    let mut normal = raw.replace("甲は", "甲が").replace("乙は", "乙が");
+    let scoped_consent =
+        guards.require_express_authority && japanese_consent(&mut normal, &mut emit);
+    let en_consent = guards
+        .require_express_authority
+        .then(|| consent::english_consent(original))
+        .flatten();
+    let scoped_english = en_consent.is_some();
+    if let Some(assertion) = en_consent {
+        emit(assertion);
+    }
     let ja_negative = [
         "ではない",
         "ではなく",
@@ -522,6 +684,16 @@ fn assertions(
         emit(Assertion {
             kind,
             party,
+            scope: if kind != Claim::Approval || !evidence {
+                consent::Scope::default()
+            } else if original.is_empty() {
+                consent::japanese(raw, None)
+            } else {
+                consent::english(original, None)
+            },
+            // Older checks stopped at the first consent phrase and could
+            // miss a second approval within the same segment.
+            recheck_consent: scoped_consent && kind == Claim::Approval,
             negated: opposite ^ denied,
             ambiguous,
         });
@@ -566,9 +738,10 @@ fn assertions(
         {
             add(Claim::Choice, false);
         }
-        if has_approval_authority_claim(raw, words)
-            || modal_action(words, APPROVAL_VERBS)
-            || evidence && has_express_approval_authority(raw, words)
+        if !scoped_english
+            && (has_approval_authority_claim(raw, words)
+                || modal_action(words, APPROVAL_VERBS)
+                || evidence && has_express_approval_authority(raw, words))
         {
             add(Claim::Approval, false);
         }
@@ -675,7 +848,7 @@ fn visit(
                                     origin,
                                     Assertion {
                                         party: Some(party),
-                                        ..a
+                                        ..a.clone()
                                     },
                                 );
                             }
@@ -701,6 +874,7 @@ pub(super) fn check(
     contract: &[&EvidenceSpan],
     references: &[&EvidenceSpan],
     guards: &RubricGuards,
+    reopen_consent: Option<&mut bool>,
 ) -> Result<(), String> {
     if !guards.require_express_cap_for_unlimited
         && !guards.forbid_fault_attribution
@@ -710,7 +884,10 @@ pub(super) fn check(
     }
     let mut needed = Vec::new();
     visit(issue, guards, None, |source, a| {
-        if !needed.contains(&(source, a)) {
+        if !needed
+            .iter()
+            .any(|(origin, prev)| source == *origin && a == *prev)
+        {
             needed.push((source, a));
         }
     });
@@ -721,11 +898,12 @@ pub(super) fn check(
     for (source, cited) in [(Source::Contract, contract), (Source::Policy, references)] {
         for span in cited {
             referral |= visit(&span.quote, guards, Some(source), |origin, fact| {
-                needed.retain(|&(from, claim)| {
+                needed.retain(|(from, claim)| {
                     let actor_matches = !claim.ambiguous
                         && !fact.ambiguous
                         && (claim.party.is_none() || fact.party == claim.party);
-                    !(from == origin
+                    !(*from == origin
+                        && claim.scope.supported_by(&fact.scope)
                         && fact.kind == claim.kind
                         && fact.negated == claim.negated
                         && actor_matches)
@@ -735,6 +913,14 @@ pub(super) fn check(
                 return Ok(());
             }
         }
+    }
+    // Only newly checked consent assertions can requeue a saved note.
+    // Continue verifying all other claims and the stored evidence first.
+    if let Some(reopen) = reopen_consent
+        && needed.iter().all(|(_, a)| a.recheck_consent)
+    {
+        *reopen = true;
+        return Ok(());
     }
     Err(needed[0].1.kind.error(referral).to_owned())
 }
@@ -753,6 +939,7 @@ mod tests {
             &clause.spans.iter().collect::<Vec<_>>(),
             &refs,
             &RubricGuards::default(),
+            None,
         )
         .is_ok()
     }
@@ -1025,6 +1212,292 @@ mod tests {
         let signed = "The Supplier may not choose but may approve.";
         assert!(accepted(signed, None, "The Vendor may approve."));
         assert!(!accepted(signed, None, "The Vendor may choose."));
+    }
+
+    #[test]
+    fn japanese_consent_binds_to_the_holder_and_preserves_polarity() {
+        let source = "乙は甲の個別同意を得ずに納品先を変更できる。";
+        assert!(accepted(
+            source,
+            None,
+            "甲の個別同意なしに納品先を変更できる。"
+        ));
+        assert!(!accepted(
+            source,
+            None,
+            "乙の個別同意なしに納品先を変更できる。"
+        ));
+        for (actor, holder) in [("乙", "甲"), ("甲", "乙")] {
+            for (modifier, noun) in [
+                ("個別", "同意"),
+                ("事前の個別", "承諾"),
+                ("書面による", "承認"),
+                ("事前の書面", "承諾"),
+                ("事前の", "同意"),
+                ("事前書面", "同意"),
+                ("事前の書面による個別", "同意"),
+                ("書面での", "同意"),
+                ("明示的な", "同意"),
+                ("事前かつ個別の", "同意"),
+                ("個別かつ明示の", "承認"),
+                ("事前かつ書面による", "承諾"),
+            ] {
+                let consent = format!("{holder}の{modifier}{noun}");
+                let other = format!("{actor}の{modifier}{noun}");
+                let required = format!("{actor}は変更に{consent}を要する。");
+                let positive = format!("{consent}が必要である。");
+                assert!(accepted(&required, None, &positive));
+                assert!(!accepted(
+                    &required,
+                    None,
+                    &format!("{other}が必要である。")
+                ));
+                for waiver in [
+                    "を得ずに",
+                    "を得ず",
+                    "を得ることなく",
+                    "なしに",
+                    "なしで",
+                    "なく",
+                ] {
+                    let source = format!("{actor}は{consent}{waiver}変更できる。");
+                    let issue = format!("{consent}なしに変更できる。");
+                    assert!(accepted(&source, None, &issue), "{source}");
+                    assert!(!accepted(
+                        &source,
+                        Some(&issue),
+                        &format!("{other}なしに変更できる。")
+                    ));
+                    assert!(!accepted(&source, None, &positive));
+                    assert!(!accepted(&required, Some(&source), &issue));
+                    assert!(!accepted("変更の手続を定める。", None, &issue));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn japanese_consent_denials_do_not_establish_requirements() {
+        let source = "乙は甲の同意を得ずに変更できる。";
+        for denial in [
+            "を得る必要はない",
+            "を必要としない",
+            "を要しない",
+            "なく変更できる",
+        ] {
+            let waiver = format!("甲の同意{denial}。");
+            assert!(accepted(source, None, &waiver), "{waiver}");
+            assert!(!accepted(source, None, &format!("乙の同意{denial}。")));
+            assert!(!accepted(&waiver, None, "甲の同意が必要である。"));
+            assert!(!accepted("甲の同意が必要である。", None, &waiver));
+        }
+        let prohibition = "乙は甲の同意なしでは変更不可能である。";
+        assert!(!accepted(prohibition, None, "甲の同意なしで変更できる。"));
+        assert!(!accepted(source, None, prohibition));
+        assert!(accepted(prohibition, None, "甲の同意を得る必要がある。"));
+        assert!(!accepted(
+            "甲の代理人の同意なしで変更できる。",
+            None,
+            "甲の同意なしで変更できる。"
+        ));
+    }
+
+    #[test]
+    fn polite_denials_and_prohibitions_preserve_consent_polarity() {
+        let waiver = "甲の同意は不要である。";
+        let required = "甲の同意が必要である。";
+        for denial in [
+            "は必要ありません",
+            "は必要ではありません",
+            "を必要としません",
+            "を要しません",
+            "を得る必要はありません",
+            "が必要ありません",
+        ] {
+            let issue = format!("変更に甲の同意{denial}。");
+            assert!(!accepted(&issue, None, required), "{issue}");
+            assert!(!accepted(required, None, &issue), "{issue}");
+            assert!(accepted(&issue, None, waiver), "{issue}");
+            assert!(
+                accepted("変更に甲の同意は不要である。", None, &issue),
+                "{issue}"
+            );
+            assert!(
+                !accepted(waiver, None, &issue),
+                "a bare waiver cannot supply the governed action"
+            );
+        }
+        let prohibition = "甲の同意なしに納品先を変更することが禁止される。";
+        assert!(accepted(prohibition, None, required));
+        assert!(!accepted(prohibition, None, waiver));
+    }
+
+    #[test]
+    fn consent_waiver_leaves_other_approval_predicates_visible() {
+        let waiver = "乙は甲の同意なしに納品先を変更できる。";
+        let combined = "乙は甲の同意なしに納品先を変更できるし乙が代金を承認できる。";
+        assert!(!accepted(waiver, None, combined));
+        assert!(accepted(combined, None, "乙が代金を承認できる。"));
+        assert!(accepted(combined, None, combined));
+        assert!(!accepted(combined, None, "甲が代金を承認できる。"));
+    }
+
+    #[test]
+    fn consent_binds_actor_action_and_object_within_one_source_sentence() {
+        let jp = "乙は甲の個別同意を得ずに納品先を変更できる。";
+        for good in [
+            "乙は甲の同意なしで納品先を変更できる。",
+            "受注者は発注者の事前の承諾なく、配送先を変えられる。",
+            "甲の同意なしに納入先の変更が可能である。",
+        ] {
+            assert!(accepted(jp, None, good), "{good}");
+        }
+        for bad in [
+            "甲は甲の同意なしに納品先を変更できる。",
+            "乙は甲の同意なしに価格を変更できる。",
+            "乙は甲の同意なしに契約を解除できる。",
+            "乙は甲の同意なしに支払先を変更できる。",
+            "乙は甲の同意なしに価格変更が可能である。",
+        ] {
+            assert!(!accepted(jp, None, bad), "{bad}");
+        }
+        let en = "The Supplier may change the delivery destination without the Customer's prior written consent.";
+        for good in [
+            "The Vendor may alter the shipping address without the Buyer's approval.",
+            "Without the Customer’s consent, the Supplier can change the delivery location.",
+            "The Supplier can change the place of delivery without the consent of the Customer.",
+        ] {
+            assert!(accepted(en, None, good), "{good}");
+        }
+        for bad in [
+            "The Customer may change the delivery destination without the Customer's consent.",
+            "The Supplier may change the delivery address without the Supplier's approval.",
+            "The Supplier may change the price without the Customer's consent.",
+            "The Supplier may terminate the agreement without the Customer's consent.",
+            "The Supplier may change the delivery destination only with the Customer's consent.",
+        ] {
+            assert!(!accepted(en, Some(bad), bad), "{bad}");
+        }
+        let passive = "The delivery destination may be changed by the Supplier without the Customer's consent.";
+        for source in [en, passive] {
+            for good in [
+                "The delivery address can be changed by Supplier without Customer's consent.",
+                "The shipping address may be altered by Vendor without the Buyer's approval.",
+                "Supplier can modify the delivery location without Customer's consent.",
+                "The Supplier, without the Customer's consent, may alter the shipping address.",
+            ] {
+                assert!(accepted(source, None, good), "{source} / {good}");
+            }
+            for bad in [
+                "The price may be changed by Supplier without Customer's consent.",
+                "The price may be changed without the Customer's consent by Supplier.",
+                "The delivery date can be altered by Supplier without Customer's approval.",
+                "The agreement can be terminated by Supplier without Customer's consent.",
+                "The delivery location can be changed by Customer without Customer's consent.",
+                "The price can be changed without Customer's consent.",
+            ] {
+                assert!(!accepted(source, None, bad), "{source} / {bad}");
+            }
+        }
+        let price = "The Supplier can change the price without the Customer's consent.";
+        assert!(!accepted(
+            &format!("{en} The Supplier may adjust prices."),
+            None,
+            price
+        ));
+        assert!(accepted(
+            "The Vendor may revise fees without the Buyer's approval.",
+            None,
+            price
+        ));
+        let required = "乙は価格の変更に甲の書面承認を要する。";
+        assert!(accepted(
+            required,
+            None,
+            "乙は料金の改定に甲の承認が必要である。"
+        ));
+        assert!(!accepted(
+            required,
+            None,
+            "甲は価格の変更に甲の承認が必要である。"
+        ));
+        assert!(!accepted(
+            required,
+            None,
+            "乙は納品先の変更に甲の承認が必要である。"
+        ));
+    }
+
+    #[test]
+    fn japanese_waivers_are_local_to_consent() {
+        let source = "乙は甲の個別同意を得ずに銀行を選定できる。";
+        assert!(accepted(
+            source,
+            None,
+            "甲の個別同意なしに銀行を選定できるため事前に対処できない。"
+        ));
+        assert!(!accepted(
+            source,
+            None,
+            "乙の個別同意なしに銀行を選定できるため事前に対処できない。"
+        ));
+        assert!(!accepted(
+            source,
+            None,
+            "甲の個別同意なしに乙の書面承認を要する。"
+        ));
+        assert!(accepted(source, None, "乙が銀行を選定できる。"));
+        assert!(!accepted(source, None, "乙が銀行を選定できない。"));
+        assert!(!accepted(
+            source,
+            None,
+            "発注者の個別同意なしで変更できる。"
+        ));
+        assert!(accepted(
+            source,
+            None,
+            "発注者の個別同意なしで銀行を選定できる。"
+        ));
+        assert!(!accepted(
+            source,
+            None,
+            "受注者の個別同意なしで銀行を選定できる。"
+        ));
+        assert!(accepted(
+            "乙は通知なしに承認できる。",
+            None,
+            "乙は承認できる。"
+        ));
+        assert!(accepted(
+            "変更は書面による。",
+            None,
+            "甲の同意要件がなく手続が不明確である。"
+        ));
+        assert!(!accepted(
+            "甲は承認できない。",
+            None,
+            "甲の承認なしで変更できる。"
+        ));
+        assert!(!accepted(
+            "甲の同意なしには変更できない。",
+            None,
+            "甲の同意なしで変更できる。"
+        ));
+        assert!(!accepted(
+            "乙は甲の同意を得ずに変更できる。",
+            None,
+            "甲の同意なしには変更できない。"
+        ));
+        assert!(accepted(
+            "乙は甲の同意を得ずに変更できる。",
+            None,
+            "甲の同意なしに変更できるが、事前通知がない。"
+        ));
+        assert!(accepted(
+            "規程は別途定める。",
+            Some("乙は甲の個別同意を得ることなく変更できる。"),
+            "社内規程では甲の個別同意なしに変更できる。"
+        ));
     }
 
     #[test]

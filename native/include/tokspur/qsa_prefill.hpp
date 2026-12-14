@@ -22,5 +22,9 @@ QsaPrefillProjections qsa_prefill_projection_rows(const QsaPrefillScratch& scrat
 void encode_qsa_prefill_indexers(MetalGraph& graph,const QsaWeights& weights,const QsaPrefillScratch& scratch,GpuRowsF32 input,QsaShape shape);
 // Accepted sum and published cache prefix remain read-only. Only [base,base+rows) KV and newly completed pools may be dirtied. Full rollback of every observed capacity byte remains the caller's responsibility after drain.
 GpuRowsF32 encode_qsa_prefill_projected(MetalGraph& graph,const QsaWeights& weights,const QsaPrefillScratch& scratch,
-    const QsaCache& cache,GpuView accepted_sum,GpuView candidate_sum,uint32_t base,uint32_t rows,QsaShape shape,QsaPolicy policy);
+    const QsaCache& cache,GpuView accepted_sum,GpuView candidate_sum,uint32_t base,uint32_t rows,QsaShape shape,QsaPolicy policy,
+    const QsaBranches& branches={},bool defer_attention=false);
+// Complete already prepared query rows in one batch with independent causal limits.
+void encode_qsa_branches(MetalGraph&,const QsaPrefillScratch&,const QsaCache&,uint32_t base,uint32_t rows,
+    QsaShape,std::span<const QsaBranches>);
 } // namespace tokspur

@@ -1,0 +1,86 @@
+{
+  "type": "function",
+  "function": {
+    "name": "save_note",
+    "description": "Save the current clause. Cite its own C spans, optionally related C spans and separately retrieved references. Use omission for a missing protection.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "clause_id": {
+          "type": "string"
+        },
+        "findings": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "properties": {
+              "severity": {
+                "type": "string",
+                "enum": [
+                  "high",
+                  "medium",
+                  "low"
+                ]
+              },
+              "category": {
+                "type": "string",
+                "enum": [
+                  "regulatory_compliance",
+                  "liability_and_indemnity",
+                  "payment_and_pricing",
+                  "ip_and_confidentiality",
+                  "termination_and_remedies",
+                  "operations_and_governance"
+                ]
+              },
+              "contract_posture": {
+                "type": "string",
+                "enum": [
+                  "express_term",
+                  "omission"
+                ]
+              },
+              "contract_span_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "uniqueItems": true,
+                "minItems": 1
+              },
+              "reference_span_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "uniqueItems": true
+              },
+              "issue": {
+                "type": "string"
+              },
+              "replacement": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "severity",
+              "category",
+              "contract_posture",
+              "contract_span_ids",
+              "reference_span_ids",
+              "issue",
+              "replacement"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "clause_id",
+        "findings"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -149,7 +149,7 @@ public:
                 usingBlock:^(NSTextCheckingResult* match, NSMatchingFlags, BOOL* stop) {
                     @autoreleasepool {
                         if (!match) return;
-                        if (target->size() >= 1'000'000) { exceeded = true; *stop = YES; return; }
+                        if (target->size() >= 1'048'576) { exceeded = true; *stop = YES; return; }
                         if (match.range.location > last) target->push_back(utf8([normalized substringWithRange:NSMakeRange(last, match.range.location - last)]));
                         if (match.range.length) target->push_back(utf8([normalized substringWithRange:match.range]));
                         last = NSMaxRange(match.range);
@@ -392,7 +392,7 @@ int text_cli(int argc, char** argv) {
                 if (text) ids = tokenizer.encode(text->string());
                 else {
                     const auto& input = input_ids->array();
-                    require(input.size() <= 1'000'000, "decode token count exceeds limit");
+                    require(input.size() <= 1'048'576, "decode token count exceeds limit");
                     ids.reserve(input.size());
                     for (const auto& value : input) {
                         const auto id = value.unsigned_integer();

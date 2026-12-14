@@ -68,7 +68,7 @@ def case(tmp_path, package):
             write(root / name, f"Inert fixture notice: {name}\n".encode())
     checker = b'CPU_SUITES = tuple(("gguf numeric").split())\n'
     checker += b'METAL_SUITES = tuple(("graph stack").split())\n'
-    checker += b"PARKED_PROTOCOL_CHECKS = 17\n"
+    checker += b"PARKED_PROTOCOL_CHECKS = 27\n"
     write(root / "scripts/check_owned_gpu_experiments.py", checker)
     protocol = root / "scripts/check_owned_target_protocol.py"
     write(protocol, b"# inert fake protocol checker\n")
@@ -120,7 +120,7 @@ def case(tmp_path, package):
         )
     proof["commands"][5]["stdout"] = (
         "Owned CPU target protocol checks passed: 245\n"
-        "Owned CPU parked conversation checks passed: 17\n"
+        "Owned CPU parked conversation checks passed: 27\n"
         "Owned CPU target stack-experiment protocol checks passed: 76\n"
     )
     receipt = base / "verified build receipt.json"
@@ -198,10 +198,29 @@ def test_accept_current_protocol_output(current_protocol_output, package, case):
     assert args["output"].is_dir()
 
 
+@pytest.mark.parametrize("count", [17, 24])
+def test_stage_previous_parked_receipt(package, case, count):
+    args, proof, save = case
+    checker = args["source_root"] / "scripts/check_owned_gpu_experiments.py"
+    previous = checker.read_bytes().replace(
+        b"PARKED_PROTOCOL_CHECKS = 27", f"PARKED_PROTOCOL_CHECKS = {count}".encode()
+    )
+    checker.write_bytes(previous)
+    proof["harness_sha256"] = digest(previous)
+    command = proof["commands"][5]
+    command["stdout"] = command["stdout"].replace(
+        "parked conversation checks passed: 27",
+        f"parked conversation checks passed: {count}",
+    )
+    save()
+    package.stage(**args)
+    assert args["output"].is_dir()
+
+
 def test_stage_legacy_protocol_receipt(package, case):
     args, proof, save = case
     checker = args["source_root"] / "scripts/check_owned_gpu_experiments.py"
-    legacy = checker.read_bytes().replace(b"PARKED_PROTOCOL_CHECKS = 17\n", b"")
+    legacy = checker.read_bytes().replace(b"PARKED_PROTOCOL_CHECKS = 27\n", b"")
     checker.write_bytes(legacy)
     proof["harness_sha256"] = digest(legacy)
     proof["commands"][5]["stdout"] = (
@@ -315,6 +334,7 @@ def test_explicit_digests_required(package, case, field, bad):
         "command_wrong_artifact",
         "protocol_partial",
         "protocol_missing_parked",
+        "protocol_stale_parked",
         "protocol_old_stack",
         "protocol_duplicate",
         "link_missing",
@@ -375,7 +395,12 @@ def test_refuse_incomplete_or_drifted_proof_before_output(package, case, mutatio
         )
     elif mutation == "protocol_missing_parked":
         proof["commands"][5]["stdout"] = proof["commands"][5]["stdout"].replace(
-            "Owned CPU parked conversation checks passed: 17\n", ""
+            "Owned CPU parked conversation checks passed: 27\n", ""
+        )
+    elif mutation == "protocol_stale_parked":
+        proof["commands"][5]["stdout"] = proof["commands"][5]["stdout"].replace(
+            "parked conversation checks passed: 27",
+            "parked conversation checks passed: 24",
         )
     elif mutation == "protocol_old_stack":
         proof["commands"][5]["stdout"] = proof["commands"][5]["stdout"].replace(
