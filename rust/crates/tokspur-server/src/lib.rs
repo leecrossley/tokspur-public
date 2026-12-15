@@ -11,3 +11,8 @@ pub mod protocols;
 pub mod request_timing;
 pub mod serve;
 pub mod session;
+
+/// XNU `socket(2)` and `socketpair(2)` have no `SOCK_CLOEXEC` flag, so `posix_spawn`
+/// on a parallel unit-test thread can inherit a raw descriptor before `F_SETFD`.
+#[cfg(test)]
+pub(crate) static TEST_SUBPROCESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

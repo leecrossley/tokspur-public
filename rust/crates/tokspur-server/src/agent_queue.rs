@@ -34,6 +34,11 @@ impl<T> AgentQueue<T> {
         self.ready.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.ready.is_empty() && self.running == 0
+    }
+
     pub(crate) fn cooperative(&self) -> bool {
         self.agents > 1
     }
