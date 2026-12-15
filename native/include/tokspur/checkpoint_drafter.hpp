@@ -23,8 +23,9 @@ struct CheckpointDrafter {
     }
     void reset(uint32_t first) {
         if (dflash) {
-            if (first) throw FormatError("empty DFlash2 checkpoint has a nonzero frontier");
-            dflash->reset();
+            if (first || !dflash->write_ssd_cache_span(0, 0, 0, {})) {
+                throw FormatError("empty DFlash2 checkpoint has a nonzero frontier");
+            }
         } else if (mtp) mtp->reset(first);
     }
     bool matches(uint32_t prefix, uint32_t first, uint32_t rows) const {

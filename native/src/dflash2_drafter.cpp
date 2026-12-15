@@ -303,14 +303,11 @@ SampledSparseLaw build_selector_law(uint32_t vocab_size, std::span<const uint32_
     return SampledSparseLaw::from_grid_units(vocab_size, std::span(final_ids).first(out_n), std::span(units).first(out_n));
 }
 
-} // namespace
-
-DFlash2SelectorProposals dflash2_selector_proposals(std::span<const std::byte> selector_out, uint32_t count,
-    uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
-    DFlash2ProposalSchedule schedule) {
+DFlash2SelectorProposals dflash2_selector_proposals_strided(std::span<const std::byte> selector_out, uint64_t max_pos,
+    uint32_t count, uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy,
+    const SamplingRng& after_anchor, DFlash2ProposalSchedule schedule) {
     require(uint32_t(schedule) <= 1u, "unsupported DFlash2 proposal schedule");
-    const uint64_t max_pos = count <= 7u ? 7ull : 15ull;
-    require(count >= 1u && count <= 15u && anchor_id < vocabulary &&
+    require((max_pos == 7ull || max_pos == 15ull) && count >= 1u && count <= max_pos && anchor_id < vocabulary &&
         selector_out.size() == max_pos * 16ull * (sizeof(uint32_t) + sizeof(float)) + max_pos * 256ull * sizeof(float),
         "DFlash2 selector result geometry mismatch");
     const auto* candidates = reinterpret_cast<const uint32_t*>(selector_out.data());
@@ -368,6 +365,209 @@ DFlash2SelectorProposals dflash2_selector_proposals(std::span<const std::byte> s
     return out;
 }
 
+} // namespace
+
+DFlash2SelectorProposals dflash2_selector_proposals(std::span<const std::byte> selector_out, uint32_t count,
+    uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
+    DFlash2ProposalSchedule schedule) {
+    const uint64_t max_pos = count <= 7u ? 7ull : 15ull;
+    return dflash2_selector_proposals_strided(
+        selector_out, max_pos, count, vocabulary, base_position, anchor_id, policy, after_anchor, schedule);
+}
+
+std::array<float, 15> dflash2_selector_pre_draw_confidences(std::span<const std::byte> selector_out, uint32_t count,
+    uint32_t vocabulary, uint32_t anchor_id, const SamplingPolicy& policy, DFlash2ProposalSchedule schedule) {
+    require(uint32_t(schedule) <= 1u, "unsupported DFlash2 proposal schedule");
+    validate_policy(policy);
+    const uint64_t max_pos = count <= 7u ? 7ull : 15ull;
+    require(count >= 1u && count <= 15u && anchor_id < vocabulary &&
+        selector_out.size() == max_pos * 16ull * (sizeof(uint32_t) + sizeof(float)) + max_pos * 256ull * sizeof(float),
+        "DFlash2 selector result geometry mismatch");
+    const auto* candidates = reinterpret_cast<const uint32_t*>(selector_out.data());
+    const auto* unary = reinterpret_cast<const float*>(selector_out.data() + max_pos * 16ull * sizeof(uint32_t));
+    const auto* tables = reinterpret_cast<const float*>(selector_out.data() + max_pos * 16ull * (sizeof(uint32_t) + sizeof(float)));
+    for (uint32_t i = 0; i < count * 16u; ++i) {
+        require(finite_bits(unary[i]), "nonfinite DFlash2 selector unary score");
+    }
+    for (uint32_t i = 0; i < count * 16u * 16u; ++i) {
+        require(finite_bits(tables[i]), "nonfinite DFlash2 selector edge score");
+    }
+
+    std::array<float, 15> confidences{};
+    std::array<double, 16> pred_mass{};
+    pred_mass[0] = 1.0;
+
+    for (uint32_t pos = 0; pos < count; ++pos) {
+        std::array<uint32_t, 16> cands{};
+        const uint32_t* pos_cands = candidates + pos * 16u;
+        const float* pos_unary = unary + pos * 16u;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            cands[i] = pos_cands[i];
+            require(cands[i] < vocabulary, "DFlash2 selector candidate exceeds vocabulary");
+        }
+        {
+            std::array<uint32_t, 16> sorted_cands = cands;
+            std::sort(sorted_cands.begin(), sorted_cands.end());
+            for (uint32_t i = 1; i < 16u; ++i) {
+                require(sorted_cands[i] != sorted_cands[i - 1u], "DFlash2 selector emitted duplicate candidate");
+            }
+        }
+
+        SamplingPolicy pos_policy = policy;
+        if (schedule == DFlash2ProposalSchedule::horizon && policy.temperature > 0.0) {
+            pos_policy.temperature = horizon_temperature(pos, policy.temperature);
+            pos_policy.top_p = horizon_top_p(pos, policy.top_p);
+        }
+
+        const uint32_t max_pred = (pos == 0u) ? 1u : 16u;
+        double expected_conf = 0.0;
+        std::array<double, 16> next_pred_mass{};
+        for (uint32_t pred_idx = 0; pred_idx < max_pred; ++pred_idx) {
+            std::array<float, 16> scores{};
+            const float* pos_edges = tables + (pos * 16u + pred_idx) * 16u;
+            float best_score = -std::numeric_limits<float>::infinity();
+            for (uint32_t i = 0; i < 16u; ++i) {
+                scores[i] = pos_unary[i] + pos_edges[i];
+                require(finite_bits(scores[i]), "nonfinite DFlash2 candidate score");
+                best_score = std::max(best_score, scores[i]);
+            }
+            const double mass = pred_mass[pred_idx];
+            if (!(mass > 0.0)) continue;
+            expected_conf += mass * double(selector_controller_confidence(scores, best_score, schedule));
+            if (pos + 1u < count) {
+                const auto law = build_selector_law(vocabulary, cands, scores, pos_policy, schedule);
+                const auto ids = law.identifiers();
+                const auto units = law.mass_units();
+                for (uint32_t b = 0; b < law.size(); ++b) {
+                    const uint32_t tok = ids[b];
+                    uint32_t next_idx = 16u;
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        if (cands[i] == tok) {
+                            next_idx = i;
+                            break;
+                        }
+                    }
+                    require(next_idx < 16u, "DFlash2 selected token missing from candidate support");
+                    next_pred_mass[next_idx] += mass * std::ldexp(double(units[b]), -53);
+                }
+            }
+        }
+        confidences[pos] = float(std::clamp(expected_conf, 0.0, 1.0));
+        pred_mass = next_pred_mass;
+    }
+    return confidences;
+}
+
+uint32_t dflash2_choose_verify_rows(std::span<const float, 15> confidences,
+    const DFlash2VerifyBudget& verify_budget, const DFlash2VerifyRowSelectionOptions& options,
+    const DFlash2MeasuredBudget& measured_budget) {
+    require(options.evaluated_proposals >= 1u && options.evaluated_proposals <= 15u,
+        "DFlash2 verify row selection proposal count out of bounds");
+    const uint32_t cap_rows = std::clamp(options.max_verify_rows, 1u, 1u + options.evaluated_proposals);
+    const std::span<const float, DFlash2VerifyBudget::kPositions> first7_conf(
+        confidences.data(), DFlash2VerifyBudget::kPositions);
+    uint32_t verify_rows = cap_rows;
+    if (measured_budget) {
+        const uint32_t measured_cap = std::min(cap_rows, 8u);
+        verify_rows = measured_budget(options.base_position, first7_conf, measured_cap);
+        require(verify_rows >= 1u && verify_rows <= measured_cap,
+            "DFlash2 measured budget selected out-of-bounds row count");
+    } else if (options.adaptive_budget || options.qwen4_adaptive) {
+        if (cap_rows <= 8u) {
+            verify_rows = verify_budget.choose_verify_rows(first7_conf, cap_rows);
+            if (options.qwen4_adaptive && verify_rows >= 3u && verify_rows < cap_rows && first7_conf[0] >= 0.90f) {
+                float min_bridge = 1.0f;
+                for (uint32_t pos = verify_rows - 1u; pos + 1u < cap_rows; ++pos) {
+                    min_bridge = std::min(min_bridge, first7_conf[pos]);
+                    if (min_bridge < 0.25f) break;
+                    if (first7_conf[pos] >= 0.90f) {
+                        verify_rows = pos + 2u;
+                    }
+                }
+            }
+        } else {
+            const uint32_t base8 = verify_budget.choose_verify_rows(first7_conf, 8u);
+            if (base8 < 7u && !verify_budget.explores()) {
+                verify_rows = base8;
+            } else if (verify_budget.explores()) {
+                verify_rows = cap_rows;
+            } else {
+                const auto row_costs = verify_budget.costs();
+                const auto& acc = verify_budget.acceptance();
+                const float tail_intercept = std::max(acc.intercepts[DFlash2VerifyBudget::kPositions - 1u], -0.45f);
+                double survival = 1.0;
+                double expected_tokens = 1.0;
+                double best_efficiency = expected_tokens / std::max(double(row_costs[1]), 1.0e-9);
+                uint32_t best_rows = 1u;
+                for (uint32_t pos = 0; pos + 1u < cap_rows; ++pos) {
+                    const double q = std::clamp(double(confidences[pos]), 1.0e-6, 1.0 - 1.0e-6);
+                    const double intercept = pos < DFlash2VerifyBudget::kPositions
+                        ? double(acc.intercepts[pos])
+                        : double(tail_intercept);
+                    const double z = double(acc.slope) * std::log(q / (1.0 - q)) + intercept;
+                    const double p_prior = 1.0 / (1.0 + std::exp(-z));
+                    const double p = std::max(p_prior, q);
+                    survival *= p;
+                    expected_tokens += survival;
+                    const uint32_t rows = pos + 2u;
+                    const double row_cost = rows <= 8u
+                        ? double(row_costs[rows])
+                        : double(row_costs[8]) * (1.0 + 0.022 * double(rows - 8u));
+                    const double efficiency = expected_tokens / std::max(row_cost, 1.0e-9);
+                    if (efficiency > best_efficiency) {
+                        best_efficiency = efficiency;
+                        best_rows = rows;
+                    }
+                }
+                verify_rows = best_rows;
+            }
+        }
+    }
+    require(verify_rows >= 1u && verify_rows <= cap_rows, "DFlash2 verify budget selected out-of-bounds row count");
+    return verify_rows;
+}
+
+DFlash2AdaptiveSelectorProposals dflash2_adaptive_selector_proposals(
+    std::span<const std::byte> selector_out, uint32_t evaluated_count, uint32_t vocabulary,
+    uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
+    const DFlash2VerifyBudget& verify_budget, const DFlash2VerifyRowSelectionOptions& selection_options,
+    const DFlash2MeasuredBudget& measured_budget, DFlash2ProposalSchedule schedule) {
+    validate_policy(policy);
+    auto opts = selection_options;
+    opts.base_position = base_position;
+    opts.evaluated_proposals = evaluated_count;
+    if (policy.temperature == 0.0) {
+        auto drawn = dflash2_selector_proposals(
+            selector_out, evaluated_count, vocabulary, base_position, anchor_id, policy, after_anchor, schedule);
+        const uint32_t verify_rows = dflash2_choose_verify_rows(drawn.confidences, verify_budget, opts, measured_budget);
+        DFlash2AdaptiveSelectorProposals out{};
+        out.proposals = std::move(drawn.proposals);
+        out.confidences = drawn.confidences;
+        out.count = verify_rows - 1u;
+        out.random_after = std::move(drawn.random_after);
+        return out;
+    }
+
+    // Choose verification width causally from RNG-free pre-draw confidences before consuming any proposal entropy.
+    const auto pre_conf = dflash2_selector_pre_draw_confidences(
+        selector_out, evaluated_count, vocabulary, anchor_id, policy, schedule);
+    const uint32_t verify_rows = dflash2_choose_verify_rows(pre_conf, verify_budget, opts, measured_budget);
+    const uint32_t active_k = verify_rows - 1u;
+    DFlash2AdaptiveSelectorProposals out{};
+    out.confidences = pre_conf;
+    out.count = active_k;
+    if (active_k == 0u) {
+        out.random_after = after_anchor;
+        return out;
+    }
+    const uint64_t max_pos = evaluated_count <= 7u ? 7ull : 15ull;
+    auto drawn = dflash2_selector_proposals_strided(
+        selector_out, max_pos, active_k, vocabulary, base_position, anchor_id, policy, after_anchor, schedule);
+    out.proposals = std::move(drawn.proposals);
+    out.random_after = std::move(drawn.random_after);
+    return out;
+}
+
 void DFlash2ContextStage::prepare(GpuView storage, uint32_t width, uint32_t max_rows, DFlash2TapDtype tap_dtype) {
     require(!storage_.owner && storage.owner && width && width <= 16u * 2560u &&
         (max_rows == 8u || max_rows == 16u) && uint32_t(tap_dtype) <= 1u &&
@@ -421,6 +621,7 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
     : precision_(precision), tap_dtype_(tap_dtype), proposal_schedule_(proposal_schedule),
       ane_mode_(ane_mode), defer_context_(defer_context), gpu_(gpu),
       borrowed_output_weight_(borrowed_output_weight), max_context_(max_context) {
+    invalidate_all_ring_slots();
     try {
         require(precision == DFlash2Precision::q8_0 || precision == DFlash2Precision::bf16, "unsupported DFlash2 precision");
         require(uint32_t(tap_dtype) <= 1u, "unsupported DFlash2 tap_dtype");
@@ -512,9 +713,12 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
 
         SafetensorMmap st_file(directory / "model.safetensors");
         const std::string_view st_bytes_sv(reinterpret_cast<const char*>(st_file.data), size_t(st_file.size));
-        const std::string state_cfg_key = ane_mode_ == DFlash2AneMode::full
-            ? (checkpoint_sha256_ + ":ane-full-fp16")
-            : checkpoint_sha256_;
+        const auto value_layout = dflash2_metal_value_layout(kv_heads_, ane_mode_ == DFlash2AneMode::full);
+        const std::string state_cfg_key = checkpoint_sha256_ +
+            ":ane=" + std::string(dflash2_ane_mode_name(ane_mode_)) +
+            ":prec=" + (precision_ == DFlash2Precision::bf16 ? "bf16" : "q8_0") +
+            ":tap=" + (tap_dtype_ == DFlash2TapDtype::bf16 ? "bf16" : "fp32") +
+            ":vlayout=" + (value_layout == DFlash2ValueLayout::contiguous ? "contiguous" : "transposed");
         state_identity_sha256_ = dflash2_checkpoint_identity(
             bind_checkpoint_identity, state_cfg_key, st_bytes_sv, derived_pack::hash);
         uint64_t header_len = 0;
@@ -937,27 +1141,106 @@ DFlash2Drafter::DFlash2Drafter(MetalGraph& gpu, const std::filesystem::path& dir
     }
 }
 
-DFlash2Drafter::~DFlash2Drafter() {
-    if (ane_staged_future_.valid()) {
-        try { ane_staged_future_.wait(); } catch (...) {}
+struct DFlash2RingWriteFailureGuard {
+    DFlash2Drafter& drafter;
+    bool active = true;
+    void disarm() noexcept { active = false; }
+    ~DFlash2RingWriteFailureGuard() noexcept {
+        if (active) drafter.latch_ring_write_fault();
     }
+};
+
+DFlash2Drafter::~DFlash2Drafter() {
+    drain_staged_ane_prime();
     for (auto it = owned_views_.rbegin(); it != owned_views_.rend(); ++it) {
         try { gpu_.release(*it); } catch (...) {}
     }
 }
 
-void DFlash2Drafter::reset() noexcept {
+void DFlash2Drafter::drain_staged_ane_prime() noexcept {
     if (ane_staged_future_.valid()) {
         try { ane_staged_future_.wait(); } catch (...) {}
         ane_staged_future_ = {};
     }
     ane_staged_rows_ = 0;
     ane_staged_pack_batch_ = {};
+}
+
+void DFlash2Drafter::invalidate_all_ring_slots() noexcept {
+    ring_slot_pos_.fill(kInvalidRingPos);
+}
+
+void DFlash2Drafter::invalidate_ring_slots(uint32_t start_position, uint32_t rows) noexcept {
+    if (rows == 0u) return;
+    if (rows >= sliding_window_) {
+        invalidate_all_ring_slots();
+        return;
+    }
+    for (uint32_t i = 0; i < rows; ++i) {
+        ring_slot_pos_[(start_position + i) % sliding_window_] = kInvalidRingPos;
+    }
+}
+
+void DFlash2Drafter::invalidate_ring_positions_from(uint32_t start_position) noexcept {
+    for (auto& tag : ring_slot_pos_) {
+        if (tag != kInvalidRingPos && tag >= start_position) {
+            tag = kInvalidRingPos;
+        }
+    }
+}
+
+void DFlash2Drafter::mark_ring_slots_valid(uint32_t start_position, uint32_t rows) noexcept {
+    if (rows == 0u) return;
+    const uint32_t skip = rows > sliding_window_ ? (rows - sliding_window_) : 0u;
+    const uint32_t first_kept = start_position + skip;
+    const uint32_t kept = rows - skip;
+    for (uint32_t i = 0; i < kept; ++i) {
+        const uint32_t p = first_kept + i;
+        ring_slot_pos_[p % sliding_window_] = p;
+    }
+}
+
+void DFlash2Drafter::latch_ring_write_fault() noexcept {
+    drain_staged_ane_prime();
+    try { gpu_.abort(); } catch (...) {}
+    restore_cursor_ = {};
+    invalidate_all_ring_slots();
+    ring_faulted_ = true;
+}
+
+void DFlash2Drafter::maybe_clear_ring_fault_on_full_window() noexcept {
+    if (!ring_faulted_ || restore_cursor_.active || pending_context_.rows() > 0u) return;
+    if (context_len_ < sliding_window_) return;
+    const uint32_t first = first_absolute_position();
+    for (uint32_t p = first; p < context_len_; ++p) {
+        if (ring_slot_pos_[p % sliding_window_] != p) return;
+    }
+    ring_faulted_ = false;
+}
+
+void DFlash2Drafter::reset() noexcept {
+    drain_staged_ane_prime();
     context_len_ = 0;
+    restore_cursor_ = {};
+    ring_faulted_ = false;
+    invalidate_all_ring_slots();
     pending_context_.clear();
-    verify_budget_.reset();
-    consecutive_full_accepts_ = 0;
-    optimistic_burst_ = true;
+    reset_controller_state();
+}
+
+bool DFlash2Drafter::ring_window_clean() const noexcept {
+    if (ring_faulted_ || restore_cursor_.active) return false;
+    const uint32_t rows = cache_rows();
+    if (rows == 0u) return true;
+    const uint32_t first = first_absolute_position();
+    const uint32_t pend_rows = pending_context_.rows();
+    const uint32_t pend_start = pending_context_.start();
+    const uint32_t pend_end = pend_start + pend_rows;
+    for (uint32_t p = first; p < context_len_; ++p) {
+        if (pend_rows > 0u && p >= pend_start && p < pend_end) continue;
+        if (ring_slot_pos_[p % sliding_window_] != p) return false;
+    }
+    return true;
 }
 
 uint64_t DFlash2Drafter::ssd_cache_bytes(uint32_t rows) const {
@@ -965,57 +1248,21 @@ uint64_t DFlash2Drafter::ssd_cache_bytes(uint32_t rows) const {
     return uint64_t(rows) * kv_heads_ * head_dim_ * sizeof(uint16_t) * 2 * num_layers_;
 }
 
-namespace {
-
-template <class Copy>
-bool visit_canonical_fp16_rings(
-    const DFlash2CheckpointLayout& layout,
-    uint64_t offset,
-    uint64_t length,
-    Copy&& copy) {
-    if (!layout.valid() || offset > layout.bytes() || length > layout.bytes() - offset) return false;
-    if (!length) return true;
-    const uint64_t plane = uint64_t(layout.rows) * layout.heads * layout.width * 2ull;
-    const uint64_t row_bytes = uint64_t(layout.width) * 2ull;
-    const uint64_t first_bytes =
-        uint64_t(std::min(layout.rows, layout.window - layout.first % layout.window)) * row_bytes;
-    for (uint32_t layer = 0; layer < layout.layers; ++layer) {
-        for (uint32_t value = 0; value < 2; ++value) {
-            const uint64_t base = (uint64_t(layer) * 2ull + value) * plane;
-            for (uint32_t stream = 0; stream < layout.heads; ++stream) {
-                for (uint32_t part = 0; part < 2; ++part) {
-                    const uint64_t begin = base + uint64_t(stream) * layout.rows * row_bytes + (part ? first_bytes : 0ull);
-                    const uint64_t end = begin + (part ? uint64_t(layout.rows) * row_bytes - first_bytes : first_bytes);
-                    const uint64_t lo = std::max(begin, offset);
-                    const uint64_t hi = std::min(end, offset + length);
-                    const uint64_t physical =
-                        uint64_t(stream) * layout.window * row_bytes +
-                        (part ? 0ull : uint64_t(layout.first % layout.window) * row_bytes);
-                    if (lo < hi && !copy(layer, value != 0, physical + lo - begin, lo - offset, hi - lo)) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    return true;
-}
-
-} // namespace
-
 bool DFlash2Drafter::read_ssd_cache_span(uint64_t offset, std::span<std::byte> target) {
+    if (restore_cursor_.active || ring_faulted_) return false;
     // Materialise pending accepted features before recording the context frontier. The same flush is already required before the next draft.
-    static_cast<void>(flush_context());
-    const DFlash2CheckpointLayout layout{first_absolute_position(), cache_rows(), sliding_window_, num_layers_, kv_heads_, head_dim_, max_context_};
-    const auto visit_fn = [&](auto&& fn) {
-        return ane_mode_ == DFlash2AneMode::full
-            ? visit_canonical_fp16_rings(layout, offset, target.size(), std::forward<decltype(fn)>(fn))
-            : layout.visit(offset, target.size(), std::forward<decltype(fn)>(fn));
-    };
+    if (pending_context_.rows() > 0u) {
+        if (!ring_window_clean()) return false;
+        static_cast<void>(flush_context());
+    }
+    if (!ring_window_clean()) return false;
+    const DFlash2CheckpointLayout layout{
+        first_absolute_position(), cache_rows(), sliding_window_, num_layers_, kv_heads_, head_dim_, max_context_,
+        dflash2_metal_value_layout(kv_heads_, ane_mode_ == DFlash2AneMode::full)};
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
     if (gpu_.carrier_gpu_readback_enabled()) {
         std::vector<CarrierStateRead> reads; reads.reserve(8192);
-        const bool valid = visit_fn([&](uint32_t layer, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
+        const bool valid = layout.visit(offset, target.size(), [&](uint32_t layer, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
             if (reads.size() == 8192) return false;
             reads.push_back({value ? layers_[layer].ring_v : layers_[layer].ring_k, physical, bytes, request}); return true;
         });
@@ -1024,46 +1271,86 @@ bool DFlash2Drafter::read_ssd_cache_span(uint64_t offset, std::span<std::byte> t
         return true;
     }
 #endif
-    return visit_fn([&](uint32_t layer, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
+    return layout.visit(offset, target.size(), [&](uint32_t layer, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
         gpu_.read_bytes(value ? layers_[layer].ring_v : layers_[layer].ring_k, physical, target.subspan(size_t(request), size_t(bytes)));
         return true;
     });
 }
 
 bool DFlash2Drafter::write_ssd_cache_span(uint32_t first, uint32_t rows, uint64_t offset, std::span<const std::byte> source) {
-    const DFlash2CheckpointLayout layout{first, rows, sliding_window_, num_layers_, kv_heads_, head_dim_, max_context_};
-    if (!layout.valid() || offset > layout.bytes() || source.size() > layout.bytes() - offset) return false;
-    if (offset && (context_len_ != first + rows || pending_context_.rows())) return false;
-    if (!offset) {
-        if (ane_staged_future_.valid()) {
-            try { ane_staged_future_.wait(); } catch (...) {}
-            ane_staged_future_ = {};
+    const auto fail_active_restore = [&]() noexcept -> bool {
+        if (restore_cursor_.active) {
+            restore_cursor_ = {};
+            invalidate_all_ring_slots();
+            context_len_ = 0;
+            ring_faulted_ = true;
         }
-        ane_staged_rows_ = 0;
-        ane_staged_pack_batch_ = {};
-        context_len_ = first + rows;
-        pending_context_.clear();
-        consecutive_full_accepts_ = 0;
-    }
-    const auto copy_fn = [&](uint32_t layer, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
-        gpu_.write_bytes(value ? layers_[layer].ring_v : layers_[layer].ring_k, physical, source.subspan(size_t(request), size_t(bytes)));
-        return true;
+        return false;
     };
-    return ane_mode_ == DFlash2AneMode::full
-        ? visit_canonical_fp16_rings(layout, offset, source.size(), copy_fn)
-        : layout.visit(offset, source.size(), copy_fn);
+    const DFlash2CheckpointLayout layout{
+        first, rows, sliding_window_, num_layers_, kv_heads_, head_dim_, max_context_,
+        dflash2_metal_value_layout(kv_heads_, ane_mode_ == DFlash2AneMode::full)};
+    if (!layout.valid() || offset > layout.bytes() || source.size() > layout.bytes() - offset) {
+        return fail_active_restore();
+    }
+    if (rows == 0u) {
+        if (offset != 0u || !source.empty()) return fail_active_restore();
+        drain_staged_ane_prime();
+        pending_context_.clear();
+        restore_cursor_ = {};
+        invalidate_all_ring_slots();
+        ring_faulted_ = false;
+        context_len_ = 0;
+        return true;
+    }
+    if (source.empty()) {
+        return fail_active_restore();
+    }
+    if (offset == 0u) {
+        drain_staged_ane_prime();
+        pending_context_.clear();
+        invalidate_all_ring_slots();
+        context_len_ = 0;
+        restore_cursor_ = {true, first, rows, 0u};
+    } else if (!restore_cursor_.active || restore_cursor_.first != first || restore_cursor_.rows != rows ||
+               restore_cursor_.next_offset != offset || pending_context_.rows() > 0u) {
+        return fail_active_restore();
+    }
+    bool ok = false;
+    try {
+        ok = layout.visit(offset, source.size(), [&](uint32_t layer, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
+            gpu_.write_bytes(value ? layers_[layer].ring_v : layers_[layer].ring_k, physical, source.subspan(size_t(request), size_t(bytes)));
+            return true;
+        });
+    } catch (...) {
+        restore_cursor_ = {};
+        invalidate_all_ring_slots();
+        context_len_ = 0;
+        ring_faulted_ = true;
+        throw;
+    }
+    if (!ok) {
+        return fail_active_restore();
+    }
+    restore_cursor_.next_offset += source.size();
+    if (restore_cursor_.next_offset == layout.bytes()) {
+        restore_cursor_ = {};
+        context_len_ = first + rows;
+        ring_faulted_ = false;
+        mark_ring_slots_valid(first, rows);
+    }
+    return true;
 }
 
 void DFlash2Drafter::truncate(uint32_t position) {
+    require(!restore_cursor_.active, "DFlash2 checkpoint restore is incomplete");
     require(position <= context_len_, "cannot extend DFlash2 context via truncate");
     context_len_ = position;
+    invalidate_ring_positions_from(position);
     pending_context_.truncate(position);
     if (ane_staged_future_.valid()) {
         if (pending_context_.rows() == 0u) {
-            try { ane_staged_future_.wait(); } catch (...) {}
-            ane_staged_future_ = {};
-            ane_staged_rows_ = 0;
-            ane_staged_pack_batch_ = {};
+            drain_staged_ane_prime();
         } else {
             ane_staged_rows_ = pending_context_.rows();
         }
@@ -1073,6 +1360,7 @@ void DFlash2Drafter::truncate(uint32_t position) {
 }
 
 void DFlash2Drafter::set_max_drafts(uint32_t max_drafts) {
+    require(!execution_configuration_sealed_, "DFlash2 execution configuration is sealed");
     const uint32_t max_allowed = ane_mode_ == DFlash2AneMode::full
         ? std::min(checkpoint_block_size_ - 1u, 7u)
         : (checkpoint_block_size_ - 1u);
@@ -1082,8 +1370,12 @@ void DFlash2Drafter::set_max_drafts(uint32_t max_drafts) {
 }
 
 void DFlash2Drafter::set_proposal_schedule(DFlash2ProposalSchedule schedule) {
+    require(!execution_configuration_sealed_, "DFlash2 execution configuration is sealed");
     require(uint32_t(schedule) <= 1u, "unsupported DFlash2 proposal_schedule");
-    proposal_schedule_ = schedule;
+    if (schedule != proposal_schedule_) {
+        proposal_schedule_ = schedule;
+        reset_controller_state();
+    }
 }
 
 uint32_t DFlash2Drafter::burst_max_drafts() const noexcept {
@@ -1134,6 +1426,7 @@ void DFlash2Drafter::release_draft_vocab_gather() {
 }
 
 void DFlash2Drafter::configure_draft_vocab_slice(uint32_t slice_vocab) {
+    require(!execution_configuration_sealed_, "DFlash2 execution configuration is sealed");
     release_draft_vocab_gather();
     if (slice_vocab == 0u || slice_vocab == vocab_size_) {
         active_output_weight_ = borrowed_output_weight_;
@@ -1147,6 +1440,7 @@ void DFlash2Drafter::configure_draft_vocab_slice(uint32_t slice_vocab) {
 }
 
 void DFlash2Drafter::configure_draft_vocab_gather(std::span<const uint32_t> token_ids, bool prompt_delta) {
+    require(!execution_configuration_sealed_, "DFlash2 execution configuration is sealed");
     require(token_ids.size() >= 256u && token_ids.size() < vocab_size_ && (token_ids.size() % 32u) == 0u,
         "DFlash2 gathered draft vocabulary must hold a multiple of 32 token IDs in [256, vocab_size)");
     for (size_t i = 0; i < token_ids.size(); ++i)
@@ -1321,6 +1615,7 @@ void DFlash2Drafter::encode_context_commit_chunk(GpuView captured_target_hidden,
 }
 
 void DFlash2Drafter::stage_context_commit(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position) {
+    require(!restore_cursor_.active, "DFlash2 checkpoint restore is incomplete");
     require(defer_context_, "DFlash2 deferred context is not enabled");
     require(rows > 0 && rows <= checkpoint_block_size_, "DFlash2 stage_context_commit row count exceeds block capacity");
     require(start_position == context_len_, "DFlash2 context continuity mismatch in stage_context_commit");
@@ -1329,13 +1624,23 @@ void DFlash2Drafter::stage_context_commit(GpuView captured_target_hidden, uint32
     require(captured_target_hidden.bytes >= uint64_t(rows) * row_bytes, "DFlash2 captured target hidden buffer too small");
     pending_context_.stage(gpu_, captured_target_hidden, rows, start_position);
     if (ane_mode_ != DFlash2AneMode::off) {
-        launch_staged_ane_prime(rows, start_position);
+        try {
+            launch_staged_ane_prime(rows, start_position);
+        } catch (...) {
+            pending_context_.clear();
+            throw;
+        }
     }
     context_len_ = start_position + rows;
 }
 
 BatchResult DFlash2Drafter::flush_context() {
     if (!pending_context_.rows()) return {};
+    require(!restore_cursor_.active, "DFlash2 checkpoint restore is incomplete");
+    const uint32_t start = pending_context_.start();
+    const uint32_t rows = pending_context_.rows();
+    DFlash2RingWriteFailureGuard write_guard{*this};
+    invalidate_ring_slots(start, rows);
     BatchResult pre{};
     if (ane_mode_ != DFlash2AneMode::off) {
         pre = await_staged_ane_prime();
@@ -1344,28 +1649,27 @@ BatchResult DFlash2Drafter::flush_context() {
         MetalGraph& g;
         ~ScopeGuard() { try { g.set_dflash2_scope(false); } catch (...) {} }
     };
-    TOKSPUR_OPERATOR_CONTEXT(gpu_, "dflash2_context", -1, pending_context_.start(), pending_context_.rows());
+    TOKSPUR_OPERATOR_CONTEXT(gpu_, "dflash2_context", -1, start, rows);
     gpu_.begin();
     ScopeGuard guard{gpu_};
     gpu_.set_dflash2_scope(true);
-    try {
-        encode_context_commit_chunk(pending_context_.storage(), pending_context_.rows(), pending_context_.start());
-        TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "flush_context", {pending_context_.rows(), hidden_size_, num_layers_, 0});
-        auto batch = gpu_.submit();
-        batch.dispatches += pre.dispatches;
-        batch.gpu_ms += pre.gpu_ms;
-        batch.wall_ms += pre.wall_ms;
-        batch.capture_executes += pre.capture_executes;
-        pending_context_.clear();
-        return batch;
-    } catch (...) {
-        try { gpu_.abort(); } catch (...) {}
-        throw;
-    }
+    encode_context_commit_chunk(pending_context_.storage(), rows, start);
+    TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "flush_context", {rows, hidden_size_, num_layers_, 0});
+    auto batch = gpu_.submit();
+    batch.dispatches += pre.dispatches;
+    batch.gpu_ms += pre.gpu_ms;
+    batch.wall_ms += pre.wall_ms;
+    batch.capture_executes += pre.capture_executes;
+    mark_ring_slots_valid(start, rows);
+    pending_context_.clear();
+    maybe_clear_ring_fault_on_full_window();
+    write_guard.disarm();
+    return batch;
 }
 
 BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position,
                                            uint64_t remaining_after) {
+    require(!restore_cursor_.active, "DFlash2 checkpoint restore is incomplete");
     require(rows > 0, "DFlash2 commit_context requires at least one row");
     require(start_position <= context_len_, "DFlash2 commit_context start_position leaves a context gap");
     const uint32_t target_concat = uint32_t(target_layer_ids_.size()) * hidden_size_;
@@ -1374,16 +1678,22 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
     const auto plan = dflash2_context_commit_plan(rows, remaining_after, sliding_window_);
     BatchResult total{};
     if (plan.discard_pending) {
-        if (ane_staged_future_.valid()) {
-            try { ane_staged_future_.wait(); } catch (...) {}
-            ane_staged_future_ = {};
-        }
-        ane_staged_rows_ = 0;
-        ane_staged_pack_batch_ = {};
+        drain_staged_ane_prime();
         pending_context_.clear();
     } else {
         total = flush_context();
     }
+    if (start_position < context_len_) {
+        invalidate_ring_positions_from(start_position);
+    }
+    const uint32_t kept_rows = rows - plan.keep_from;
+    if (kept_rows == 0u) {
+        context_len_ = start_position + rows;
+        return total;
+    }
+    const uint32_t write_start = start_position + plan.keep_from;
+    DFlash2RingWriteFailureGuard write_guard{*this};
+    invalidate_ring_slots(write_start, kept_rows);
     struct ScopeGuard {
         MetalGraph& g;
         ~ScopeGuard() { try { g.set_dflash2_scope(false); } catch (...) {} }
@@ -1397,27 +1707,17 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
             total.capture_executes += part.capture_executes;
         };
         const bool bf16_in = tap_dtype_ == DFlash2TapDtype::bf16;
-        const uint32_t kept_rows = rows - plan.keep_from;
-        if (kept_rows == 0u) {
-            context_len_ = start_position + rows;
-            return total;
-        }
         if (kept_rows <= 32u) {
-            const uint32_t pos = start_position + plan.keep_from;
+            const uint32_t pos = write_start;
             const auto in_slice = gpu_.slice(captured_target_hidden, uint64_t(plan.keep_from) * row_bytes, uint64_t(kept_rows) * row_bytes);
             {
                 TOKSPUR_OPERATOR_CONTEXT(gpu_, "dflash2_context", -1, pos, kept_rows);
                 gpu_.begin();
                 ScopeGuard guard{gpu_};
                 gpu_.set_dflash2_scope(true);
-                try {
-                    gpu_.dflash2_pack_taps_nchw_f16(in_slice, ane_prime32_in_view_, kept_rows, target_concat, 32u, row_bytes, bf16_in);
-                    TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "pack_taps_nchw_32", {kept_rows, target_concat, 32u, 0u});
-                    add_batch(gpu_.submit());
-                } catch (...) {
-                    try { gpu_.abort(); } catch (...) {}
-                    throw;
-                }
+                gpu_.dflash2_pack_taps_nchw_f16(in_slice, ane_prime32_in_view_, kept_rows, target_concat, 32u, row_bytes, bf16_in);
+                TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "pack_taps_nchw_32", {kept_rows, target_concat, 32u, 0u});
+                add_batch(gpu_.submit());
             }
             const std::array<AneNamedTensorBinding, 1> in_bind{{{"taps_nchw", ane_prime32_in_.get()}}};
             const std::array<AneNamedMutableTensorBinding, 1> out_bind{{{"context_kv", ane_prime32_out_.get()}}};
@@ -1429,16 +1729,14 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
                 gpu_.begin();
                 ScopeGuard guard{gpu_};
                 gpu_.set_dflash2_scope(true);
-                try {
-                    encode_ane_context_kv_scatter(ane_prime32_out_view_, 32u, kept_rows, pos);
-                    TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {kept_rows, target_concat, hidden_size_, num_layers_});
-                    add_batch(gpu_.submit());
-                } catch (...) {
-                    try { gpu_.abort(); } catch (...) {}
-                    throw;
-                }
+                encode_ane_context_kv_scatter(ane_prime32_out_view_, 32u, kept_rows, pos);
+                TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {kept_rows, target_concat, hidden_size_, num_layers_});
+                add_batch(gpu_.submit());
             }
+            mark_ring_slots_valid(pos, kept_rows);
             context_len_ = start_position + rows;
+            maybe_clear_ring_fault_on_full_window();
+            write_guard.disarm();
             return total;
         }
 
@@ -1474,14 +1772,9 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
             gpu_.begin();
             ScopeGuard guard{gpu_};
             gpu_.set_dflash2_scope(true);
-            try {
-                gpu_.dflash2_pack_taps_nchw_f16(in_slice, ane_prime512_in_views_[c0.slot], c0.count, target_concat, 512u, row_bytes, bf16_in);
-                TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "pack_taps_nchw_512", {c0.count, target_concat, 512u, c0.slot});
-                add_batch(gpu_.submit());
-            } catch (...) {
-                try { gpu_.abort(); } catch (...) {}
-                throw;
-            }
+            gpu_.dflash2_pack_taps_nchw_f16(in_slice, ane_prime512_in_views_[c0.slot], c0.count, target_concat, 512u, row_bytes, bf16_in);
+            TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "pack_taps_nchw_512", {c0.count, target_concat, 512u, c0.slot});
+            add_batch(gpu_.submit());
             inflight = launch_512(c0);
         }
 
@@ -1496,14 +1789,9 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
                     gpu_.begin();
                     ScopeGuard guard{gpu_};
                     gpu_.set_dflash2_scope(true);
-                    try {
-                        gpu_.dflash2_pack_taps_nchw_f16(cur_in_slice, ane_prime512_in_views_[cur.slot], cur.count, target_concat, 512u, row_bytes, bf16_in);
-                        TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "pack_taps_nchw_512", {cur.count, target_concat, 512u, cur.slot});
-                        add_batch(gpu_.submit());
-                    } catch (...) {
-                        try { gpu_.abort(); } catch (...) {}
-                        throw;
-                    }
+                    gpu_.dflash2_pack_taps_nchw_f16(cur_in_slice, ane_prime512_in_views_[cur.slot], cur.count, target_concat, 512u, row_bytes, bf16_in);
+                    TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "pack_taps_nchw_512", {cur.count, target_concat, 512u, cur.slot});
+                    add_batch(gpu_.submit());
                 }
                 const auto ane_res = inflight.get();
                 total.wall_ms += ane_res.ane_predict_ms;
@@ -1515,14 +1803,9 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
                     gpu_.begin();
                     ScopeGuard guard{gpu_};
                     gpu_.set_dflash2_scope(true);
-                    try {
-                        encode_ane_context_kv_scatter(ane_prime512_out_views_[prev.slot], 512u, prev.count, prev.pos);
-                        TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {prev.count, target_concat, hidden_size_, num_layers_});
-                        add_batch(gpu_.submit());
-                    } catch (...) {
-                        try { gpu_.abort(); } catch (...) {}
-                        throw;
-                    }
+                    encode_ane_context_kv_scatter(ane_prime512_out_views_[prev.slot], 512u, prev.count, prev.pos);
+                    TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {prev.count, target_concat, hidden_size_, num_layers_});
+                    add_batch(gpu_.submit());
                 }
             } else {
                 const auto ane_res = inflight.get();
@@ -1532,15 +1815,10 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
                     gpu_.begin();
                     ScopeGuard guard{gpu_};
                     gpu_.set_dflash2_scope(true);
-                    try {
-                        encode_ane_context_kv_scatter(ane_prime512_out_views_[0], 512u, prev.count, prev.pos);
-                        gpu_.dflash2_pack_taps_nchw_f16(cur_in_slice, ane_prime512_in_views_[0], cur.count, target_concat, 512u, row_bytes, bf16_in);
-                        TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {prev.count, target_concat, hidden_size_, num_layers_});
-                        add_batch(gpu_.submit());
-                    } catch (...) {
-                        try { gpu_.abort(); } catch (...) {}
-                        throw;
-                    }
+                    encode_ane_context_kv_scatter(ane_prime512_out_views_[0], 512u, prev.count, prev.pos);
+                    gpu_.dflash2_pack_taps_nchw_f16(cur_in_slice, ane_prime512_in_views_[0], cur.count, target_concat, 512u, row_bytes, bf16_in);
+                    TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {prev.count, target_concat, hidden_size_, num_layers_});
+                    add_batch(gpu_.submit());
                 }
                 inflight = launch_512(cur);
             }
@@ -1554,17 +1832,15 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
             gpu_.begin();
             ScopeGuard guard{gpu_};
             gpu_.set_dflash2_scope(true);
-            try {
-                encode_ane_context_kv_scatter(ane_prime512_out_views_[last.slot], 512u, last.count, last.pos);
-                TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {last.count, target_concat, hidden_size_, num_layers_});
-                add_batch(gpu_.submit());
-            } catch (...) {
-                try { gpu_.abort(); } catch (...) {}
-                throw;
-            }
+            encode_ane_context_kv_scatter(ane_prime512_out_views_[last.slot], 512u, last.count, last.pos);
+            TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {last.count, target_concat, hidden_size_, num_layers_});
+            add_batch(gpu_.submit());
         }
 
+        mark_ring_slots_valid(write_start, kept_rows);
         context_len_ = start_position + rows;
+        maybe_clear_ring_fault_on_full_window();
+        write_guard.disarm();
         return total;
     }
 
@@ -1589,41 +1865,35 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
         gpu_.begin();
         ScopeGuard guard{gpu_};
         gpu_.set_dflash2_scope(true);
-        BatchResult part{};
-        try {
-            if (precision_ == DFlash2Precision::bf16 || chunk <= 16u) {
-                if (tap_dtype_ == DFlash2TapDtype::bf16) {
-                    require(precision_ == DFlash2Precision::q8_0, "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
-                    gpu_.dflash2_dense_q8_bf16in(fc_proj_, in_rows, proj_rows, false);
-                } else {
-                    dense_proj(fc_proj_, in_rows, proj_rows, false);
-                }
-                gpu_.rms_rows(proj_rows, hidden_norm_, hid_rows, hidden_size_, rms_eps_, true);
-                for (uint32_t l = 0; l < num_layers_; ++l) {
-                    dense_proj(layers_[l].kv_proj, hid_rows, kv_rows, false);
-                    gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
-                        chunk, pos, sliding_window_, rms_eps_, kv_heads_);
-                }
+        if (precision_ == DFlash2Precision::bf16 || chunk <= 16u) {
+            if (tap_dtype_ == DFlash2TapDtype::bf16) {
+                require(precision_ == DFlash2Precision::q8_0, "BF16 DFlash2 tap staging requires q8_0 DFlash2 dense precision");
+                gpu_.dflash2_dense_q8_bf16in(fc_proj_, in_rows, proj_rows, false);
             } else {
-                if (tap_dtype_ == DFlash2TapDtype::bf16) {
-                    gpu_.dense_mm_q8_bf16in(PrefillWeightLayout::q8_lanes_v1, fc_proj_, in_rows, proj_rows);
-                } else {
-                    gpu_.dense_mm_q8(PrefillWeightLayout::q8_lanes_v1, fc_proj_, in_rows, proj_rows, false);
-                }
-                gpu_.rms_rows(proj_rows, hidden_norm_, hid_rows, hidden_size_, rms_eps_, true);
-                const bool can_reuse = gpu_.prefill_dense_nax();
-                for (uint32_t l = 0; l < num_layers_; ++l) {
-                    gpu_.dense_mm_q8(PrefillWeightLayout::q8_lanes_v1, layers_[l].kv_proj, hid_rows, kv_rows, can_reuse && l > 0u);
-                    gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
-                        chunk, pos, sliding_window_, rms_eps_, kv_heads_);
-                }
+                dense_proj(fc_proj_, in_rows, proj_rows, false);
             }
-            TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {chunk, target_concat, hidden_size_, num_layers_});
-            part = gpu_.submit();
-        } catch (...) {
-            try { gpu_.abort(); } catch (...) {}
-            throw;
+            gpu_.rms_rows(proj_rows, hidden_norm_, hid_rows, hidden_size_, rms_eps_, true);
+            for (uint32_t l = 0; l < num_layers_; ++l) {
+                dense_proj(layers_[l].kv_proj, hid_rows, kv_rows, false);
+                gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
+                    chunk, pos, sliding_window_, rms_eps_, kv_heads_);
+            }
+        } else {
+            if (tap_dtype_ == DFlash2TapDtype::bf16) {
+                gpu_.dense_mm_q8_bf16in(PrefillWeightLayout::q8_lanes_v1, fc_proj_, in_rows, proj_rows);
+            } else {
+                gpu_.dense_mm_q8(PrefillWeightLayout::q8_lanes_v1, fc_proj_, in_rows, proj_rows, false);
+            }
+            gpu_.rms_rows(proj_rows, hidden_norm_, hid_rows, hidden_size_, rms_eps_, true);
+            const bool can_reuse = gpu_.prefill_dense_nax();
+            for (uint32_t l = 0; l < num_layers_; ++l) {
+                gpu_.dense_mm_q8(PrefillWeightLayout::q8_lanes_v1, layers_[l].kv_proj, hid_rows, kv_rows, can_reuse && l > 0u);
+                gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
+                    chunk, pos, sliding_window_, rms_eps_, kv_heads_);
+            }
         }
+        TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {chunk, target_concat, hidden_size_, num_layers_});
+        const auto part = gpu_.submit();
         total.dispatches += part.dispatches;
         total.wall_ms += part.wall_ms;
         total.gpu_ms += part.gpu_ms;
@@ -1631,7 +1901,10 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
         offset += chunk;
     }
 
+    mark_ring_slots_valid(write_start, kept_rows);
     context_len_ = start_position + rows;
+    maybe_clear_ring_fault_on_full_window();
+    write_guard.disarm();
     return total;
 }
 
@@ -1649,6 +1922,9 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
                                                const SamplingRng& after_anchor, bool adaptive_budget,
                                                uint32_t max_verify_rows) {
     require(base_position == context_len_, "DFlash2 context frontier differs from target base position");
+    require(!restore_cursor_.active, "DFlash2 checkpoint restore is incomplete");
+    require(!ring_faulted_, "DFlash2 context ring faulted; reset or restore required");
+    require(ring_window_clean(), "DFlash2 context ring window contains stale or unmaterialised rows");
     require(k >= 1u && k <= checkpoint_block_size_ - 1u, "DFlash2 draft_block proposal count out of bounds");
     k = std::min(k, burst_max_drafts());
     require(anchor_id < vocab_size_ && anchor_row.size() == hidden_size_, "DFlash2 anchor token or embedding mismatch");
@@ -1785,8 +2061,15 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
         batch.wall_ms += head_batch.wall_ms;
         batch.capture_executes += head_batch.capture_executes;
     } else {
+        const uint32_t pending_start = pending_context_.start();
+        const uint32_t pending_rows = pending_context_.rows();
+        const bool writing_ring = pending_rows > 0u;
+        DFlash2RingWriteFailureGuard write_guard{*this, writing_ring};
+        if (writing_ring) {
+            invalidate_ring_slots(pending_start, pending_rows);
+        }
         BatchResult staged_pre{};
-        if (ane_mode_ == DFlash2AneMode::prime_only && pending_context_.rows() > 0u) {
+        if (ane_mode_ == DFlash2AneMode::prime_only && writing_ring) {
             staged_pre = await_staged_ane_prime();
         }
 
@@ -1809,9 +2092,9 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
         ScopeGuard guard{gpu_};
         gpu_.set_dflash2_scope(true);
         try {
-            if (pending_context_.rows() > 0) {
-                encode_context_commit_chunk(pending_context_.storage(), pending_context_.rows(), pending_context_.start());
-                TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "deferred_context_commit", {pending_context_.rows(), hidden_size_, num_layers_, 0});
+            if (writing_ring) {
+                encode_context_commit_chunk(pending_context_.storage(), pending_rows, pending_start);
+                TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "deferred_context_commit", {pending_rows, hidden_size_, num_layers_, 0});
             }
             gpu_.rms_rows(GpuRowsF32{draft_hidden_[0], block_rows, hidden_size_, hid_stride}, layers_[0].input_norm, norm_rows, hidden_size_, rms_eps_, true);
             for (uint32_t l = 0; l < num_layers_; ++l) {
@@ -1870,7 +2153,12 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
                 }
                 std::cerr << "\n";
             }
-            pending_context_.clear();
+            if (writing_ring) {
+                mark_ring_slots_valid(pending_start, pending_rows);
+                pending_context_.clear();
+                maybe_clear_ring_fault_on_full_window();
+                write_guard.disarm();
+            }
         } catch (...) {
             try { gpu_.abort(); } catch (...) {}
             throw;
@@ -1884,8 +2172,18 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
     out.proposal_begin_words = after_anchor.words_consumed();
     out.batch = batch;
 
-    auto drawn = dflash2_selector_proposals(host_sel_span, k, vocab_size_, base_position, anchor_id, policy, after_anchor, proposal_schedule_);
-    out.proposals = std::move(drawn.proposals);
+    const bool qwen4_adaptive = checkpoint_block_size_ == 8u && gpu_.qwen4_dflash2_verify() && !optimistic_burst_;
+    const DFlash2VerifyRowSelectionOptions selection_opts{
+        base_position, k, max_verify_rows, adaptive_budget, qwen4_adaptive
+    };
+    auto selected = dflash2_adaptive_selector_proposals(
+        host_sel_span, k, vocab_size_, base_position, anchor_id, policy, after_anchor,
+        verify_budget_, selection_opts, measured_budget_, proposal_schedule_);
+    out.proposals = std::move(selected.proposals);
+    out.confidences = selected.confidences;
+    out.count = selected.count;
+    out.random_after = std::move(selected.random_after);
+
     // Offline greedy trace only. Follow the first runner-up through its own
     // predecessor edges. This is a codebook rerank, not a second forward pass.
     if (policy.temperature == 0.0 && std::getenv("TOKSPUR_DFLASH2_TREE_TRACE")) {
@@ -1908,77 +2206,6 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
             }
             prev = chosen;
             out.trace_sibling[pos] = ids16[pos * 16 + chosen];
-        }
-    }
-    out.confidences = drawn.confidences;
-    SamplingRng trial_rng = std::move(drawn.random_after);
-
-    const uint32_t cap_rows = std::clamp(max_verify_rows, 1u, 1u + k);
-    const std::span<const float, DFlash2VerifyBudget::kPositions> first7_conf(out.confidences.data(), DFlash2VerifyBudget::kPositions);
-    uint32_t verify_rows = cap_rows;
-    const bool qwen4_adaptive = checkpoint_block_size_ == 8u && gpu_.qwen4_dflash2_verify() && !optimistic_burst_;
-    if (measured_budget_) {
-        verify_rows = measured_budget_(base_position, first7_conf, std::min(cap_rows, 8u));
-    } else if (adaptive_budget || qwen4_adaptive) {
-        if (cap_rows <= 8u) {
-            verify_rows = verify_budget_.choose_verify_rows(first7_conf, cap_rows);
-            if (qwen4_adaptive && verify_rows >= 3u && verify_rows < cap_rows && first7_conf[0] >= 0.90f) {
-                float min_bridge = 1.0f;
-                for (uint32_t pos = verify_rows - 1u; pos + 1u < cap_rows; ++pos) {
-                    min_bridge = std::min(min_bridge, first7_conf[pos]);
-                    if (min_bridge < 0.25f) break;
-                    if (first7_conf[pos] >= 0.90f) {
-                        verify_rows = pos + 2u;
-                    }
-                }
-            }
-        } else {
-            const uint32_t base8 = verify_budget_.choose_verify_rows(first7_conf, 8u);
-            if (base8 < 7u && !verify_budget_.explores()) {
-                verify_rows = base8;
-            } else if (verify_budget_.explores()) {
-                verify_rows = cap_rows;
-            } else {
-                const auto row_costs = verify_budget_.costs();
-                const auto& acc = verify_budget_.acceptance();
-                const float tail_intercept = std::max(acc.intercepts[DFlash2VerifyBudget::kPositions - 1u], -0.45f);
-                double survival = 1.0;
-                double expected_tokens = 1.0;
-                double best_efficiency = expected_tokens / std::max(double(row_costs[1]), 1.0e-9);
-                uint32_t best_rows = 1u;
-                for (uint32_t pos = 0; pos + 1u < cap_rows; ++pos) {
-                    const double q = std::clamp(double(out.confidences[pos]), 1.0e-6, 1.0 - 1.0e-6);
-                    const double intercept = pos < DFlash2VerifyBudget::kPositions ? double(acc.intercepts[pos]) : double(tail_intercept);
-                    const double z = double(acc.slope) * std::log(q / (1.0 - q)) + intercept;
-                    const double p_prior = 1.0 / (1.0 + std::exp(-z));
-                    const double p = std::max(p_prior, q);
-                    survival *= p;
-                    expected_tokens += survival;
-                    const uint32_t rows = pos + 2u;
-                    const double row_cost = rows <= 8u
-                        ? double(row_costs[rows])
-                        : double(row_costs[8]) * (1.0 + 0.022 * double(rows - 8u));
-                    const double efficiency = expected_tokens / std::max(row_cost, 1.0e-9);
-                    if (efficiency > best_efficiency) {
-                        best_efficiency = efficiency;
-                        best_rows = rows;
-                    }
-                }
-                verify_rows = best_rows;
-            }
-        }
-    }
-    require(verify_rows >= 1u && verify_rows <= cap_rows, "DFlash2 verify budget selected out-of-bounds row count");
-    const uint32_t active_k = verify_rows - 1u;
-    out.count = active_k;
-    if (active_k == k) {
-        out.random_after = std::move(trial_rng);
-    } else {
-        out.random_after = after_anchor;
-        for (uint32_t pos = 0; pos < active_k; ++pos) {
-            if (!out.proposals[pos].actual_q.deterministic()) {
-                static_cast<void>(out.random_after.uniform());
-            }
         }
     }
 

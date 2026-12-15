@@ -93,17 +93,22 @@ void checkpoint_identity() {
     const auto hash = [&](std::string_view data) { ++calls; return derived_pack::hash(data); };
     const std::string config = derived_pack::hash("generated config"), weights = "generated immutable weights";
     check(dflash2_checkpoint_identity(false, config, weights, hash).empty() && calls == 0, "disabled identity read or hashed payload");
-    const auto expected = derived_pack::hash("dflash2-context-v1:" + config + ":" + derived_pack::hash(weights));
+    const auto expected = derived_pack::hash("dflash2-context-v2:" + config + ":" + derived_pack::hash(weights));
     const auto identity = dflash2_checkpoint_identity(true, config, weights, hash);
     check(calls == 2 && identity == expected, "persistent checkpoint identity changed format or omitted weight bytes");
     check(dflash2_checkpoint_identity(true, config, weights + "!", hash) != identity, "changed weights reused checkpoint identity");
     check(dflash2_checkpoint_identity(true, derived_pack::hash("changed config"), weights, hash) != identity, "changed configuration reused checkpoint identity");
+    check(dflash2_metal_value_layout(2u, false) == DFlash2ValueLayout::contiguous, "two-head Metal V layout must be contiguous");
+    check(dflash2_metal_value_layout(2u, true) == DFlash2ValueLayout::contiguous, "two-head ANE full V layout must be contiguous");
+    check(dflash2_metal_value_layout(8u, false) == DFlash2ValueLayout::transposed, "eight-head Metal V layout must be transposed");
+    check(dflash2_metal_value_layout(8u, true) == DFlash2ValueLayout::contiguous, "eight-head ANE full V layout must be contiguous");
 }
 
-void roundtrip(uint32_t prefix) {
+void roundtrip(uint32_t prefix, DFlash2ValueLayout value_layout) {
     constexpr uint32_t window = 2048, heads = 2, width = 3, layers = 2;
     const uint32_t rows = std::min(prefix, window), first = prefix - rows;
-    const DFlash2CheckpointLayout layout{first, rows, window, layers, heads, width};
+    const DFlash2CheckpointLayout layout{first, rows, window, layers, heads, width, 65536, value_layout};
+    const bool transposed_v = value_layout == DFlash2ValueLayout::transposed;
     std::array<std::vector<uint16_t>, 2 * layers> original, restored;
     for (auto& plane : original) plane.assign(window * heads * width, 0xdead);
     for (auto& plane : restored) plane.assign(window * heads * width, 0xbeef);
@@ -114,10 +119,18 @@ void roundtrip(uint32_t prefix) {
             original[2 * layer][(head * window + position % window) * width + channel] = value;
             expected.push_back(value);
         }
-        for (uint32_t head = 0; head < heads; ++head) for (uint32_t channel = 0; channel < width; ++channel) for (uint32_t position = first; position < prefix; ++position) {
-            const auto value = sample(layer, 1, head, channel, position);
-            original[2 * layer + 1][(head * width + channel) * window + position % window] = value;
-            expected.push_back(value);
+        if (transposed_v) {
+            for (uint32_t head = 0; head < heads; ++head) for (uint32_t channel = 0; channel < width; ++channel) for (uint32_t position = first; position < prefix; ++position) {
+                const auto value = sample(layer, 1, head, channel, position);
+                original[2 * layer + 1][(head * width + channel) * window + position % window] = value;
+                expected.push_back(value);
+            }
+        } else {
+            for (uint32_t head = 0; head < heads; ++head) for (uint32_t position = first; position < prefix; ++position) for (uint32_t channel = 0; channel < width; ++channel) {
+                const auto value = sample(layer, 1, head, channel, position);
+                original[2 * layer + 1][(head * window + position % window) * width + channel] = value;
+                expected.push_back(value);
+            }
         }
     }
     std::vector<std::byte> payload(size_t(layout.bytes()));
@@ -144,7 +157,8 @@ void roundtrip(uint32_t prefix) {
         offset += count;
     }
     for (uint32_t layer = 0; layer < layers; ++layer) for (uint32_t head = 0; head < heads; ++head) for (uint32_t slot = 0; slot < window; ++slot) for (uint32_t channel = 0; channel < width; ++channel) {
-        const auto k = (head * window + slot) * width + channel, v = (head * width + channel) * window + slot;
+        const auto k = (head * window + slot) * width + channel;
+        const auto v = transposed_v ? ((head * width + channel) * window + slot) : k;
         const bool live = rows == window || slot < rows;
         check(restored[2 * layer][k] == (live ? original[2 * layer][k] : 0xbeef), "key restoration changed live values or unused slots");
         check(restored[2 * layer + 1][v] == (live ? original[2 * layer + 1][v] : 0xbeef), "value restoration changed live values or unused slots");
@@ -154,6 +168,101 @@ void roundtrip(uint32_t prefix) {
     check(!layout.visit(layout.bytes() + 1, 0, refuse) && !copies, "out-of-bounds empty span accepted");
     check(!layout.visit(layout.bytes(), 1, refuse) && !copies, "overflowing span reached storage");
     if (rows) check(!layout.visit(0, 1, refuse) && copies == 1, "storage failure was ignored");
+}
+
+void check_metal_value_layout_completeness(uint32_t heads, bool ane_full, uint32_t prefix) {
+    constexpr uint32_t window = 2048, width = 128, layers = 2;
+    const uint32_t rows = std::min(prefix, window), first = prefix - rows;
+    const auto v_layout = dflash2_metal_value_layout(heads, ane_full);
+    const DFlash2CheckpointLayout layout{first, rows, window, layers, heads, width, 65536, v_layout};
+    const auto v_idx = [&](uint32_t head, uint32_t slot, uint32_t tid) -> size_t {
+        return (ane_full || heads == 2u)
+            ? (size_t(head * window + slot) * width + tid)
+            : (size_t(head * width + tid) * window + slot);
+    };
+    const size_t ring_elems = size_t(heads) * window * width;
+    std::array<std::vector<uint16_t>, 2 * layers> original, restored;
+    for (auto& plane : original) plane.assign(ring_elems, 0xdead);
+    for (auto& plane : restored) plane.assign(ring_elems, 0x0000);
+
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        for (uint32_t pos = 0; pos < prefix; ++pos) {
+            const uint32_t slot = pos % window;
+            for (uint32_t h = 0; h < heads; ++h) {
+                for (uint32_t tid = 0; tid < width; ++tid) {
+                    uint16_t ks = sample(layer, 0, h, tid, pos);
+                    uint16_t vs = sample(layer, 1, h, tid, pos);
+                    if (ks == 0u) ks = 1u;
+                    if (vs == 0u) vs = 1u;
+                    original[2 * layer][size_t(h * window + slot) * width + tid] = ks;
+                    original[2 * layer + 1][v_idx(h, slot, tid)] = vs;
+                }
+            }
+        }
+    }
+
+    std::vector<std::byte> payload(size_t(layout.bytes()));
+    check(layout.visit(0, payload.size(), [&](uint32_t layer, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
+        std::memcpy(payload.data() + request, std::as_bytes(std::span(original[2 * layer + value])).data() + physical, size_t(bytes));
+        return true;
+    }), "Metal V-layout capture failed");
+    check(layout.visit(0, payload.size(), [&](uint32_t layer, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
+        std::memcpy(std::as_writable_bytes(std::span(restored[2 * layer + value])).data() + physical, payload.data() + request, size_t(bytes));
+        return true;
+    }), "Metal V-layout restore failed");
+
+    uint64_t omitted = 0, stale = 0;
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        for (uint32_t pos = first; pos < prefix; ++pos) {
+            const uint32_t slot = pos % window;
+            for (uint32_t h = 0; h < heads; ++h) {
+                for (uint32_t tid = 0; tid < width; ++tid) {
+                    const size_t ki = size_t(h * window + slot) * width + tid;
+                    const size_t vi = v_idx(h, slot, tid);
+                    if (restored[2 * layer][ki] != original[2 * layer][ki]) ++omitted;
+                    if (restored[2 * layer + 1][vi] != original[2 * layer + 1][vi]) ++omitted;
+                }
+            }
+        }
+        if (rows < window) {
+            for (uint32_t slot = rows; slot < window; ++slot) {
+                for (uint32_t h = 0; h < heads; ++h) {
+                    for (uint32_t tid = 0; tid < width; ++tid) {
+                        if (restored[2 * layer][size_t(h * window + slot) * width + tid] != 0u) ++stale;
+                        if (restored[2 * layer + 1][v_idx(h, slot, tid)] != 0u) ++stale;
+                    }
+                }
+            }
+        }
+    }
+    check(omitted == 0 && stale == 0, "Metal KV partial/wrapped restore omitted live elements or touched unused slots");
+
+    // Regression witness for #136: confirm a mismatched transposed visitor on 2-head contiguous V at 512 rows omits 98,304 / 131,072 elements per layer.
+    if (heads == 2u && !ane_full && prefix == 512u) {
+        const DFlash2CheckpointLayout wrong{first, rows, window, 1, heads, width, 65536, DFlash2ValueLayout::transposed};
+        std::vector<std::byte> bad_payload(size_t(wrong.bytes()));
+        std::array<std::vector<uint16_t>, 2> bad_restored;
+        bad_restored[0].assign(ring_elems, 0u);
+        bad_restored[1].assign(ring_elems, 0u);
+        check(wrong.visit(0, bad_payload.size(), [&](uint32_t, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
+            std::memcpy(bad_payload.data() + request, std::as_bytes(std::span(original[value])).data() + physical, size_t(bytes));
+            return true;
+        }), "witness capture failed");
+        check(wrong.visit(0, bad_payload.size(), [&](uint32_t, bool value, uint64_t physical, uint64_t request, uint64_t bytes) {
+            std::memcpy(std::as_writable_bytes(std::span(bad_restored[value])).data() + physical, bad_payload.data() + request, size_t(bytes));
+            return true;
+        }), "witness restore failed");
+        uint64_t wrong_omitted = 0;
+        for (uint32_t pos = 0; pos < 512u; ++pos) {
+            for (uint32_t h = 0; h < 2u; ++h) {
+                for (uint32_t tid = 0; tid < 128u; ++tid) {
+                    const size_t vi = v_idx(h, pos, tid);
+                    if (bad_restored[1][vi] != original[1][vi]) ++wrong_omitted;
+                }
+            }
+        }
+        check(wrong_omitted == 98304ull, "2-head 512-row transposed-V mismatch witness did not omit expected 98,304 live elements");
+    }
 }
 }
 
@@ -213,8 +322,23 @@ int main() {
         }
         check(!dflash2_context_commit_plan(8, 0, 2048).discard_pending, "short commit discarded preceding pending context");
         check(dflash2_context_commit_plan(2048, 0, 2048).discard_pending, "complete replacement retained obsolete pending context");
-        for (uint32_t prefix : {0u, 1u, 512u, 2047u, 2048u, 2049u, 4095u, 4096u, 65536u}) roundtrip(prefix);
-        for (const auto layout : {DFlash2CheckpointLayout{1, 1}, DFlash2CheckpointLayout{65536, 1}, DFlash2CheckpointLayout{0, 2049}, DFlash2CheckpointLayout{0, 0, 0}}) {
+        for (uint32_t prefix : {0u, 1u, 512u, 2047u, 2048u, 2049u, 4095u, 4096u, 65536u}) {
+            roundtrip(prefix, DFlash2ValueLayout::transposed);
+            roundtrip(prefix, DFlash2ValueLayout::contiguous);
+        }
+        for (uint32_t heads : {2u, 8u}) {
+            for (bool ane_full : {false, true}) {
+                for (uint32_t prefix : {1u, 48u, 512u, 2047u, 2048u, 2049u, 4100u}) {
+                    check_metal_value_layout_completeness(heads, ane_full, prefix);
+                }
+            }
+        }
+        for (const auto layout : {
+                 DFlash2CheckpointLayout{1, 1},
+                 DFlash2CheckpointLayout{65536, 1},
+                 DFlash2CheckpointLayout{0, 2049},
+                 DFlash2CheckpointLayout{0, 0, 0},
+                 DFlash2CheckpointLayout{0, 16, 2048, 5, 2, 128, 65536, static_cast<DFlash2ValueLayout>(2u)}}) {
             check(!layout.valid(), "invalid checkpoint geometry accepted");
             check(!layout.visit(0, 0, [](auto...) { throw std::runtime_error("invalid layout touched storage"); return true; }), "invalid layout visited");
         }

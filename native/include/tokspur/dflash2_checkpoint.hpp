@@ -23,12 +23,23 @@ namespace tokspur {
 #endif
 }
 
-// RAM anchors stay within the owner of the loaded weights. Persistent checkpoints require the full configuration and weight identity.
+enum class DFlash2ValueLayout : uint8_t {
+    transposed = 0,
+    contiguous = 1,
+};
+
+[[nodiscard]] constexpr DFlash2ValueLayout dflash2_metal_value_layout(uint32_t kv_heads, bool ane_full = false) noexcept {
+    return (ane_full || kv_heads == 2u) ? DFlash2ValueLayout::contiguous : DFlash2ValueLayout::transposed;
+}
+
+// K/V ring representation identity: binds configuration, ANE mode, dense precision, tap dtype, V-cache ring layout,
+// and safetensors weights. Proposal schedule and static/gathered draft vocabulary policies do not alter the committed
+// K/V representation and are bound separately by the worker's execution digest.
 template<class Hash>
 [[nodiscard]] std::string dflash2_checkpoint_identity(bool enabled, std::string_view config_sha256,
     std::string_view weights, Hash&& hash) {
     if (!enabled) return {};
-    return hash("dflash2-context-v1:" + std::string(config_sha256) + ":" + hash(weights));
+    return hash("dflash2-context-v2:" + std::string(config_sha256) + ":" + hash(weights));
 }
 
 struct DFlash2ContextCommitPlan {
@@ -44,9 +55,11 @@ struct DFlash2ContextCommitPlan {
 // Store valid ring rows in chronological order. Each layer contributes keys followed by values; unused and overwritten physical rows are never checkpoint state.
 struct DFlash2CheckpointLayout {
     uint32_t first = 0, rows = 0, window = 2048, layers = 5, heads = 8, width = 128, max_context = 65536;
+    DFlash2ValueLayout value_layout = DFlash2ValueLayout::transposed;
 
     [[nodiscard]] bool valid() const noexcept {
         return is_supported_context_length(max_context) &&
+            uint8_t(value_layout) <= 1u &&
             window && layers && heads && width && first <= max_context && rows <= max_context - first &&
             rows == std::min(first + rows, window) && layers <= 64 && heads <= 128 && width <= 1024;
     }
@@ -60,9 +73,12 @@ struct DFlash2CheckpointLayout {
         for (uint32_t layer = 0; layer < layers; ++layer) {
             for (uint32_t value = 0; value < 2; ++value) {
                 const uint64_t base = (uint64_t(layer) * 2 + value) * plane;
-                // Metal stores K as [head, slot, channel] and V as [head, channel, slot]. Preserve each layout while removing unused slots and unwrapping time.
-                const uint32_t streams = value ? heads * width : heads;
-                const uint64_t row_bytes = value ? 2 : uint64_t(width) * 2;
+                // Metal stores K as [head, slot, channel]. Eight-head Metal paths store V transposed as
+                // [head, channel, slot], whereas two-head Metal paths and full-ANE rings store V contiguously
+                // as [head, slot, channel]. Preserve each ring layout while removing unused slots and unwrapping time.
+                const bool transposed_v = (value != 0u) && (value_layout == DFlash2ValueLayout::transposed);
+                const uint32_t streams = transposed_v ? heads * width : heads;
+                const uint64_t row_bytes = transposed_v ? 2 : uint64_t(width) * 2;
                 const uint64_t first_bytes = uint64_t(std::min(rows, window - first % window)) * row_bytes;
                 for (uint32_t stream = 0; stream < streams; ++stream) for (uint32_t part = 0; part < 2; ++part) {
                     const uint64_t begin = base + uint64_t(stream) * rows * row_bytes + (part ? first_bytes : 0);

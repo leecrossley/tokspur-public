@@ -52,6 +52,11 @@ struct DFlash2SelectorProposals {
     uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
     DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock);
 
+// Compute deterministic, RNG-free expected controller confidences across evaluated positions by propagating exact SampledSparseLaw predecessor masses.
+[[nodiscard]] std::array<float, 15> dflash2_selector_pre_draw_confidences(std::span<const std::byte> selector_out, uint32_t count,
+    uint32_t vocabulary, uint32_t anchor_id, const SamplingPolicy& policy,
+    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock);
+
 // Adapted from incoai/splash 1.4.0 runtime/model/VerifyBudget.hpp (Apache-2.0).
 class DFlash2VerifyBudget {
 public:
@@ -137,6 +142,44 @@ inline DFlash2VerifyBudget& DFlash2VerifyBudget::operator=(DFlash2VerifyBudget&&
     return *this;
 }
 
+// Causal measured verification-width callback: receives (base_position, first_7_pre_draw_confidences, max_rows_cap)
+// and must return an integer in [1, max_rows_cap] depending only on committed prefix data and causal controller state
+// (never peeking at future proposal RNG draws).
+using DFlash2MeasuredBudget = std::function<uint32_t(uint32_t, std::span<const float, 7>, uint32_t)>;
+
+struct DFlash2ControllerState {
+    DFlash2VerifyBudget verify_budget{};
+    uint32_t consecutive_full_accepts = 0;
+    bool optimistic_burst = true;
+};
+
+struct DFlash2VerifyRowSelectionOptions {
+    uint32_t base_position = 0;
+    uint32_t evaluated_proposals = 7;
+    uint32_t max_verify_rows = 8;
+    bool adaptive_budget = true;
+    bool qwen4_adaptive = false;
+};
+
+[[nodiscard]] uint32_t dflash2_choose_verify_rows(std::span<const float, 15> confidences,
+    const DFlash2VerifyBudget& verify_budget, const DFlash2VerifyRowSelectionOptions& options,
+    const DFlash2MeasuredBudget& measured_budget = {});
+
+struct DFlash2AdaptiveSelectorProposals {
+    std::array<SampledProposalRow, 15> proposals{};
+    std::array<float, 15> confidences{};
+    uint32_t count = 0;
+    SamplingRng random_after{0};
+};
+
+// Causal adaptive proposal selection: at positive temperature, choose the verification width from RNG-free pre-draw confidences before touching after_anchor, then draw only active_k = verify_rows - 1 proposals with zero RNG rewind.
+[[nodiscard]] DFlash2AdaptiveSelectorProposals dflash2_adaptive_selector_proposals(
+    std::span<const std::byte> selector_out, uint32_t evaluated_count, uint32_t vocabulary,
+    uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
+    const DFlash2VerifyBudget& verify_budget, const DFlash2VerifyRowSelectionOptions& selection_options,
+    const DFlash2MeasuredBudget& measured_budget = {},
+    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock);
+
 // The caller owns the fixed scratch allocation. Pending rows never borrow the target's reusable tap storage.
 class DFlash2ContextStage {
 public:
@@ -177,6 +220,7 @@ public:
     void reset() noexcept;
     [[nodiscard]] uint32_t first_absolute_position() const noexcept { return context_len_ - cache_rows(); }
     [[nodiscard]] uint32_t cache_rows() const noexcept { return std::min(context_len_, sliding_window_); }
+    [[nodiscard]] bool ring_window_clean() const noexcept;
     [[nodiscard]] uint64_t ssd_cache_bytes(uint32_t rows) const;
     [[nodiscard]] uint64_t ssd_cache_bytes() const { return ssd_cache_bytes(cache_rows()); }
     bool read_ssd_cache_span(uint64_t offset, std::span<std::byte> target);
@@ -222,9 +266,28 @@ public:
                                   bool record_labels = true);
 
     [[nodiscard]] const DFlash2VerifyBudget& verify_budget() const noexcept { return verify_budget_; }
-    void set_verify_budget(DFlash2VerifyBudget budget) { verify_budget_ = std::move(budget); consecutive_full_accepts_ = 0; }
-    void reset_verify_budget() noexcept { verify_budget_.reset(); consecutive_full_accepts_ = 0; }
-    using MeasuredBudget = std::function<uint32_t(uint32_t, std::span<const float, 7>, uint32_t)>;
+    [[nodiscard]] uint32_t consecutive_full_accepts() const noexcept { return consecutive_full_accepts_; }
+    [[nodiscard]] bool optimistic_burst() const noexcept { return optimistic_burst_; }
+    [[nodiscard]] DFlash2ControllerState controller_state() const {
+        return {verify_budget_, consecutive_full_accepts_, optimistic_burst_};
+    }
+    void set_controller_state(DFlash2ControllerState state) {
+        verify_budget_ = std::move(state.verify_budget);
+        consecutive_full_accepts_ = state.consecutive_full_accepts;
+        optimistic_burst_ = state.optimistic_burst;
+    }
+    void reset_controller_state() noexcept {
+        verify_budget_.reset();
+        consecutive_full_accepts_ = 0;
+        optimistic_burst_ = true;
+    }
+    void set_verify_budget(DFlash2VerifyBudget budget) {
+        verify_budget_ = std::move(budget);
+        consecutive_full_accepts_ = 0;
+        optimistic_burst_ = true;
+    }
+    void reset_verify_budget() noexcept { reset_controller_state(); }
+    using MeasuredBudget = DFlash2MeasuredBudget;
     void set_measured_budget(MeasuredBudget callback) { measured_budget_ = std::move(callback); }
     void set_adaptive_budget(bool enabled) noexcept { adaptive_budget_ = enabled; }
     [[nodiscard]] bool adaptive_budget() const noexcept { return adaptive_budget_; }
@@ -235,6 +298,8 @@ public:
     [[nodiscard]] DFlash2AneMode ane_mode() const noexcept { return ane_mode_; }
     [[nodiscard]] double ane_residency_fraction() const noexcept { return ane_residency_fraction_; }
     void set_proposal_schedule(DFlash2ProposalSchedule schedule);
+    void seal_execution_configuration() noexcept { execution_configuration_sealed_ = true; }
+    [[nodiscard]] bool execution_configuration_sealed() const noexcept { return execution_configuration_sealed_; }
     [[nodiscard]] bool deferred_context() const noexcept { return defer_context_; }
     [[nodiscard]] uint32_t deferred_context_rows() const noexcept { return pending_context_.rows(); }
     [[nodiscard]] std::span<const uint32_t> target_layer_ids() const noexcept { return target_layer_ids_; }
@@ -248,11 +313,31 @@ public:
     [[nodiscard]] uint32_t priming_batch_capacity() const noexcept { return priming_cap_; }
     [[nodiscard]] uint64_t priming_batch_bytes() const noexcept { return priming_batch_bytes_; }
     [[nodiscard]] const std::string& checkpoint_sha256() const noexcept { return checkpoint_sha256_; }
+    // K/V ring representation identity (config, ANE mode, precision, tap dtype, V layout, and safetensors weights).
     [[nodiscard]] const std::string& state_identity_sha256() const noexcept { return state_identity_sha256_; }
 
 private:
+    static constexpr uint32_t kMaxSlidingWindow = 2048u;
+    static constexpr uint32_t kInvalidRingPos = UINT32_MAX;
+
+    struct RestoreCursor {
+        bool active = false;
+        uint32_t first = 0;
+        uint32_t rows = 0;
+        uint64_t next_offset = 0;
+    };
+
+    friend struct DFlash2RingWriteFailureGuard;
+
     void dense_proj(GpuView matrix, GpuRowsF32 in, GpuRowsF32 out, bool swiglu = false);
     void release_draft_vocab_gather();
+    void drain_staged_ane_prime() noexcept;
+    void invalidate_all_ring_slots() noexcept;
+    void invalidate_ring_slots(uint32_t start_position, uint32_t rows) noexcept;
+    void invalidate_ring_positions_from(uint32_t start_position) noexcept;
+    void mark_ring_slots_valid(uint32_t start_position, uint32_t rows) noexcept;
+    void latch_ring_write_fault() noexcept;
+    void maybe_clear_ring_fault_on_full_window() noexcept;
     void encode_context_commit_chunk(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position);
     void launch_staged_ane_prime(uint32_t rows, uint32_t start_position);
     BatchResult await_staged_ane_prime();
@@ -391,6 +476,10 @@ private:
     uint64_t workspace_bytes_ = 0;
     uint64_t priming_batch_bytes_ = 0;
     uint32_t context_len_ = 0;
+    std::array<uint32_t, kMaxSlidingWindow> ring_slot_pos_{};
+    RestoreCursor restore_cursor_{};
+    bool ring_faulted_ = false;
+    bool execution_configuration_sealed_ = false;
     uint32_t max_context_ = 65536;
     bool adaptive_budget_ = false;
     bool optimistic_burst_ = true;
