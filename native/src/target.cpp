@@ -1541,7 +1541,7 @@ Request request(const Json& data, uint32_t position, uint32_t current_splits, ui
                 uint32_t known_capacity = 0, bool allow_prefill_experiments = false, bool current_residual_reuse = false,
                 uint32_t checkpoint_slots = 0, bool lookup_prepared = false, bool allow_lookup_experiments = false,
                 bool current_lookup = false, bool final_input_logits = false, uint32_t context_length = 65536,
-                bool lane_parking = false, uint32_t pending_overflow = 0) {
+                bool lane_parking = false, uint32_t pending_overflow = 0, bool ssd_lane_prompt = false) {
     require(is_supported_context_length(context_length), "unsupported target context length");
     keys(data, {"tokens", "generate", "reset", "stop_ids", "small_gemv_splits", "block_gemv_formats", "sampling", "seed", "stack_execution", "known_prefill", "known_residual_reuse", "checkpoint_mode", "prompt_lookup", "lane_prompt", "lane_inherit_seed", "retry_prompt", "transient_verifier"
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -1660,8 +1660,8 @@ Request request(const Json& data, uint32_t position, uint32_t current_splits, ui
         out.lane_inherit_seed = true;
     }
     if (const auto* lane = data.find("lane_prompt")) {
-        // The whole rendered prompt of a fresh request, so a parked conversation longer than one input packet can be matched exactly.
-        require(lane_parking && out.reset && !out.tokens.empty() && !out.generate, "lane prompt requires parked-lane consent and a fresh input packet");
+        // The whole rendered prompt of a fresh request, so a parked or SSD-checkpointed conversation longer than one input packet can be matched exactly.
+        require((lane_parking || ssd_lane_prompt) && out.reset && !out.tokens.empty() && !out.generate, "lane prompt requires parked-lane or SSD checkpoint consent and a fresh input packet");
         const auto& all = lane->array();
         require(all.size() > out.tokens.size() && all.size() < context_length, "lane prompt must extend its first packet within context");
         out.lane_prompt.reserve(all.size());
@@ -7915,7 +7915,17 @@ int target_cli(int argc, char** argv) {
             (has_speculative && (mtp_generation.active() || mtp_generation.pending_overflow()))) return;
         if (mtp && mtp->deferred_prime_rows()) flush_mtp_deferred();
         if (mtp && (mtp->deferred_prime_rows() || mtp->next_absolute_position() != pos)) return;
-        if (dflash2 && dflash2->deferred_context()) static_cast<void>(dflash2->flush_context());
+        if (dflash2) {
+            if (dflash2->deferred_context()) {
+                const auto flush_started = Clock::now();
+                const auto flush = dflash2->flush_context();
+                if (flush.dispatches > 0) {
+                    mtp_prime_gpu_ms += flush.gpu_ms;
+                    mtp_prime_wall_ms += milliseconds(flush_started);
+                }
+            }
+            if (dflash2->context_len() != pos || !dflash2->ring_window_clean()) return;
+        }
         // A turn-specific leaf may use spare space but must never displace a reusable milestone.
         const auto payload = checked_add(stack.ssd_checkpoint_payload_bytes(pos),
             checkpoint_owner ? checkpoint_owner->ssd_cache_bytes() : 0);
@@ -7940,7 +7950,15 @@ int target_cli(int argc, char** argv) {
     const auto park_live_lane = [&](const Request* incoming_reset_job = nullptr,
                                     uint32_t min_tokens = parked_lane_min_tokens,
                                     bool is_prompt_boundary = false) {
-        if (!parked_lane_budget_bytes || !lane_tokens_valid) return;
+        if (!parked_lane_budget_bytes) {
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            if (!is_prompt_boundary && !transient_lane && stack.position() >= min_tokens) {
+                spill_turn_tail(true);
+            }
+#endif
+            return;
+        }
+        if (!lane_tokens_valid) return;
         if (transient_lane) { ++transient_skips; return; }
         const uint32_t pfx = stack.position();
         if (pfx < min_tokens) return;
@@ -7963,9 +7981,12 @@ int target_cli(int argc, char** argv) {
 #endif
         const auto fallback_spill_ssd = [&]() {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-            if (ssd_manager && ssd_manager->enabled() &&
-                should_spill_ssd_tail(pfx, last_ssd_spill_prefix, SharedPrefixCacheState::boundary_tokens, 2048)) {
-                static_cast<void>(spill_to_ssd(lane_tokens, pfx <= 1024));
+            if (ssd_manager && ssd_manager->enabled()) {
+                if (should_spill_ssd_tail(pfx, last_ssd_spill_prefix, SharedPrefixCacheState::boundary_tokens, 2048)) {
+                    static_cast<void>(spill_to_ssd(lane_tokens, pfx <= 1024));
+                } else if (!is_prompt_boundary) {
+                    spill_turn_tail(true);
+                }
             }
 #endif
         };
@@ -8429,6 +8450,7 @@ int target_cli(int argc, char** argv) {
                 , target_context_length, parked_lane_budget_bytes > 0 && has_active_mtp()
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                 , mtp_generation.pending_overflow()
+                , ssd_manager && ssd_manager->enabled() && has_active_mtp()
 #endif
                 ); files.assert_unchanged();
             const auto* batch_spec = request_body->find("agent_batch");
@@ -9027,13 +9049,15 @@ int target_cli(int argc, char** argv) {
                         shared_prefix_cache.active_tokens = ssd_token_history;
                         shared_prefix_cache.active_valid = true;
                     }
-                    if (track_lane && job.reset && job.known_prefill) {
-                        lane_tokens = ssd_token_history;
-                        lane_tokens_valid = true;
-                        ssd_restored_prefix = restored_delta;
+                    if (job.reset && job.known_prefill) {
                         const size_t prompt_len = use_lane_prompt ? job.lane_prompt.size() : job.tokens.size();
-                        if (restored_delta > job.tokens.size() || (job.lane_inherit_seed && restored_delta < prompt_len)) {
+                        if (restored_delta > job.tokens.size() || (track_lane && job.lane_inherit_seed && restored_delta < prompt_len)) {
                             lane_restored = restored_delta;
+                        }
+                        if (track_lane) {
+                            lane_tokens = ssd_token_history;
+                            lane_tokens_valid = true;
+                            ssd_restored_prefix = restored_delta;
                         }
                     }
                     input_at = in_packet;
@@ -10055,7 +10079,14 @@ int target_cli(int argc, char** argv) {
             }
 #endif
             const auto lane_report = [&](Json value) {
-                if (!parked_lane_budget_bytes) return value;
+                if (!parked_lane_budget_bytes) {
+                    if (lane_restored > job.tokens.size()) {
+                        auto fields = std::move(value).take_object();
+                        fields.emplace_back("lane_restored_prefix", Json::integer(lane_restored));
+                        return Json(std::move(fields));
+                    }
+                    return value;
+                }
                 auto fields = std::move(value).take_object();
 #if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
                 if (batch_result) fields.emplace_back("agent_batch", std::move(*batch_result));

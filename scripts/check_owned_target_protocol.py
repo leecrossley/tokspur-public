@@ -99,12 +99,16 @@ struct FakeParkedLane { std::vector<uint32_t> tokens; bool has_logits; TargetSam
     uint64_t ram_bytes() const { return 10; }
 };
 void check_parked_lanes() {
-    const auto input = [](std::string_view body, bool enabled = true) {
+    const auto input = [](std::string_view body, bool enabled = true, bool ssd_enabled = false) {
         return request(parse_json(body), 0, 0, 0, false, false, false, true, 0, false, false,
-            8, false, false, 0, false, false, false, false, 65536, enabled);
+            8, false, false, 0, false, false, false, false, 65536, enabled, 0, ssd_enabled);
     };
     auto short_job = input(R"({"tokens":[2,4,6,8],"generate":0,"reset":true,"seed":7})");
     auto long_job = input(R"({"tokens":[2,4],"lane_prompt":[2,4,6,8],"generate":0,"reset":true,"seed":7})");
+    const auto ssd_only_long = input(R"({"tokens":[2,4],"lane_prompt":[2,4,6,8],"generate":0,"reset":true,"seed":7})", false, true);
+    check(ssd_only_long.lane_prompt == std::vector<uint32_t>({2, 4, 6, 8}), "SSD-only worker accepts lane_prompt");
+    refuses([&] { input(R"({"tokens":[2,4],"lane_prompt":[2,4,6,8],"generate":0,"reset":true,"seed":7})", false, false); }, "lane_prompt requires parked or SSD consent");
+    refuses([&] { input(R"({"tokens":[2],"generate":0,"reset":true,"lane_inherit_seed":true})", false, true); }, "SSD-only worker refuses seed inheritance");
     const auto inherited = input(R"({"tokens":[2,4,6,8],"generate":0,"reset":true,"seed":9,"lane_inherit_seed":true})");
     refuses([&] { input(R"({"tokens":[2],"generate":0,"reset":true,"lane_inherit_seed":false})"); }, "false seed inheritance was accepted");
     refuses([&] { input(R"({"tokens":[2],"generate":0,"reset":true,"lane_inherit_seed":true})", false); }, "seed inheritance requires parked worker");

@@ -2919,6 +2919,10 @@ impl OwnedWorker {
                 )?;
                 if self.options.scalar_channel {
                     // Parked prompt identity and seed inheritance are negotiated at worker startup.
+                    let ssd_checkpoint = self
+                        .ready_value
+                        .find("checkpoint_ssd_enabled")?
+                        .is_some_and(|v| v.boolean().is_ok_and(|b| b));
                     let lane = if self.options.parked_lanes_mib > 0 {
                         &[
                             "lane_prompt",
@@ -2927,6 +2931,8 @@ impl OwnedWorker {
                             "transient_verifier",
                             "plain_start_frames",
                         ][..]
+                    } else if ssd_checkpoint {
+                        &["lane_prompt"][..]
                     } else {
                         &[][..]
                     };
@@ -3629,10 +3635,22 @@ mod tests {
             verify_position: 0,
         };
         let job = parse_json(br#"{"tokens":[42],"generate":0,"reset":true,"seed":7,"sampling":{"temperature":1,"top_k":20,"top_p":0.9,"min_p":0},"lane_inherit_seed":true}"#).unwrap();
+        let ssd_prompt_job = parse_json(br#"{"tokens":[42],"lane_prompt":[42,43],"generate":0,"reset":true,"seed":7,"sampling":{"temperature":0,"top_k":0,"top_p":1,"min_p":0}}"#).unwrap();
         for carry in [false, true] {
             worker.options.mtp_request_carry = carry;
             worker.options.parked_lanes_mib = 0;
+            worker.ready_value = Json::Object(Vec::new());
             assert!(worker.admit(&job).is_err());
+            assert!(worker.admit(&ssd_prompt_job).is_err());
+            worker.ready_value = parse_json(br#"{"checkpoint_ssd_enabled":true}"#).unwrap();
+            assert!(worker.admit(&job).is_err());
+            let ssd_admitted = worker.admit(&ssd_prompt_job).unwrap();
+            assert!(ssd_admitted.reset);
+            assert_eq!(
+                (ssd_admitted.input_count, ssd_admitted.output_count),
+                (1, 0)
+            );
+            worker.ready_value = Json::Object(Vec::new());
             worker.options.parked_lanes_mib = 4096;
             let admitted = worker.admit(&job).unwrap();
             assert!(admitted.reset);

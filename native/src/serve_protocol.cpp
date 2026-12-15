@@ -1814,7 +1814,9 @@ Json ServeSession::complete(const Json& input, std::string_view response_id, con
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                 if (mtp_) {
                     if (fresh && lane_parking_ && !request.seed) job.emplace_back("lane_inherit_seed", Json(true));
-                    const bool lane_prompt = fresh && lane_parking_ && n < prompt.size();
+                    const auto* ssd_ready = mtp_ready_.kind() == Json::Kind::object ? mtp_ready_.find("checkpoint_ssd_enabled") : nullptr;
+                    const bool ssd_checkpoint = ssd_ready && ssd_ready->kind() == Json::Kind::boolean && ssd_ready->boolean();
+                    const bool lane_prompt = fresh && (lane_parking_ || ssd_checkpoint) && n < prompt.size();
                     if (lane_prompt) {
                         Json::Array all; all.reserve(prompt.size());
                         for (const auto id : prompt) all.push_back(Json::integer(id));

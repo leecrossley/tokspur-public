@@ -451,7 +451,7 @@ def admit(root, build, receipt_path, receipt_sha256, policy, policy_sha256):
         require(
             isinstance(parked, ast.Constant)
             and type(parked.value) is int
-            and parked.value in (17, 24, 27),
+            and parked.value in (17, 24, 27, 30),
             "Unknown parked protocol check count",
         )
         counts = (

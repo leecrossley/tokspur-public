@@ -616,6 +616,17 @@ impl ServeSession {
         self.phase_stamps = PhaseStamps::default();
     }
 
+    fn ssd_checkpoint_enabled(&self) -> bool {
+        self.mtp
+            && self
+                .mtp_ready
+                .find("checkpoint_ssd_enabled")
+                .ok()
+                .flatten()
+                .and_then(|v| v.boolean().ok())
+                == Some(true)
+    }
+
     // Only the one-shot, forced verifier tool can forgo parking. A draft,
     // repair or ordinarily sampled tool call may have a later continuation.
     fn transient_verifier(&self, request: &AdmittedChat) -> Result<bool> {
@@ -2924,7 +2935,9 @@ impl Completion<'_> {
                 if fresh && session.lane_parking && request.seed.is_none() {
                     job.push((b"lane_inherit_seed".to_vec(), Json::Bool(true)));
                 }
-                let lane_prompt = fresh && session.lane_parking && n < prompt.len();
+                let lane_prompt = fresh
+                    && (session.lane_parking || session.ssd_checkpoint_enabled())
+                    && n < prompt.len();
                 if lane_prompt {
                     let all = prompt
                         .iter()
@@ -5756,5 +5769,209 @@ mod tests {
         );
         session.clear_request_telemetry();
         assert_eq!(session.apply_request_telemetry(&done_event), done_event);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn ssd_only_multi_packet_prefill_attaches_lane_prompt_without_seed_inheritance() {
+        let mut ready = parked_mtp_ready();
+        if let Json::Object(fields) = &mut ready {
+            fields.push((b"checkpoint_ssd_enabled".to_vec(), Json::Bool(true)));
+        }
+        let mut session = ServeSession::new(
+            parked_reasoning_codec(),
+            SessionOptions {
+                mtp_ready: ready.clone(),
+                qwen4: true,
+                lane_parking: false,
+                ..SessionOptions::default()
+            },
+        )
+        .unwrap();
+
+        let prompt_str = "A".repeat(600); // > 512 tokens across 512-token packets
+        let req_json = tokspur_json::parse_json(
+            format!(
+                r#"{{"model":"tokspur","temperature":0,"max_tokens":8,"enable_thinking":false,"messages":[{{"role":"user","content":"{prompt_str}"}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let admitted = admit_chat_for_model(
+            &req_json,
+            b"tokspur",
+            ToolEnumValidation::Strict,
+            ToolArgValidation::Strict,
+            65_536,
+            true,
+        )
+        .unwrap();
+
+        let mut saw_lane_prompt_len = 0usize;
+        let mut saw_inherit_seed = false;
+        let mut prefill_packets = 0usize;
+        let mut position = 0u64;
+        let mut primes = 0u64;
+        let mut gen_id = 0u64;
+        let mut target = |job: &Json, event: TokenCallback<'_>| -> Result<Json> {
+            let reset = field(job, "reset")?.boolean()?;
+            if reset {
+                position = 0;
+            }
+            if job.find("lane_inherit_seed")?.is_some() {
+                saw_inherit_seed = true;
+            }
+            let toks = field(job, "tokens")?.array()?;
+            let inputs = toks.len() as u64;
+            let generate = field(job, "generate")?.unsigned_integer()? as usize;
+            let mut done = ready.clone();
+            let mut put_field = |name: &str, val: Json| {
+                let mut fields = done.object().unwrap().clone();
+                fields.retain(|(k, _)| k != name.as_bytes());
+                fields.push((name.as_bytes().to_vec(), val));
+                done = Json::Object(fields);
+            };
+            put_field("event", Json::from("done"));
+            let seed_val = if reset {
+                field(job, "seed")?.unsigned_integer()?
+            } else {
+                42
+            };
+            if inputs > 0 {
+                prefill_packets += 1;
+                if reset && let Some(lp) = job.find("lane_prompt")? {
+                    saw_lane_prompt_len = lp.array()?.len();
+                    // Simulate an SSD overshoot restore past Packet 0 (512 tokens -> 580 tokens).
+                    position = 580;
+                    primes += inputs - 1;
+                    put_field("committed_prefix", Json::integer(position));
+                    put_field("lane_restored_prefix", Json::integer(580));
+                    put_field("checkpoint_restored_tokens", Json::integer(inputs));
+                    put_field("replayed_input_tokens", Json::integer(0));
+                    put_field("checkpoint_ssd_restored", Json::Bool(true));
+                    put_field("checkpoint_reuse", Json::from("ssd_restored"));
+                    put_field("continuation_allowed", Json::Bool(false));
+                } else {
+                    position += inputs;
+                    primes += inputs - u64::from(reset);
+                    put_field("committed_prefix", Json::integer(position));
+                    put_field("checkpoint_restored_tokens", Json::integer(0));
+                    put_field("replayed_input_tokens", Json::integer(inputs));
+                    put_field("continuation_allowed", Json::Bool(true));
+                }
+                put_field("generated_ids", Json::Array(Vec::new()));
+                put_field("status", Json::from("prefilled"));
+                put_field("stop_id", Json::Null);
+                put_field(
+                    "sampling",
+                    Json::new_object([
+                        ("valid", Json::Bool(true)),
+                        ("seed", Json::integer(seed_val)),
+                        ("temperature", Json::integer(0)),
+                        ("top_k", Json::integer(0)),
+                        ("top_p", Json::integer(1)),
+                        ("min_p", Json::integer(0)),
+                        ("entropy_words", Json::integer(0)),
+                        ("entropy_prefix", Json::integer(position)),
+                    ]),
+                );
+                put_field("native_mtp_priming_batch_submits", Json::integer(1));
+                put_field("native_mtp_prime_calls", Json::integer(primes));
+                put_field(
+                    "native_mtp_generation",
+                    Json::new_object([
+                        ("id", Json::integer(gen_id)),
+                        ("active", Json::Bool(false)),
+                        ("remaining", Json::integer(0)),
+                        ("pending", Json::Bool(false)),
+                    ]),
+                );
+                return Ok(done);
+            }
+            let _ = generate;
+            let gen_scope = field(job, "mtp_generation")?;
+            if field(gen_scope, "begin")?.boolean()? {
+                gen_id += 1;
+            }
+            for &id in &[u32::from(b'Z') + 4, 1] {
+                position += 1;
+                primes += 1;
+                event(&Json::new_object([
+                    ("event", Json::from("token")),
+                    ("id", Json::integer(u64::from(id))),
+                    ("entropy_words", Json::integer(0)),
+                    ("committed_prefix", Json::integer(position)),
+                ]))?;
+            }
+            put_field("status", Json::from("stopped"));
+            put_field("finish_reason", Json::from("stop"));
+            put_field("stop_id", Json::integer(1));
+            put_field("logits_available", Json::Bool(false));
+            put_field("committed_prefix", Json::integer(position));
+            put_field(
+                "generated_ids",
+                Json::Array(vec![Json::integer(u64::from(b'Z') + 4), Json::integer(1)]),
+            );
+            put_field("continuation_allowed", Json::Bool(false));
+            put_field(
+                "sampling",
+                Json::new_object([
+                    ("valid", Json::Bool(true)),
+                    ("seed", Json::integer(42)),
+                    ("temperature", Json::integer(0)),
+                    ("top_k", Json::integer(0)),
+                    ("top_p", Json::integer(1)),
+                    ("min_p", Json::integer(0)),
+                    ("entropy_words", Json::integer(0)),
+                    ("entropy_prefix", Json::integer(position)),
+                ]),
+            );
+            put_field("native_mtp_priming_batch_submits", Json::integer(1));
+            put_field("native_mtp_prime_calls", Json::integer(primes));
+            put_field(
+                "native_mtp_generation",
+                Json::new_object([
+                    ("id", Json::integer(gen_id)),
+                    ("active", Json::Bool(false)),
+                    ("remaining", Json::integer(0)),
+                    ("pending", Json::Bool(false)),
+                ]),
+            );
+            Ok(done)
+        };
+
+        let mut cancelled = || false;
+        let mut seed = || 42u64;
+        let mut sink = ServeSink {
+            chunk: None,
+            cancelled: &mut cancelled,
+            new_seed: &mut seed,
+            prefix_trace: None,
+        };
+        let reply = session
+            .complete_admitted(
+                &admitted,
+                crate::protocols::ApiProtocol::ChatCompletions,
+                b"ssd-overshoot",
+                &mut target,
+                &mut sink,
+                None,
+            )
+            .unwrap();
+        assert!(saw_lane_prompt_len >= 600);
+        assert!(
+            !saw_inherit_seed,
+            "SSD-only lane_prompt must not enable lane_inherit_seed"
+        );
+        // Packet 0 jumped 0 -> 580 via lane_restored_prefix; Packet 1 sent only the tail (580..len).
+        assert_eq!(prefill_packets, 2);
+        let cached = field(
+            field(field(&reply, "usage").unwrap(), "prompt_tokens_details").unwrap(),
+            "cached_tokens",
+        )
+        .unwrap()
+        .unsigned_integer()
+        .unwrap();
+        assert_eq!(cached, 580);
     }
 }

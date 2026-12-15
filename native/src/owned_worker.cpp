@@ -1215,20 +1215,24 @@ Json OwnedWorker::request_locked(const Json& body, WorkerDeadline deadline, cons
                 input_count + output_count == 1,
                 "scalar-channel HTTP requires exactly one input or output step");
             if (p.options.scalar_channel) {
-                const bool allow_lane_parking =
+                const bool has_speculative =
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-                    (!p.options.mtp_sidecar.empty() || !p.options.dflash2_dir.empty()) &&
+                    (!p.options.mtp_sidecar.empty() || !p.options.dflash2_dir.empty());
 #else
-                    false &&
+                    false;
 #endif
-                    p.options.parked_lanes_mib > 0;
+                const bool allow_lane_parking = has_speculative && p.options.parked_lanes_mib > 0;
+                const auto* ssd_ready = p.ready_value.kind() == Json::Kind::object ? p.ready_value.find("checkpoint_ssd_enabled") : nullptr;
+                const bool allow_ssd_lane_prompt = has_speculative && ssd_ready && ssd_ready->kind() == Json::Kind::boolean && ssd_ready->boolean();
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                 if (p.options.mtp_request_carry) {
                     if (allow_lane_parking) worker_keys(body, {"tokens", "generate", "reset", "stop_ids", "sampling", "seed", "mtp_generation", "prefill_final", "lane_prompt", "lane_inherit_seed"});
+                    else if (allow_ssd_lane_prompt) worker_keys(body, {"tokens", "generate", "reset", "stop_ids", "sampling", "seed", "mtp_generation", "prefill_final", "lane_prompt"});
                     else worker_keys(body, {"tokens", "generate", "reset", "stop_ids", "sampling", "seed", "mtp_generation", "prefill_final"});
                 } else
 #endif
                 if (allow_lane_parking) worker_keys(body, {"tokens", "generate", "reset", "stop_ids", "sampling", "seed", "lane_prompt", "lane_inherit_seed"});
+                else if (allow_ssd_lane_prompt) worker_keys(body, {"tokens", "generate", "reset", "stop_ids", "sampling", "seed", "lane_prompt"});
                 else worker_keys(body, {"tokens", "generate", "reset", "stop_ids", "sampling", "seed"});
             }
 #endif
