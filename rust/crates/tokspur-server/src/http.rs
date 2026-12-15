@@ -1178,7 +1178,10 @@ mod tests {
 
     #[test]
     fn send_sse_event_frames_named_and_unnamed_events_and_rejects_control_bytes() {
-        let (server, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (server, _peer) = {
+            let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
+            std::os::unix::net::UnixStream::pair().unwrap()
+        };
         let mut conn = Connection::new(server.into(), Limits::default()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
 
@@ -1186,7 +1189,10 @@ mod tests {
             .read_request(Instant::now() + Duration::from_millis(5))
             .unwrap_err();
         // Fresh socketpair for an admitted request -> SSE reply lifecycle.
-        let (server, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (server, mut peer) = {
+            let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
+            std::os::unix::net::UnixStream::pair().unwrap()
+        };
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         std::io::Write::write_all(
             &mut peer,

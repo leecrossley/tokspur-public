@@ -4296,7 +4296,10 @@ mod tests {
 
     #[test]
     fn ready_line_emits_tool_enum_validation_and_policy_in_cpp_order() {
-        let listener = Listener::new(0, 1).unwrap();
+        let listener = {
+            let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
+            Listener::new(0, 1).unwrap()
+        };
         let ready_value = Json::Null;
         let available = AtomicBool::new(true);
         let pending = Mutex::new(AgentQueue::new(1));
@@ -4380,7 +4383,10 @@ mod tests {
 
     #[test]
     fn ready_line_preserves_complete_native_ready_only_with_telemetry() {
-        let listener = Listener::new(0, 1).unwrap();
+        let listener = {
+            let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
+            Listener::new(0, 1).unwrap()
+        };
         let available = AtomicBool::new(true);
         let pending = Mutex::new(AgentQueue::new(1));
         let condition = Condvar::new();
@@ -4549,7 +4555,10 @@ mod tests {
 
     /// A connection over a socketpair, with the peer's end.
     fn peered() -> (Connection, std::os::unix::net::UnixStream) {
-        let (server, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (server, peer) = {
+            let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
+            std::os::unix::net::UnixStream::pair().unwrap()
+        };
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let connection = Connection::new(server.into(), Limits::default()).unwrap();
         (connection, peer)
@@ -4692,7 +4701,10 @@ mod tests {
 
     #[test]
     fn messages_and_responses_http_routing_auth_count_tokens_and_diagnostic_errors() {
-        let listener = Listener::new(0, 1).unwrap();
+        let listener = {
+            let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
+            Listener::new(0, 1).unwrap()
+        };
         let ready = tokspur_json::parse_json(br#"{"event":"ready"}"#).unwrap();
         let available = AtomicBool::new(true);
         let pending: Mutex<AgentQueue<Job>> = Mutex::new(AgentQueue::new(1));
@@ -5198,16 +5210,22 @@ mod tests {
         use tokspur_text::chat::RenderedChat;
 
         if std::env::var_os("TOKSPUR_TEST_WAVE_LOOPBACK_CHILD").is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "serve::tests::batched_agent_wave_loopback_handles_deadlines_disconnects_seed_sampling_and_errors",
-                    "--test-threads=1",
-                    "--nocapture",
-                ])
-                .env("TOKSPUR_TEST_WAVE_LOOPBACK_CHILD", "1")
-                .output()
-                .unwrap();
+            let child = {
+                let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "serve::tests::batched_agent_wave_loopback_handles_deadlines_disconnects_seed_sampling_and_errors",
+                        "--test-threads=1",
+                        "--nocapture",
+                    ])
+                    .env("TOKSPUR_TEST_WAVE_LOOPBACK_CHILD", "1")
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            };
+            let output = child.wait_with_output().unwrap();
             assert!(
                 output.status.success(),
                 "wave loopback child failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
@@ -5404,7 +5422,7 @@ for raw in sys.stdin:
             continue
         if MODE == "crash":
             sys.exit(1)
-        time.sleep(0.20)
+        time.sleep(0.25)
         committed += len(toks)
         prime_calls += len(toks)
         batch = req["agent_batch"]
@@ -5610,12 +5628,27 @@ for raw in sys.stdin:
             (job, peer)
         };
 
+        // `send_json` closes the response stream before `run_job` writes telemetry and
+        // `generation_loop` calls `guard.finish(continuation)`. Direct `q.admit(...)`
+        // callers must wait for `AgentQueue::is_idle` between sub-waves so neither
+        // `running` slots nor trailing telemetry writes leak into the next sub-wave.
+        let wait_idle = |pending: &Mutex<AgentQueue<Job>>, condition: &Condvar| {
+            let guard = pending.lock().unwrap();
+            let (_guard, timeout) = condition
+                .wait_timeout_while(guard, Duration::from_secs(3), |q| !q.is_idle())
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "generation_loop did not drain to idle"
+            );
+        };
+
         // Scenario 1:
         // - Sub-wave A: 1 already-disconnected peer + 1 mismatched-seed peer + 2 healthy matching peers ->
         //   already-disconnected peer is retired immediately without poisoning batching; mismatched-seed peer
         //   is NOT grouped by `take_peers` (runs alone -> `"S"`); the 2 matching peers run in a 2-peer `agent_batch`!
-        // - Sub-wave B: `jobs[0]` disconnects mid-wave (AND has a tight 25 ms deadline that expires mid-wave),
-        //   while `jobs[1]` and `jobs[2]` have 3 s deadlines -> `generate_wave` uses `.max()` deadline so
+        // - Sub-wave B: `jobs[0]` disconnects mid-wave (AND has a tight deadline that expires mid-wave),
+        //   while `jobs[1]` and `jobs[2]` have 5 s deadlines -> `generate_wave` uses `.max()` deadline so
         //   `jobs[1]` and `jobs[2]` both succeed (`HTTP 200`), AND `jobs[1]` emits the wave's `done` telemetry
         //   record (including multi-packet prefill `checkpoint_restored_tokens: 256`) exactly once!
         run_scenario("normal", &|pending,
@@ -5644,6 +5677,7 @@ for raw in sys.stdin:
             let resp_a = answered(peer_a);
             let resp_b = answered(peer_b);
             let resp_seed = answered(peer_seed);
+            wait_idle(pending, condition);
             assert!(resp_a.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_a}");
             assert!(resp_a.contains(r#""content":"A""#), "{resp_a}");
             assert!(resp_b.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_b}");
@@ -5670,17 +5704,22 @@ for raw in sys.stdin:
             assert!(answered(peer_sa).contains(r#""content":"F""#));
             assert!(answered(peer_sb).contains(r#""content":"G""#));
             assert!(answered(peer_ds).contains("\"content\":\"\""));
+            wait_idle(pending, condition);
 
             // Sub-wave B: 4 matching peers (`q.is_full()`, so `generate_wave` starts immediately without waiting 50 ms;
-            // new seed 22 resets prefix & triggers multi-packet prefill telemetry); `jobs[0]` has a 45 ms deadline
-            // (shorter than the 80 ms wave!) AND disconnects mid-wave at 20 ms.
+            // new seed 22 resets prefix & triggers multi-packet prefill telemetry); `jobs[0]` has a 180 ms deadline
+            // (shorter than the 250 ms wave!) AND disconnects mid-wave once the 4-peer batch enters the worker.
             let telemetry_before = std::fs::read_to_string(state_dir.join("telemetry.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .count();
+            let cmds_before = std::fs::read_to_string(cmd_log)
                 .unwrap_or_default()
                 .lines()
                 .count();
             let now2 = Instant::now();
             let (tight_job, tight_peer) =
-                build_job("C", Some(22), 0.95, now2 + Duration::from_millis(120));
+                build_job("C", Some(22), 0.95, now2 + Duration::from_millis(180));
             let (healthy_1, peer_h1) =
                 build_job("D", Some(22), 0.95, now2 + Duration::from_secs(5));
             let (healthy_2, peer_h2) =
@@ -5695,13 +5734,41 @@ for raw in sys.stdin:
                 q.admit(healthy_3);
             }
             condition.notify_all();
-            // Let `generate_wave` enter the 200 ms worker batch call, then disconnect `jobs[0]` mid-wave!
-            std::thread::sleep(Duration::from_millis(45));
+            let dispatch_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let dispatched = std::fs::read_to_string(cmd_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .skip(cmds_before)
+                    .any(|line| {
+                        tokspur_json::parse_json(line.as_bytes()).is_ok_and(|c| {
+                            c.find("has_batch")
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.boolean().ok())
+                                == Some(true)
+                                && c.find("suffix_count")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|v| v.unsigned_integer().ok())
+                                    == Some(4)
+                        })
+                    });
+                if dispatched {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dispatch_deadline,
+                    "4-peer agent_batch was not dispatched within 2 s"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
             drop(tight_peer);
 
             let resp_h1 = answered(peer_h1);
             let resp_h2 = answered(peer_h2);
             let resp_h3 = answered(peer_h3);
+            wait_idle(pending, condition);
             assert!(resp_h1.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_h1}");
             assert!(resp_h1.contains(r#""content":"D""#), "{resp_h1}");
             assert!(resp_h2.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_h2}");
@@ -5770,6 +5837,7 @@ for raw in sys.stdin:
                 assert!(resp.starts_with("HTTP/1.1 503 "), "{resp}");
                 assert!(resp.contains("host_memory_pressure"), "{resp}");
             }
+            wait_idle(pending, condition);
             assert!(available.load(Ordering::SeqCst));
         });
 
@@ -5794,6 +5862,7 @@ for raw in sys.stdin:
                 assert!(resp.contains("generation_failed_no_retry"), "{resp}");
                 assert!(!resp.contains("invalid_request_error"), "{resp}");
             }
+            wait_idle(pending, condition);
             assert!(!available.load(Ordering::SeqCst));
         });
     }
@@ -5867,7 +5936,8 @@ mod readiness_network_tests {
             serving.publish_and_accept().unwrap();
             return;
         }
-        let mut child = OwnedTestChild(
+        let mut child = OwnedTestChild({
+            let _guard = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
             Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -5878,8 +5948,8 @@ mod readiness_network_tests {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
-                .unwrap(),
-        );
+                .unwrap()
+        });
         let mut lines = BufReader::new(child.0.stdout.take().unwrap());
         let mut port = None;
         let port = loop {

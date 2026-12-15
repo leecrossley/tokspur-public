@@ -992,9 +992,11 @@ fn running_batch_keeps_slots_and_restores_unrelated_peers_in_order() {
             assert_eq!(q.take(), Some(2));
             assert_eq!(q.take_peers(|_| true), [3, 4]);
             for _ in 0..3 {
+                assert!(!q.is_idle());
                 q.finish(None);
             }
             assert!(!q.is_full());
+            assert!(q.is_idle());
         },
         64,
     );
