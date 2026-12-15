@@ -479,7 +479,7 @@
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "6c3af7df344b15743822991f40da451c025781a72ce932d561f9207189dad498",
+      "sha256": "1308bd0c817ae645752d3d0b55441dbf3b71ec868439432c1889b83fc2e878cf",
       "sources": [
         "Splash"
       ],
@@ -487,11 +487,11 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 2185
+      "lines": 2487
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "5d4792e09333af6132800fdbef1358b95baffee79196a397deec1d921fe228d1",
+      "sha256": "6a210d8a586b5ac74a8fae5b35b7dc263f0eef126b3d81b18803d508e9744691",
       "sources": [
         "Splash"
       ],
@@ -499,7 +499,7 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 392
+      "lines": 490
     },
     {
       "path": "native/kernels/gemv.metal",

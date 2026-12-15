@@ -5441,11 +5441,13 @@ int target_cli(int argc, char** argv) {
         }
 
         if (dflash2) {
-            feed_str("dflash2-context-checkpoint-v2");
+            feed_str("dflash2-context-checkpoint-v3");
             if (dflash2_dir) feed_str(std::filesystem::weakly_canonical(*dflash2_dir).string());
             require(!dflash2->state_identity_sha256().empty(), "DFlash2 SSD checkpoint requires the full weight identity");
             feed_str(dflash2->state_identity_sha256());
             feed_pod(dflash2->precision());
+            feed_pod(dflash2->ane_mode());
+            feed_pod(dflash2->proposal_schedule());
             feed_pod(dflash2->draft_vocab_slice());
             if (!dflash2->draft_vocab_gather().empty()) {
                 // Only a gathered vocabulary adds bytes here, so every other configuration keeps its checkpoint identity.
@@ -5458,6 +5460,7 @@ int target_cli(int argc, char** argv) {
                 feed_str("dflash2-tap-dtype-bf16-v1");
             }
             for (auto layer : dflash2->target_layer_ids()) feed_pod(layer);
+            dflash2->seal_execution_configuration();
         }
 
         feed_str(options.dump());
@@ -5727,20 +5730,12 @@ int target_cli(int argc, char** argv) {
         TargetSampling lane_sampling{};
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         StageAControllerState controller_state{};
-        bool has_dflash2_verify_budget = false;
-        DFlash2VerifyBudget dflash2_verify_budget{};
 #endif
         std::vector<float> logits;
         std::vector<std::byte> payload;
         uint64_t last_access_tick = 0;
         uint64_t ram_bytes() const {
-            uint64_t bytes = uint64_t(payload.size()) + uint64_t(logits.size()) * sizeof(float) + uint64_t(tokens.size()) * sizeof(uint32_t);
-#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-            if (has_dflash2_verify_budget) {
-                bytes += uint64_t(dflash2_verify_budget.label_count()) * sizeof(DFlash2VerifyBudget::Label);
-            }
-#endif
-            return bytes;
+            return uint64_t(payload.size()) + uint64_t(logits.size()) * sizeof(float) + uint64_t(tokens.size()) * sizeof(uint32_t);
         }
     };
     struct SharedPrefixCacheState {
@@ -7423,7 +7418,7 @@ int target_cli(int argc, char** argv) {
         const uint32_t pfx = stack.position();
         if (!pfx || prefix_tokens.size() != pfx || !ssd_history_valid ||
             (has_speculative && mtp_generation.pending_overflow())) return false;
-        if (dflash2 && dflash2->context_len() != pfx) return false;
+        if (dflash2 && (dflash2->context_len() != pfx || !dflash2->ring_window_clean())) return false;
         const auto exec_digest =
             ssd_execution_digest_for(uint32_t(stack.execution()), stack.known_residual_reuse(), gpu.kernel_policy());
         ssd_manager->set_execution_identity(exec_digest);
@@ -7618,7 +7613,7 @@ int target_cli(int argc, char** argv) {
         if (has_speculative) {
             mtp_generation.controller_state() = restore_controller_policy(out_meta.controller_state, mtp_generation.controller_policy(), mtp_generation.controller_policy() != default_controller_policy_digest);
         }
-        if (dflash2) dflash2->reset_verify_budget();
+        if (dflash2) dflash2->reset_controller_state();
         ssd_history_valid = true; ssd_token_history.assign(prefix_tokens.begin(), prefix_tokens.end());
         if (mtp_lookup) {
             static_cast<void>(mtp_lookup->reset());
@@ -7687,7 +7682,7 @@ int target_cli(int argc, char** argv) {
             mtp_prime_gpu_ms += flush.gpu_ms;
             mtp_prime_wall_ms += milliseconds(started);
         }
-        if (dflash2 && dflash2->context_len() != pfx) return false;
+        if (dflash2 && (dflash2->context_len() != pfx || !dflash2->ring_window_clean())) return false;
 #endif
         const uint8_t cm = current_chunk_mode_byte();
         const bool with_mtp = has_active_mtp();
@@ -7712,13 +7707,11 @@ int target_cli(int argc, char** argv) {
         const uint32_t borrowed = resident.rows;
         const uint64_t stack_bytes = stack.ssd_checkpoint_payload_bytes(pfx, borrowed);
         uint64_t mtp_bytes = 0;
-        uint64_t verify_budget_bytes = 0;
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (checkpoint_owner) mtp_bytes = checkpoint_owner->ssd_cache_bytes();
-        if (dflash2) verify_budget_bytes = uint64_t(dflash2->verify_budget().label_count()) * sizeof(DFlash2VerifyBudget::Label);
 #endif
         const uint64_t total_payload = checked_add(stack_bytes, mtp_bytes);
-        const uint64_t needed_ram = total_payload + (has_logits ? uint64_t(shape.vocabulary) * sizeof(float) : 0) + uint64_t(pfx) * sizeof(uint32_t) + verify_budget_bytes;
+        const uint64_t needed_ram = total_payload + (has_logits ? uint64_t(shape.vocabulary) * sizeof(float) : 0) + uint64_t(pfx) * sizeof(uint32_t);
         if (needed_ram > shared_prefix_cache.max_ram_bytes) return false;
         const auto mem_check = memory();
         if (!cache_allocation_admitted(mem_check, needed_ram)) return false;
@@ -7788,10 +7781,6 @@ int target_cli(int argc, char** argv) {
         anchor.mtp_first = checkpoint_owner ? checkpoint_owner->first_absolute_position() : 1;
         anchor.mtp_rows = checkpoint_owner ? checkpoint_owner->cache_rows() : 0;
         anchor.controller_state = has_speculative ? mtp_generation.controller_state() : StageAControllerState{};
-        if (dflash2) {
-            anchor.has_dflash2_verify_budget = true;
-            anchor.dflash2_verify_budget = dflash2->verify_budget();
-        }
 #endif
         if (has_logits) anchor.logits = retained.get(pfx).logits;
         anchor.payload.resize(size_t(total_payload));
@@ -7901,10 +7890,7 @@ int target_cli(int argc, char** argv) {
         if (has_speculative) {
             mtp_generation.controller_state() = restore_controller_policy(anchor.controller_state, mtp_generation.controller_policy(), mtp_generation.controller_policy() != default_controller_policy_digest);
         }
-        if (dflash2) {
-            if (anchor.has_dflash2_verify_budget) dflash2->set_verify_budget(anchor.dflash2_verify_budget);
-            else dflash2->reset_verify_budget();
-        }
+        if (dflash2) dflash2->reset_controller_state();
         if (ssd_manager && ssd_manager->enabled()) {
             ssd_history_valid = true; ssd_token_history.assign(anchor.tokens.begin(), anchor.tokens.end());
             last_ssd_spill_prefix = target_pfx;
@@ -7971,7 +7957,7 @@ int target_cli(int argc, char** argv) {
                     mtp_prime_wall_ms += milliseconds(flush_started);
                 }
             }
-            if (dflash2->context_len() != pfx) { ++parked.skips; return; }
+            if (dflash2->context_len() != pfx || !dflash2->ring_window_clean()) { ++parked.skips; return; }
         }
         if (has_speculative && (mtp_generation.active() || mtp_generation.pending_overflow())) { ++parked.skips; return; }
 #endif
@@ -7988,14 +7974,12 @@ int target_cli(int argc, char** argv) {
         const uint32_t borrowed = (incoming_reset_job && incoming_reset_job->transient_verifier) ? 0u : resident.rows;
         const uint64_t stack_bytes = stack.ssd_checkpoint_payload_bytes(pfx, borrowed);
         uint64_t mtp_bytes = 0;
-        uint64_t verify_budget_bytes = 0;
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (checkpoint_owner) mtp_bytes = checkpoint_owner->ssd_cache_bytes();
-        if (dflash2) verify_budget_bytes = uint64_t(dflash2->verify_budget().label_count()) * sizeof(DFlash2VerifyBudget::Label);
 #endif
         const bool has_logits = retained.matches(pfx);
         const uint64_t needed = checked_add(checked_add(stack_bytes, mtp_bytes),
-            (has_logits ? uint64_t(shape.vocabulary) * sizeof(float) : 0) + uint64_t(pfx) * sizeof(uint32_t) + verify_budget_bytes);
+            (has_logits ? uint64_t(shape.vocabulary) * sizeof(float) : 0) + uint64_t(pfx) * sizeof(uint32_t));
         auto plan = plan_parked_lane_admission(parked.lanes, parked.bytes, parked_lane_budget_bytes,
             lane_tokens, has_logits, sampler.options(), needed, incoming_reset_job);
         if (incoming_reset_job && std::any_of(plan.pre_copy_evictions.begin(), plan.pre_copy_evictions.end(),
@@ -8078,10 +8062,6 @@ int target_cli(int argc, char** argv) {
         lane.mtp_first = checkpoint_owner ? checkpoint_owner->first_absolute_position() : 1;
         lane.mtp_rows = checkpoint_owner ? checkpoint_owner->cache_rows() : 0;
         lane.controller_state = has_speculative ? mtp_generation.controller_state() : StageAControllerState{};
-        if (dflash2) {
-            lane.has_dflash2_verify_budget = true;
-            lane.dflash2_verify_budget = dflash2->verify_budget();
-        }
 #endif
         if (has_logits) lane.logits = retained.get(pfx).logits;
         lane.payload.resize(size_t(stack_bytes + mtp_bytes));
@@ -9216,12 +9196,9 @@ int target_cli(int argc, char** argv) {
                     size_t n = std::min<size_t>(prefill_slice_cap, job.tokens.size() - offset);
                     if (split_boundary_16 && job.tokens.size() - offset > 16) {
                         n = std::min<size_t>(n, (job.tokens.size() - 16) - offset);
-                    } else if (ple_async_gather_enabled && ple_overlap && ple_host_cap >= 512) {
-                        if (prefill_slice_cap <= 512 && offset == input_at && (job.tokens.size() - offset >= 1024) && n > 512) {
-                            n = 512;
-                        } else if (prefill_slice_cap == 2048 && (abs_pos % 512 == 0) && (abs_pos % 2048 != 0)) {
-                            n = std::min<size_t>(n, 2048 - (abs_pos % 2048));
-                        }
+                    } else if (ple_async_gather_enabled && ple_overlap && ple_host_cap >= 512 &&
+                               prefill_slice_cap == 2048 && (abs_pos % 512 == 0) && (abs_pos % 2048 != 0)) {
+                        n = std::min<size_t>(n, 2048 - (abs_pos % 2048));
                     }
                     if (abs_pos < short_split) n = std::min(n, short_split - abs_pos);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP

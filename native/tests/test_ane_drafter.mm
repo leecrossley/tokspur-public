@@ -1545,7 +1545,7 @@ Test6Metrics run_test6_metal_graph_zero_copy_and_live_dflash2_ane(
     }
 
     // --- 6B. Live DFlash2Drafter (off vs prime-only vs full) on M5 Max ANE with Qwen4 production geometry ---
-    MetalGraph gpu(metallib_path, 3584ull << 20);
+    MetalGraph gpu(metallib_path, 7168ull << 20);
     gpu.prepare_dflash2();
 
     ScopedTempDir ckpt_dir("tokspur_qwen4_dflash2_ane_test");
@@ -1609,11 +1609,12 @@ Test6Metrics run_test6_metal_graph_zero_copy_and_live_dflash2_ane(
         }
     };
 
-    // Instantiate Metal reference (off, BF16 dense weights), ANE prime-only (BF16 draft body + ANE priming), and ANE full.
+    // Instantiate Metal reference (off, BF16 dense weights), ANE prime-only (BF16 draft body + ANE priming), ANE full,
+    // and a pair of Q8_0 Metal lanes for fresh-lane 512-row partial checkpoint restoration and wrapped >2048 truncate checks.
     DFlash2Options opt_off{};
     opt_off.precision = DFlash2Precision::bf16;
     opt_off.defer_context = true;
-    opt_off.bind_checkpoint_identity = false;
+    opt_off.bind_checkpoint_identity = true;
     opt_off.ane_mode = DFlash2AneMode::off;
 
     DFlash2Options opt_prime = opt_off;
@@ -1622,12 +1623,23 @@ Test6Metrics run_test6_metal_graph_zero_copy_and_live_dflash2_ane(
     DFlash2Options opt_full{};
     opt_full.precision = DFlash2Precision::q8_0;
     opt_full.defer_context = true;
-    opt_full.bind_checkpoint_identity = false;
+    opt_full.bind_checkpoint_identity = true;
     opt_full.ane_mode = DFlash2AneMode::full;
+
+    DFlash2Options q8_opt{};
+    q8_opt.precision = DFlash2Precision::q8_0;
+    q8_opt.defer_context = false;
+    q8_opt.bind_checkpoint_identity = true;
+    q8_opt.ane_mode = DFlash2AneMode::off;
+
+    DFlash2Options q8_dst_opt = q8_opt;
+    q8_dst_opt.bind_checkpoint_identity = false;
 
     DFlash2Drafter drafter_off(gpu, ckpt_dir.path, borrowed_out, 512u, embed_fn, opt_off);
     DFlash2Drafter drafter_prime(gpu, ckpt_dir.path, borrowed_out, 512u, embed_fn, opt_prime);
     DFlash2Drafter drafter_full(gpu, ckpt_dir.path, borrowed_out, 512u, embed_fn, opt_full);
+    DFlash2Drafter q8_src(gpu, ckpt_dir.path, borrowed_out, 512u, embed_fn, q8_opt);
+    DFlash2Drafter q8_dst(gpu, ckpt_dir.path, borrowed_out, 512u, embed_fn, q8_dst_opt);
 
     require_true(drafter_off.ane_mode() == DFlash2AneMode::off &&
                      drafter_off.ane_residency_fraction() == 0.0,
@@ -1749,28 +1761,41 @@ Test6Metrics run_test6_metal_graph_zero_copy_and_live_dflash2_ane(
         require_true(drafter_prime.read_ssd_cache_span(0u, kv_prime), "drafter_prime read_ssd_cache_span failed");
         require_true(drafter_full.read_ssd_cache_span(0u, kv_full), "drafter_full read_ssd_cache_span failed");
 
-        // Note: on Qwen4 (kv_heads=2), ring_k is [2, window, 128] in both Metal (BF16) and ANE full (FP16).
-        // Compare layer 0 key plane (first 46 * 2 * 128 elements) across all 3 modes!
-        const size_t key_plane_elems = size_t(kPrefillRows + kStageRows) * 2u * 128u;
+        // On Qwen4 (kv_heads=2), both ring_k and ring_v are contiguous [2, window, 128] across Metal (BF16) and ANE full (FP16).
+        // Compare all 5 layers of both key and value planes across all 3 modes!
+        const size_t plane_elems = size_t(kPrefillRows + kStageRows) * 2u * 128u;
+        const size_t total_kv_elems = kv_bytes / sizeof(uint16_t);
         const auto* off_bf16 = reinterpret_cast<const uint16_t*>(kv_off.data());
         const auto* prime_bf16 = reinterpret_cast<const uint16_t*>(kv_prime.data());
         const auto* full_fp16 = reinterpret_cast<const uint16_t*>(kv_full.data());
-        for (size_t i = 0; i < key_plane_elems; ++i) {
+        float max_v_rel_prime = 0.0f, max_v_rel_full = 0.0f;
+        for (size_t i = 0; i < total_kv_elems; ++i) {
+            const bool is_value = ((i / plane_elems) & 1u) != 0u;
             const float f_off = bf16_bits_to_fp32(off_bf16[i]);
             const float f_prime = bf16_bits_to_fp32(prime_bf16[i]);
             const float f_full = fp16_bits_to_fp32(full_fp16[i]);
-            require_true(std::isfinite(f_prime) && std::isfinite(f_full),
+            require_true(std::isfinite(f_off) && std::isfinite(f_prime) && std::isfinite(f_full),
                          "Non-finite KV cache entry after |x|=1000 tap row");
-            metrics.kv_cache_prime_vs_off_max_abs =
-                std::max(metrics.kv_cache_prime_vs_off_max_abs, std::fabs(f_prime - f_off));
-            metrics.kv_cache_full_vs_off_max_abs =
-                std::max(metrics.kv_cache_full_vs_off_max_abs, std::fabs(f_full - f_off));
+            const float scale = std::max(1.0f, std::fabs(f_off));
+            const float d_prime = std::fabs(f_prime - f_off) / scale;
+            const float d_full = std::fabs(f_full - f_off) / scale;
+            if (!is_value) {
+                metrics.kv_cache_prime_vs_off_max_abs = std::max(metrics.kv_cache_prime_vs_off_max_abs, d_prime);
+                metrics.kv_cache_full_vs_off_max_abs = std::max(metrics.kv_cache_full_vs_off_max_abs, d_full);
+            } else {
+                max_v_rel_prime = std::max(max_v_rel_prime, d_prime);
+                max_v_rel_full = std::max(max_v_rel_full, d_full);
+            }
         }
         require_true(metrics.kv_cache_prime_vs_off_max_abs <= 2.5e-2f &&
-                         metrics.kv_cache_full_vs_off_max_abs <= 2.5e-2f,
-                     "ANE primed KV cache diverged from Metal BF16 reference: prime=" +
+                         metrics.kv_cache_full_vs_off_max_abs <= 2.5e-2f &&
+                         max_v_rel_prime <= 2.5e-2f &&
+                         max_v_rel_full <= 2.5e-2f,
+                     "ANE primed K+V cache diverged from Metal BF16 reference: k_prime=" +
                          std::to_string(metrics.kv_cache_prime_vs_off_max_abs) +
-                         " full=" + std::to_string(metrics.kv_cache_full_vs_off_max_abs));
+                         " k_full=" + std::to_string(metrics.kv_cache_full_vs_off_max_abs) +
+                         " v_rel_prime=" + std::to_string(max_v_rel_prime) +
+                         " v_rel_full=" + std::to_string(max_v_rel_full));
     }
 
     // 3. Re-stage 2 more decode rows so draft_block resolves a live staged ANE future directly inside draft_block()!
@@ -1829,6 +1854,160 @@ Test6Metrics run_test6_metal_graph_zero_copy_and_live_dflash2_ane(
     require_true(max_conf_diff_prime <= 2.5e-2f && max_conf_diff_full <= 8.0e-2f,
                  "Selector confidence parity drifted beyond tolerance (prime=" +
                      std::to_string(max_conf_diff_prime) + " full=" + std::to_string(max_conf_diff_full) + ")");
+
+    // 3B. #126 / #136 P0 regression: Qwen4 (kv_heads=2) partial checkpoint V-cache restore into poisoned fresh lanes
+    // across off (BF16 & 512-row Q8_0), prime-only, and full ANE modes, plus state_identity_sha256 mode binding and
+    // wrapped >2048 truncate() ring-cleanliness guard.
+    {
+        const auto check_exact_draft_parity = [&](const DFlash2DraftResult& got,
+                                                  const DFlash2DraftResult& ref,
+                                                  const char* label) {
+            require_true(got.count == ref.count && got.count == 7u,
+                         std::string(label) + ": draft count mismatch after partial checkpoint restore");
+            for (uint32_t i = 0; i < 7u; ++i) {
+                require_true(got.proposals[i].selected == ref.proposals[i].selected,
+                             std::string(label) + ": greedy draft ID changed after partial checkpoint restore at pos " +
+                                 std::to_string(i));
+                require_true(got.confidences[i] == ref.confidences[i],
+                             std::string(label) + ": greedy draft confidence changed after partial checkpoint restore");
+            }
+        };
+
+        const uint64_t snap48_bytes = drafter_off.ssd_cache_bytes(kBasePos);
+        std::vector<std::byte> snap48_off(snap48_bytes), snap48_prime(snap48_bytes), snap48_full(snap48_bytes);
+        require_true(drafter_off.ring_window_clean() && drafter_off.read_ssd_cache_span(0u, snap48_off),
+                     "drafter_off 48-row snapshot failed");
+        require_true(drafter_prime.ring_window_clean() && drafter_prime.read_ssd_cache_span(0u, snap48_prime),
+                     "drafter_prime 48-row snapshot failed");
+        require_true(drafter_full.ring_window_clean() && drafter_full.read_ssd_cache_span(0u, snap48_full),
+                     "drafter_full 48-row snapshot failed");
+
+        const std::string& id_off_bf16 = drafter_off.state_identity_sha256();
+        const std::string& id_prime_bf16 = drafter_prime.state_identity_sha256();
+        const std::string& id_full_q8 = drafter_full.state_identity_sha256();
+        const std::string& id_off_q8 = q8_src.state_identity_sha256();
+
+        // Poison all 2,048 physical slots before restoring drafter_off, drafter_prime, and drafter_full across all 3 ANE modes,
+        // verifying both byte-for-byte restored images and subsequent 7-token drafts at kBasePos = 48.
+        std::vector<float> poison_taps(size_t(kPrefillRows) * kTapWidth);
+        for (size_t i = 0; i < poison_taps.size(); ++i) {
+            poison_taps[i] = float(int((i * 41u + 19u) % 89u) - 44) * 0.25f + 1.25f;
+        }
+        const GpuView poison_taps_gpu = gpu.upload(
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(poison_taps.data()),
+                                       poison_taps.size() * sizeof(float)),
+            "dflash2_test_poison_taps", true);
+        const auto poison_all_slots = [&](DFlash2Drafter& d) {
+            d.reset();
+            for (uint32_t pos = 0u; pos < 2048u;) {
+                const uint32_t step = std::min<uint32_t>(kPrefillRows, 2048u - pos);
+                (void)d.commit_context(poison_taps_gpu, step, pos);
+                pos += step;
+            }
+        };
+
+        std::vector<std::byte> readback48(snap48_bytes);
+
+        poison_all_slots(drafter_off);
+        require_true(drafter_off.write_ssd_cache_span(0u, kBasePos, 0u, snap48_off) &&
+                         drafter_off.read_ssd_cache_span(0u, readback48) && readback48 == snap48_off,
+                     "drafter_off 48-row partial restore into 2048-slot poisoned ring failed");
+        check_exact_draft_parity(
+            drafter_off.draft_block(7u, kBasePos, kAnchorId, anchor_emb, greedy, rng0, /*adaptive_budget=*/false),
+            res_off, "Qwen4 off BF16 48-row restore");
+
+        poison_all_slots(drafter_prime);
+        require_true(drafter_prime.write_ssd_cache_span(0u, kBasePos, 0u, snap48_prime) &&
+                         drafter_prime.read_ssd_cache_span(0u, readback48) && readback48 == snap48_prime,
+                     "drafter_prime 48-row partial restore into 2048-slot poisoned ring failed");
+        check_exact_draft_parity(
+            drafter_prime.draft_block(7u, kBasePos, kAnchorId, anchor_emb, greedy, rng0, /*adaptive_budget=*/false),
+            res_prime, "Qwen4 prime-only 48-row restore");
+
+        poison_all_slots(drafter_full);
+        require_true(drafter_full.write_ssd_cache_span(0u, kBasePos, 0u, snap48_full) &&
+                         drafter_full.read_ssd_cache_span(0u, readback48) && readback48 == snap48_full,
+                     "drafter_full 48-row partial restore into 2048-slot poisoned ring failed");
+        check_exact_draft_parity(
+            drafter_full.draft_block(7u, kBasePos, kAnchorId, anchor_emb, greedy, rng0, /*adaptive_budget=*/false),
+            res_full, "Qwen4 full ANE 48-row restore");
+
+        {
+            // Exact #136 512-token Q8_0 partial restore into 2048-slot poisoned fresh lane + wrapped >2048 truncate guard.
+            for (uint32_t pos = 0u; pos < 512u;) {
+                const uint32_t step = std::min<uint32_t>(kPrefillRows, 512u - pos);
+                (void)q8_src.commit_context(prefill_taps_gpu, step, pos);
+                pos += step;
+            }
+            const auto ref512 =
+                q8_src.draft_block(7u, 512u, kAnchorId, anchor_emb, greedy, rng0, /*adaptive_budget=*/false);
+            std::vector<std::byte> snap512(q8_src.ssd_cache_bytes(512u));
+            require_true(q8_src.ring_window_clean() && q8_src.read_ssd_cache_span(0u, snap512),
+                         "q8_src 512-row snapshot failed");
+
+            poison_all_slots(q8_dst);
+            std::vector<std::byte> readback512(snap512.size());
+            require_true(q8_dst.write_ssd_cache_span(0u, 512u, 0u, snap512) &&
+                             q8_dst.read_ssd_cache_span(0u, readback512) && readback512 == snap512,
+                         "q8_dst 512-row partial restore into 2048-slot poisoned lane failed");
+            const auto got512 =
+                q8_dst.draft_block(7u, 512u, kAnchorId, anchor_emb, greedy, rng0, /*adaptive_budget=*/false);
+            check_exact_draft_parity(got512, ref512, "Qwen4 off Q8_0 512-row restore");
+
+            // Unwrapped truncate (512 -> 300) keeps ring_window_clean() == true.
+            q8_src.truncate(300u);
+            std::vector<std::byte> snap300(q8_src.ssd_cache_bytes(300u));
+            require_true(q8_src.ring_window_clean() && q8_src.read_ssd_cache_span(0u, snap300),
+                         "unwrapped truncate(300) unexpectedly marked ring dirty");
+
+            // Advance past 2048 to 2100 (wraps physical ring slots 0..51).
+            for (uint32_t pos = 300u; pos < 2100u;) {
+                const uint32_t step = std::min<uint32_t>(kPrefillRows, 2100u - pos);
+                (void)q8_src.commit_context(prefill_taps_gpu, step, pos);
+                pos += step;
+            }
+            std::vector<std::byte> snap2100(q8_src.ssd_cache_bytes());
+            require_true(q8_src.ring_window_clean() && q8_src.read_ssd_cache_span(0u, snap2100),
+                         "wrapped 2100-row ring snapshot failed");
+
+            // Wrapped truncate(2060) exposes stale slots 12..51 -> must refuse BOTH checkpoint capture and draft_block until overwritten.
+            q8_src.truncate(2060u);
+            std::vector<std::byte> dirty_buf(q8_src.ssd_cache_bytes());
+            require_true(!q8_src.ring_window_clean() && !q8_src.read_ssd_cache_span(0u, dirty_buf),
+                         "wrapped truncate(2060) failed to refuse dirty ring checkpoint capture");
+            bool dirty_draft_refused = false;
+            try {
+                (void)q8_src.draft_block(7u, 2060u, kAnchorId, anchor_emb, greedy, rng0, /*adaptive_budget=*/false);
+            } catch (const std::exception&) {
+                dirty_draft_refused = true;
+            }
+            require_true(dirty_draft_refused, "wrapped truncate(2060) failed to refuse draft_block over stale slots");
+
+            // Committing 40 fresh rows [2060, 2100) overwrites slots 12..51 and restores ring cleanliness.
+            (void)q8_src.commit_context(prefill_taps_gpu, 40u, 2060u);
+            require_true(q8_src.ring_window_clean() && q8_src.read_ssd_cache_span(0u, snap2100),
+                         "committing 40 fresh rows after truncate(2060) did not restore ring cleanliness");
+
+            // Deep wrapped truncate(30) (< ring_valid_begin_ = 52) also marks ring dirty until restored or 2048 rows scroll past.
+            q8_src.truncate(30u);
+            std::vector<std::byte> dirty30(q8_src.ssd_cache_bytes());
+            require_true(!q8_src.ring_window_clean() && !q8_src.read_ssd_cache_span(0u, dirty30),
+                         "deep wrapped truncate(30) failed to refuse dirty ring checkpoint capture");
+
+            // Restoring a clean 512-row snapshot immediately clears dirty status and reproduces exact 7/7 drafts.
+            require_true(q8_src.write_ssd_cache_span(0u, 512u, 0u, snap512) && q8_src.ring_window_clean(),
+                         "write_ssd_cache_span failed to restore ring cleanliness after deep wrapped truncate");
+            const auto got512_after =
+                q8_src.draft_block(7u, 512u, kAnchorId, anchor_emb, greedy, rng0, /*adaptive_budget=*/false);
+            check_exact_draft_parity(got512_after, ref512, "Qwen4 off Q8_0 512-row restore after wrapped truncate");
+        }
+        gpu.release(poison_taps_gpu);
+
+        require_true(!id_off_bf16.empty() && !id_prime_bf16.empty() && !id_full_q8.empty() && !id_off_q8.empty() &&
+                         id_off_bf16 != id_prime_bf16 && id_off_bf16 != id_full_q8 && id_off_bf16 != id_off_q8 &&
+                         id_prime_bf16 != id_full_q8 && id_prime_bf16 != id_off_q8 && id_full_q8 != id_off_q8,
+                     "DFlash2 state_identity_sha256 collided across distinct ANE/precision ring configurations");
+    }
 
     // 4. Gathered draft vocabulary ("control32k") + non-greedy 2^53 CDF sparse proposal law verification!
     const auto gather_ids = resolve_dflash2_vocab_gather("control32k", kVocab);

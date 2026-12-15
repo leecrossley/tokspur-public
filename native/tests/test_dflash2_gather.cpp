@@ -472,6 +472,510 @@ void test_parser_and_first_set() {
           std::ranges::binary_search(ids, 197u) && std::ranges::binary_search(ids, 213u), "first gathered set drop list differs");
 }
 
+std::vector<std::byte> pack_synthetic_selector(uint32_t max_pos,
+                                               const std::vector<uint32_t>& cands,
+                                               const std::vector<float>& unary,
+                                               const std::vector<float>& edges) {
+    check((max_pos == 7u || max_pos == 15u) &&
+              cands.size() == size_t(max_pos) * 16u &&
+              unary.size() == size_t(max_pos) * 16u &&
+              edges.size() == size_t(max_pos) * 256u,
+          "synthetic selector buffer dimensions mismatch");
+    std::vector<std::byte> buf(size_t(max_pos) * (16u * 8u + 256u * 4u));
+    auto* c_dst = reinterpret_cast<uint32_t*>(buf.data());
+    auto* u_dst = reinterpret_cast<float*>(buf.data() + size_t(max_pos) * 16u * sizeof(uint32_t));
+    auto* e_dst = reinterpret_cast<float*>(buf.data() + size_t(max_pos) * 16u * (sizeof(uint32_t) + sizeof(float)));
+    std::memcpy(c_dst, cands.data(), cands.size() * sizeof(uint32_t));
+    std::memcpy(u_dst, unary.data(), unary.size() * sizeof(float));
+    std::memcpy(e_dst, edges.data(), edges.size() * sizeof(float));
+    return buf;
+}
+
+void test_adaptive_causal_width_selection() {
+    constexpr uint32_t vocab = 64u, base_pos = 32u, anchor = 0u;
+    const SamplingPolicy policy{1.0, 20u, 1.0, 0.0};
+    const SampledPathIdentity id_path{1ull, 1ull, 1ull, base_pos + 1u, vocab, anchor};
+
+    // Uniform 50/50 target over tokens {0, 1} across up to 16 rows.
+    std::vector<float> target_buf(16u * vocab, -80.0f);
+    for (uint32_t r = 0; r < 16u; ++r) {
+        target_buf[size_t(r) * vocab + 0u] = 0.0f;
+        target_buf[size_t(r) * vocab + 1u] = 0.0f;
+    }
+    std::array<SampledTargetRow, 16> targets{};
+    for (uint32_t r = 0; r < 16u; ++r) {
+        targets[r] = SampledTargetRow{base_pos + 1u + r, std::span<const float>(target_buf).subspan(size_t(r) * vocab, vocab)};
+    }
+    const auto p0_dist = sampling_distribution(targets[0].logits, policy);
+    check(std::abs(p0_dist.probability(1u) - 0.5) < 1e-12, "synthetic 50/50 target distribution drifted");
+
+    const auto commit_first_token = [&](const DFlash2AdaptiveSelectorProposals& sel, const SamplingRng& seed_rng) -> uint32_t {
+        if (sel.count == 0u) {
+            check(sel.random_after == seed_rng, "zero-proposal adaptive draft must not consume proposal RNG words");
+            auto direct_rng = sel.random_after;
+            return sample(p0_dist, direct_rng);
+        }
+        auto replay = seed_rng;
+        for (uint32_t p = 0; p < sel.count; ++p) {
+            if (!sel.proposals[p].actual_q.deterministic()) static_cast<void>(replay.uniform());
+        }
+        check(replay == sel.random_after, "adaptive proposal RNG word count diverged from active proposals");
+        const auto dec = decide_sampled_path(
+            id_path, std::span(sel.proposals).first(sel.count), id_path,
+            std::span(targets).first(sel.count + 1u), policy, 16u, {}, sel.random_after, seed_rng.words_consumed());
+        check(dec.count >= 1u, "adaptive sampled path committed zero tokens");
+        return dec.tokens[0].id;
+    };
+
+    // 1. #136 P0 counterexample (100,000 seeds): stock DFlash2VerifyBudget with outcome-dependent width 1 vs 3.
+    // Under the pre-fix post-draw selector + RNG rewind, drawing token 1 at pos 0 (1/16 mass on [1/16, 2/16)) triggered
+    // high pos-1 edge confidence (verify_rows = 3, retaining and accepting token 1), whereas all other draws chose
+    // verify_rows = 1 and rewound after_anchor, shifting token 1's marginal probability from 50.00% to 9/16 = 56.25%.
+    {
+        std::vector<uint32_t> cands(7u * 16u);
+        for (uint32_t p = 0; p < 7u; ++p) for (uint32_t i = 0; i < 16u; ++i) cands[p * 16u + i] = i;
+        std::vector<float> unary(7u * 16u, 0.0f);
+        std::vector<float> edges(7u * 256u, 0.0f);
+        for (uint32_t i = 0; i < 16u; ++i) {
+            edges[(1u * 16u + 1u) * 16u + i] = (i == 0u) ? 24.0f : -24.0f;
+            edges[(2u * 16u + 0u) * 16u + i] = (i == 0u) ? 24.0f : -24.0f;
+        }
+        const auto sel_bytes = pack_synthetic_selector(7u, cands, unary, edges);
+        const DFlash2VerifyBudget stock_budget{};
+        const DFlash2VerifyRowSelectionOptions opts{base_pos, 3u, 4u, true, false};
+
+        constexpr uint32_t kSeeds = 100000u;
+        uint32_t legacy_biased_ones = 0;
+        uint32_t causal_fixed_ones = 0;
+        for (uint32_t seed = 0; seed < kSeeds; ++seed) {
+            const SamplingRng rng(seed);
+            // Witness that the pre-fix post-draw stopping + RNG rewind rule indeed produces ~56.25% bias on this fixture.
+            {
+                const auto post = dflash2_selector_proposals(sel_bytes, 3u, vocab, base_pos, anchor, policy, rng);
+                const uint32_t v_rows = dflash2_choose_verify_rows(post.confidences, stock_budget, opts);
+                const uint32_t act_k = v_rows - 1u;
+                if (act_k == 0u) {
+                    auto direct_rng = rng;
+                    legacy_biased_ones += (sample(p0_dist, direct_rng) == 1u);
+                } else {
+                    auto rewound = rng;
+                    for (uint32_t p = 0; p < act_k; ++p) {
+                        if (!post.proposals[p].actual_q.deterministic()) static_cast<void>(rewound.uniform());
+                    }
+                    const auto dec = decide_sampled_path(
+                        id_path, std::span(post.proposals).first(act_k), id_path,
+                        std::span(targets).first(act_k + 1u), policy, 16u, {}, rewound, rng.words_consumed());
+                    legacy_biased_ones += (dec.tokens[0].id == 1u);
+                }
+            }
+            // Production causal pre-draw selector must match the exact 50.00% target distribution.
+            const auto causal = dflash2_adaptive_selector_proposals(
+                sel_bytes, 3u, vocab, base_pos, anchor, policy, rng, stock_budget, opts);
+            causal_fixed_ones += (commit_first_token(causal, rng) == 1u);
+        }
+        const double legacy_freq = double(legacy_biased_ones) / double(kSeeds);
+        const double causal_freq = double(causal_fixed_ones) / double(kSeeds);
+        check(legacy_freq > 0.55 && std::abs(legacy_freq - 0.5625) < 0.01,
+              "counterexample witness failed to reproduce the 56.25% outcome-dependent stopping bias");
+        check(std::abs(causal_freq - 0.50) < 0.006,
+              "causal pre-draw width selection drifted from 50.00% target distribution on #136 counterexample");
+    }
+
+    // 2. Active-proposal RNG-rewind counterexample (width 2 vs 4, active_k > 0) + all controller modes:
+    // stock verify_budget, measured_budget callback, qwen4_adaptive bridge, 16-row burst (max_pos = 15 with active_k <= 7 and > 7),
+    // and horizon proposal schedule.
+    {
+        std::vector<uint32_t> cands7(7u * 16u), cands15(15u * 16u);
+        for (uint32_t p = 0; p < 7u; ++p) for (uint32_t i = 0; i < 16u; ++i) cands7[p * 16u + i] = i;
+        for (uint32_t p = 0; p < 15u; ++p) for (uint32_t i = 0; i < 16u; ++i) cands15[p * 16u + i] = i;
+
+        std::vector<float> unary7(7u * 16u, -80.0f);
+        // pos 0: q_0(0) = 3/4, q_0(1) = 1/4 -> conf[0] ~ 0.75 (or >= 0.90 in qwen4_adaptive test below).
+        unary7[0u * 16u + 0u] = std::log(3.0f);
+        unary7[0u * 16u + 1u] = 0.0f;
+        // pos 1: q_1(0) = 7/8, q_1(1) = 1/8.
+        unary7[1u * 16u + 0u] = std::log(7.0f);
+        unary7[1u * 16u + 1u] = 0.0f;
+        for (uint32_t p = 2u; p < 7u; ++p) {
+            for (uint32_t i = 0; i < 16u; ++i) unary7[p * 16u + i] = 0.0f;
+        }
+        std::vector<float> edges7(7u * 256u, 0.0f);
+        for (uint32_t i = 0; i < 16u; ++i) {
+            edges7[(2u * 16u + 0u) * 16u + i] = (i == 0u) ? 24.0f : -24.0f;
+            edges7[(3u * 16u + 0u) * 16u + i] = (i == 0u) ? 24.0f : -24.0f;
+        }
+        const auto sel7 = pack_synthetic_selector(7u, cands7, unary7, edges7);
+
+        const auto same_law = [](const SampledSparseLaw& a, const SampledSparseLaw& b) {
+            return a.vocabulary() == b.vocabulary() &&
+                   std::ranges::equal(a.identifiers(), b.identifiers()) &&
+                   std::ranges::equal(a.mass_units(), b.mass_units());
+        };
+
+        // Greedy (temperature == 0.0) must match an independent argmax + runner-up chain reference and freeze a transcript hash.
+        {
+            const SamplingPolicy greedy_pol{};
+            const SamplingRng grng(42u);
+            const DFlash2VerifyBudget vb{};
+            uint64_t transcript_hash = 14695981039346656037ull;
+            const auto fnv_u64 = [&](uint64_t v) {
+                for (unsigned b = 0; b < 8u; ++b) {
+                    transcript_hash ^= (v >> (8u * b)) & 0xffull;
+                    transcript_hash *= 1099511628211ull;
+                }
+            };
+            for (uint32_t fixture = 0; fixture < 16u; ++fixture) {
+                std::vector<uint32_t> gcands(7u * 16u);
+                std::vector<float> gunary(7u * 16u);
+                std::vector<float> gedges(7u * 256u);
+                for (uint32_t p = 0; p < 7u; ++p) {
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        gcands[p * 16u + i] = i * 4u + ((fixture * 7u + p * 11u + i * 3u) % 4u);
+                        gunary[p * 16u + i] = float(int((fixture * 13u + p * 29u + i * 11u) % 41u) - 20) * 0.25f;
+                        for (uint32_t pred = 0; pred < 16u; ++pred) {
+                            gedges[(p * 16u + pred) * 16u + i] =
+                                float(int((fixture * 17u + p * 23u + pred * 31u + i * 5u) % 37u) - 18) * 0.1875f;
+                        }
+                    }
+                }
+                const auto gsel = pack_synthetic_selector(7u, gcands, gunary, gedges);
+                const DFlash2VerifyRowSelectionOptions gopts{base_pos + fixture, 7u, 8u, true, (fixture & 1u) != 0u};
+                const auto got = dflash2_adaptive_selector_proposals(gsel, 7u, vocab, base_pos + fixture, anchor, greedy_pol, grng, vb, gopts);
+                check(got.random_after == grng, "greedy adaptive selector consumed RNG words");
+
+                // Independent argmax chain reference over raw (gcands, gunary, gedges).
+                std::array<float, 15> ref_conf{};
+                uint32_t pred_slot = 0u;
+                uint32_t prev_tok = anchor;
+                for (uint32_t p = 0; p < 7u; ++p) {
+                    float best_s = -std::numeric_limits<float>::infinity();
+                    uint32_t best_i = 0u;
+                    std::array<float, 16> scores{};
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        const float s = gunary[p * 16u + i] + gedges[(p * 16u + pred_slot) * 16u + i];
+                        scores[i] = s;
+                        if (s > best_s || (s == best_s && gcands[p * 16u + i] < gcands[p * 16u + best_i])) {
+                            best_s = s;
+                            best_i = i;
+                        }
+                    }
+                    double denom = 0.0;
+                    for (uint32_t i = 0; i < 16u; ++i) denom += std::exp(double(scores[i] - best_s));
+                    ref_conf[p] = float(1.0 / denom);
+
+                    const uint32_t expected_tok = gcands[p * 16u + best_i];
+                    check(got.proposals[p].position == base_pos + fixture + 1u + p, "greedy proposal position mismatch");
+                    check(got.proposals[p].predecessor == prev_tok, "greedy proposal predecessor mismatch");
+                    check(got.proposals[p].selected == expected_tok, "greedy proposal token diverged from independent argmax");
+                    check(got.proposals[p].actual_q.deterministic() &&
+                          got.proposals[p].actual_q.units(expected_tok) == sampled_path_grid_size,
+                          "greedy proposal law is not an exact point mass");
+                    check(std::bit_cast<uint32_t>(got.confidences[p]) == std::bit_cast<uint32_t>(ref_conf[p]),
+                          "greedy confidence float bits diverged from independent softmax");
+                    fnv_u64(expected_tok);
+                    fnv_u64(std::bit_cast<uint32_t>(got.confidences[p]));
+                    prev_tok = expected_tok;
+                    pred_slot = best_i;
+                }
+                const uint32_t expected_rows = dflash2_choose_verify_rows(ref_conf, vb, gopts);
+                check(got.count + 1u == expected_rows, "greedy active proposal count mismatch");
+                fnv_u64(got.count);
+                fnv_u64(got.random_after.words_consumed());
+            }
+            check(transcript_hash == 0xce43070fd55cacf7ull, "frozen greedy adaptive selector transcript digest drifted");
+        }
+
+        // Measured budget callback cap enforcement: validate against std::min(cap_rows, 8u), refusing 0 and measured_cap + 1.
+        {
+            const DFlash2VerifyBudget vb_cap{};
+            std::vector<float> u15_cap(15u * 16u, 0.0f);
+            std::vector<float> e15_cap(15u * 256u, 0.0f);
+            const auto sel15_cap = pack_synthetic_selector(15u, cands15, u15_cap, e15_cap);
+            const DFlash2VerifyRowSelectionOptions opts16{base_pos, 15u, 16u, true, false}; // cap_rows = 16 -> measured_cap = 8
+            rejects([&] {
+                static_cast<void>(dflash2_adaptive_selector_proposals(
+                    sel15_cap, 15u, vocab, base_pos, anchor, policy, SamplingRng(7u), vb_cap, opts16,
+                    [](uint32_t, std::span<const float, 7>, uint32_t) { return 0u; }));
+            }, "measured_budget returning 0 was not refused");
+            const auto ok8 = dflash2_adaptive_selector_proposals(
+                sel15_cap, 15u, vocab, base_pos, anchor, policy, SamplingRng(7u), vb_cap, opts16,
+                [](uint32_t, std::span<const float, 7>, uint32_t cap) {
+                    check(cap == 8u, "measured_budget did not advertise min(cap_rows, 8)");
+                    return cap;
+                });
+            check(ok8.count == 7u, "measured_budget returning advertised cap 8 did not select 7 proposals");
+            rejects([&] {
+                static_cast<void>(dflash2_adaptive_selector_proposals(
+                    sel15_cap, 15u, vocab, base_pos, anchor, policy, SamplingRng(7u), vb_cap, opts16,
+                    [](uint32_t, std::span<const float, 7>, uint32_t cap) { return cap + 1u; }));
+            }, "measured_budget returning 9 (> advertised cap 8, <= cap_rows 16) was not refused");
+
+            const DFlash2VerifyRowSelectionOptions opts5{base_pos, 7u, 5u, true, false}; // measured_cap = 5
+            const auto ok5 = dflash2_adaptive_selector_proposals(
+                sel7, 7u, vocab, base_pos, anchor, policy, SamplingRng(7u), vb_cap, opts5,
+                [](uint32_t, std::span<const float, 7>, uint32_t cap) {
+                    check(cap == 5u, "measured_budget did not advertise cap 5");
+                    return 5u;
+                });
+            check(ok5.count == 4u, "measured_budget returning cap 5 did not select 4 proposals");
+            rejects([&] {
+                static_cast<void>(dflash2_adaptive_selector_proposals(
+                    sel7, 7u, vocab, base_pos, anchor, policy, SamplingRng(7u), vb_cap, opts5,
+                    [](uint32_t, std::span<const float, 7>, uint32_t) { return 6u; }));
+            }, "measured_budget returning 6 (> cap 5) was not refused");
+        }
+
+        // Verify exact 50/50 target law across stock budget (active_k > 0), measured_budget, and horizon schedule.
+        constexpr uint32_t kTrials = 40000u;
+        uint32_t ones_stock = 0, ones_measured = 0, ones_horizon = 0;
+        const DFlash2VerifyBudget vb{};
+        const DFlash2VerifyRowSelectionOptions opts7{base_pos, 4u, 5u, true, false};
+        const DFlash2MeasuredBudget measured_cb = [](uint32_t pos, std::span<const float, 7> conf, uint32_t cap) -> uint32_t {
+            const uint32_t want = ((pos & 1u) == 0u && conf[2] > 0.5f) ? 4u : 2u;
+            return std::min(want, cap);
+        };
+        const SamplingPolicy horizon_pol{0.9, 20u, 0.95, 0.02};
+        const auto p0_horizon = sampling_distribution(targets[0].logits, horizon_pol);
+        for (uint32_t seed = 0; seed < kTrials; ++seed) {
+            const SamplingRng rng(500000u + seed);
+            const auto s_out = dflash2_adaptive_selector_proposals(sel7, 4u, vocab, base_pos, anchor, policy, rng, vb, opts7);
+            check(s_out.count >= 1u, "expected active proposals on high-confidence active_k > 0 fixture");
+            ones_stock += (commit_first_token(s_out, rng) == 1u);
+
+            const uint32_t m_base = base_pos + (seed & 1u);
+            const DFlash2VerifyRowSelectionOptions m_opts{m_base, 4u, 5u, true, false};
+            const auto m_out = dflash2_adaptive_selector_proposals(
+                sel7, 4u, vocab, m_base, anchor, policy, rng, vb, m_opts, measured_cb);
+            check(m_out.count == 1u || m_out.count == 3u, "measured_budget callback row selection ignored");
+            check(m_out.count == (((m_base & 1u) == 0u) ? 3u : 1u), "measured_budget base_position forwarding mismatch");
+            {
+                const SampledPathIdentity m_id{1ull, 1ull, 1ull, m_base + 1u, vocab, anchor};
+                std::array<SampledTargetRow, 5> m_targets{};
+                for (uint32_t r = 0; r <= m_out.count; ++r) {
+                    m_targets[r] = SampledTargetRow{m_base + 1u + r, targets[r].logits};
+                }
+                const auto m_dec = decide_sampled_path(
+                    m_id, std::span(m_out.proposals).first(m_out.count), m_id,
+                    std::span(m_targets).first(m_out.count + 1u), policy, 16u, {}, m_out.random_after, rng.words_consumed());
+                ones_measured += (m_dec.tokens[0].id == 1u);
+            }
+
+            const auto h_out = dflash2_adaptive_selector_proposals(
+                sel7, 4u, vocab, base_pos, anchor, horizon_pol, rng, vb, opts7, {}, DFlash2ProposalSchedule::horizon);
+            if (h_out.count == 0u) {
+                auto drng = h_out.random_after;
+                ones_horizon += (sample(p0_horizon, drng) == 1u);
+            } else {
+                const auto dec = decide_sampled_path(
+                    id_path, std::span(h_out.proposals).first(h_out.count), id_path,
+                    std::span(targets).first(h_out.count + 1u), horizon_pol, 16u, {}, h_out.random_after, rng.words_consumed());
+                ones_horizon += (dec.tokens[0].id == 1u);
+            }
+        }
+        check(std::abs(double(ones_stock) / kTrials - 0.50) < 0.01, "stock adaptive active_k > 0 drifted from target law");
+        check(std::abs(double(ones_measured) / kTrials - 0.50) < 0.01, "measured_budget adaptive path drifted from target law");
+        check(std::abs(double(ones_horizon) / kTrials - p0_horizon.probability(1u)) < 0.01,
+              "horizon adaptive path drifted from target law");
+
+        // Verify qwen4_adaptive bridge ([0.25, 0.90] rebound) and 16-row burst (max_pos = 15 with both active_k <= 7 and active_k > 7).
+        std::vector<float> unary15(15u * 16u, -80.0f);
+        for (uint32_t p = 0; p < 15u; ++p) {
+            if (p == 2u) {
+                // Moderate bridge confidence ~0.40 (>= 0.25) so stock stops at verify_rows = 3 while qwen4_adaptive bridges to pos 3 (>= 0.90).
+                unary15[p * 16u + 0u] = std::log(2.0f);
+                unary15[p * 16u + 1u] = 0.0f;
+                unary15[p * 16u + 2u] = 0.0f;
+            } else {
+                unary15[p * 16u + 0u] = std::log(19.0f); // q(0) = 19/20 = 0.95 >= 0.90
+                unary15[p * 16u + 1u] = 0.0f;
+            }
+        }
+        std::vector<float> edges15(15u * 256u, 0.0f);
+        const auto sel15 = pack_synthetic_selector(15u, cands15, unary15, edges15);
+        const std::vector<float> unary7_bridge(unary15.begin(), unary15.begin() + 7u * 16u);
+        const std::vector<float> edges7_bridge(edges15.begin(), edges15.begin() + 7u * 256u);
+        const auto sel7_bridge = pack_synthetic_selector(7u, cands7, unary7_bridge, edges7_bridge);
+
+        {
+            const SamplingRng rng_probe(99u);
+            const auto no_bridge = dflash2_adaptive_selector_proposals(
+                sel7_bridge, 5u, vocab, base_pos, anchor, policy, rng_probe, vb,
+                DFlash2VerifyRowSelectionOptions{base_pos, 5u, 6u, true, false});
+            const auto with_bridge = dflash2_adaptive_selector_proposals(
+                sel7_bridge, 5u, vocab, base_pos, anchor, policy, rng_probe, vb,
+                DFlash2VerifyRowSelectionOptions{base_pos, 5u, 6u, true, true});
+            check(no_bridge.count == 3u && with_bridge.count == 5u && with_bridge.count > no_bridge.count,
+                  "qwen4_adaptive bridge did not strictly extend 3 -> 5 proposals across 0.50 dip to >=0.90 rebound");
+
+            // Test exact threshold boundaries on both sides of the 0.25 bridge floor and 0.90 rebound target.
+            const auto make_bridge_fixture = [&](float dip_prob, float rebound_prob) {
+                std::vector<float> u(7u * 16u, -80.0f);
+                // With 7 rival slots at 0.0f (weight 1 each) and slot 0 at log(7 * q / (1 - q)),
+                // for any q in [0.125, 1.0) slot 0 is the unique argmax and confidence == w0 / (w0 + 7) == q.
+                const auto set_conf = [&](uint32_t pos, float q) {
+                    u[pos * 16u + 0u] = std::log(7.0f * q / (1.0f - q));
+                    for (uint32_t r = 1u; r <= 7u; ++r) u[pos * 16u + r] = 0.0f;
+                };
+                set_conf(0u, 0.95f);
+                set_conf(1u, 0.95f);
+                set_conf(2u, 0.50f); // stock stops at verify_rows = 4 (count = 3) -> bridge scans from pos 3!
+                set_conf(3u, dip_prob);
+                set_conf(4u, rebound_prob);
+                set_conf(5u, 0.20f);
+                set_conf(6u, 0.20f);
+                return pack_synthetic_selector(7u, cands7, u, edges7_bridge);
+            };
+            {
+                const auto sel_below_dip = make_bridge_fixture(0.24f, 0.92f);
+                const auto base_below = dflash2_adaptive_selector_proposals(
+                    sel_below_dip, 5u, vocab, base_pos, anchor, policy, rng_probe, vb,
+                    DFlash2VerifyRowSelectionOptions{base_pos, 5u, 6u, true, false});
+                const auto br_below = dflash2_adaptive_selector_proposals(
+                    sel_below_dip, 5u, vocab, base_pos, anchor, policy, rng_probe, vb,
+                    DFlash2VerifyRowSelectionOptions{base_pos, 5u, 6u, true, true});
+                check(base_below.count == 3u && br_below.count == 3u,
+                      "qwen4_adaptive bridge crossed a dip < 0.25 (0.24)");
+
+                const auto sel_above_dip = make_bridge_fixture(0.26f, 0.92f);
+                const auto br_above = dflash2_adaptive_selector_proposals(
+                    sel_above_dip, 5u, vocab, base_pos, anchor, policy, rng_probe, vb,
+                    DFlash2VerifyRowSelectionOptions{base_pos, 5u, 6u, true, true});
+                check(br_above.count == 5u,
+                      "qwen4_adaptive bridge failed to cross a dip >= 0.25 (0.26) to a 0.92 rebound");
+
+                const auto sel_below_rebound = make_bridge_fixture(0.30f, 0.89f);
+                const auto br_no_rebound = dflash2_adaptive_selector_proposals(
+                    sel_below_rebound, 5u, vocab, base_pos, anchor, policy, rng_probe, vb,
+                    DFlash2VerifyRowSelectionOptions{base_pos, 5u, 6u, true, true});
+                check(br_no_rebound.count == 3u,
+                      "qwen4_adaptive bridge extended onto a rebound < 0.90 (0.89)");
+
+                const auto sel_above_rebound = make_bridge_fixture(0.30f, 0.91f);
+                const auto br_yes_rebound = dflash2_adaptive_selector_proposals(
+                    sel_above_rebound, 5u, vocab, base_pos, anchor, policy, rng_probe, vb,
+                    DFlash2VerifyRowSelectionOptions{base_pos, 5u, 6u, true, true});
+                check(br_yes_rebound.count == 5u,
+                      "qwen4_adaptive bridge failed to extend onto a rebound >= 0.90 (0.91)");
+            }
+
+            // max_pos = 15 buffer (evaluated_count = 11) capped to max_verify_rows = 5 (active_k <= 7 strided unpack)
+            // and uncapped max_verify_rows = 12 (active_k > 7 burst).
+            std::vector<float> burst_unary15(15u * 16u, -80.0f);
+            for (uint32_t p = 0; p < 15u; ++p) {
+                burst_unary15[p * 16u + 0u] = std::log(39.0f); // 0.975 confidence across all 15 positions
+                burst_unary15[p * 16u + 1u] = 0.0f;
+            }
+            const auto sel15_burst = pack_synthetic_selector(15u, cands15, burst_unary15, edges15);
+            const auto strided_narrow = dflash2_adaptive_selector_proposals(
+                sel15_burst, 11u, vocab, base_pos, anchor, policy, rng_probe, vb,
+                DFlash2VerifyRowSelectionOptions{base_pos, 11u, 5u, true, false});
+            check(strided_narrow.count == 4u,
+                  "max_pos=15 strided narrow selection did not choose all 4 high-confidence proposals");
+            const auto strided_wide = dflash2_adaptive_selector_proposals(
+                sel15_burst, 11u, vocab, base_pos, anchor, policy, rng_probe, vb,
+                DFlash2VerifyRowSelectionOptions{base_pos, 11u, 12u, true, false});
+            check(strided_wide.count == 11u,
+                  "16-row burst adaptive path did not select all 11 high-confidence proposals");
+
+            // Independent 15 -> 0 / 3 / 7 / 15 strided unpack check with distinct non-zero predecessor edge tables.
+            {
+                std::vector<uint32_t> rich_cands15(15u * 16u);
+                std::vector<float> rich_unary15(15u * 16u);
+                std::vector<float> rich_edges15(15u * 256u);
+                for (uint32_t p = 0; p < 15u; ++p) {
+                    for (uint32_t i = 0; i < 16u; ++i) {
+                        rich_cands15[p * 16u + i] = i * 4u + ((p * 5u + i * 2u + 1u) % 4u);
+                        rich_unary15[p * 16u + i] = float(int((p * 17u + i * 9u) % 29u) - 14) * 0.125f;
+                        for (uint32_t pred = 0; pred < 16u; ++pred) {
+                            rich_edges15[(p * 16u + pred) * 16u + i] =
+                                float(int((p * 31u + pred * 13u + i * 7u + 3u) % 33u) - 16) * 0.15625f;
+                        }
+                    }
+                }
+                const auto rich_sel15 = pack_synthetic_selector(15u, rich_cands15, rich_unary15, rich_edges15);
+                // Pack the first 7 positions into a max_pos = 7 buffer so widths 3 and 7 can be compared directly against an independent 7-row packing!
+                const std::vector<uint32_t> rich_cands7(rich_cands15.begin(), rich_cands15.begin() + 7u * 16u);
+                const std::vector<float> rich_unary7(rich_unary15.begin(), rich_unary15.begin() + 7u * 16u);
+                const std::vector<float> rich_edges7(rich_edges15.begin(), rich_edges15.begin() + 7u * 256u);
+                const auto rich_sel7 = pack_synthetic_selector(7u, rich_cands7, rich_unary7, rich_edges7);
+
+                for (const auto sched : {DFlash2ProposalSchedule::stock, DFlash2ProposalSchedule::horizon}) {
+                    const SamplingPolicy sp = (sched == DFlash2ProposalSchedule::horizon)
+                        ? SamplingPolicy{0.85, 20u, 0.94, 0.03}
+                        : SamplingPolicy{0.85, 0u, 1.0, 0.0};
+                    const auto full15_ref = dflash2_selector_proposals(
+                        rich_sel15, 15u, vocab, base_pos, anchor, sp, rng_probe, sched);
+                    const auto first7_ref = dflash2_selector_proposals(
+                        rich_sel7, 7u, vocab, base_pos, anchor, sp, rng_probe, sched);
+                    // Confirm that positions 0..6 of the 15-row packed buffer match the independent 7-row packed buffer bit-for-bit!
+                    for (uint32_t p = 0; p < 7u; ++p) {
+                        check(full15_ref.proposals[p].selected == first7_ref.proposals[p].selected &&
+                              full15_ref.proposals[p].predecessor == first7_ref.proposals[p].predecessor &&
+                              same_law(full15_ref.proposals[p].actual_q, first7_ref.proposals[p].actual_q),
+                              "max_pos=15 vs max_pos=7 non-zero edge table unpack mismatch");
+                    }
+
+                    for (const uint32_t active_w : {0u, 3u, 7u, 15u}) {
+                        const auto got_w = dflash2_adaptive_selector_proposals(
+                            rich_sel15, 15u, vocab, base_pos, anchor, sp, rng_probe, vb,
+                            DFlash2VerifyRowSelectionOptions{base_pos, 15u, active_w + 1u, false, false},
+                            {}, sched);
+                        check(got_w.count == active_w, "15 -> 0/3/7/15 strided active count mismatch");
+                        SamplingRng expected_rng = rng_probe;
+                        for (uint32_t p = 0; p < active_w; ++p) {
+                            if (!full15_ref.proposals[p].actual_q.deterministic()) {
+                                static_cast<void>(expected_rng.uniform());
+                            }
+                            check(got_w.proposals[p].position == base_pos + 1u + p,
+                                  "strided 15-row proposal position mismatch");
+                            check(got_w.proposals[p].predecessor == full15_ref.proposals[p].predecessor,
+                                  "strided 15-row predecessor token mismatch");
+                            check(got_w.proposals[p].selected == full15_ref.proposals[p].selected,
+                                  "strided 15-row selected token ID mismatch");
+                            check(same_law(got_w.proposals[p].actual_q, full15_ref.proposals[p].actual_q),
+                                  "strided 15-row integer grid law mass mismatch");
+                        }
+                        check(got_w.random_after == expected_rng,
+                              "strided 15-row RNG state mismatch at active width");
+                    }
+                }
+            }
+
+            uint32_t ones_bridge = 0, ones_burst = 0;
+            for (uint32_t seed = 0; seed < 20000u; ++seed) {
+                const SamplingRng rng(900000u + seed);
+                const auto b_sel = dflash2_adaptive_selector_proposals(
+                    sel7_bridge, 5u, vocab, base_pos, anchor, policy, rng, vb,
+                    DFlash2VerifyRowSelectionOptions{base_pos, 5u, 6u, true, true});
+                ones_bridge += (commit_first_token(b_sel, rng) == 1u);
+
+                const auto w_sel = dflash2_adaptive_selector_proposals(
+                    sel15_burst, 11u, vocab, base_pos, anchor, policy, rng, vb,
+                    DFlash2VerifyRowSelectionOptions{base_pos, 11u, 12u, true, false});
+                ones_burst += (commit_first_token(w_sel, rng) == 1u);
+            }
+            check(std::abs(double(ones_bridge) / 20000.0 - 0.50) < 0.012,
+                  "qwen4_adaptive bridge path drifted from 50.00% target law");
+            check(std::abs(double(ones_burst) / 20000.0 - 0.50) < 0.012,
+                  "16-row burst adaptive path drifted from 50.00% target law");
+        }
+
+        // 3. Deep-row non-finite score refusal must still fire even when active_k would have been 0.
+        {
+            std::vector<float> flat_unary(7u * 16u, 0.0f);
+            std::vector<float> bad_edges(7u * 256u, 0.0f);
+            flat_unary[4u * 16u + 3u] = 2.5e38f;
+            bad_edges[(4u * 16u + 2u) * 16u + 3u] = 2.5e38f; // unary + edge overflows FP32 to +Inf in deep row 4
+            const auto bad_sel = pack_synthetic_selector(7u, cands7, flat_unary, bad_edges);
+            rejects([&] {
+                static_cast<void>(dflash2_adaptive_selector_proposals(
+                    bad_sel, 7u, vocab, base_pos, anchor, policy, SamplingRng(1u), vb,
+                    DFlash2VerifyRowSelectionOptions{base_pos, 7u, 1u, true, false}));
+            }, "overflowing deep candidate score was ignored when max_verify_rows == 1 (active_k == 0)");
+        }
+    }
+}
+
 void bench(const char* metallib) {
     // Production geometry, informational only: 2560 -> 32768 projection plus selector, first-N slice against the first gathered set.
     constexpr uint32_t bh = 2560u, bv = 248320u, bs = 32768u, brow = bh / 32u * 34u;
@@ -541,6 +1045,7 @@ int main(int argc, char** argv) {
         const bool correctness_only = argc == 3 && std::strcmp(argv[2], "--correctness-only") == 0;
         check(argc == 2 || correctness_only, "usage: test-dflash2_gather METALLIB [--correctness-only]");
         test_parser_and_first_set();
+        test_adaptive_causal_width_selection();
         const auto fixture = make_fixture();
         for (const auto layout : {PrefillWeightLayout::gguf, PrefillWeightLayout::q8_lanes_v1})
             for (const bool m8 : {false, true}) test_layout(argv[1], fixture, layout, m8);

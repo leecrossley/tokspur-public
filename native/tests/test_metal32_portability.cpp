@@ -8,6 +8,7 @@
 
 #include "grouped_mm_fixture.hpp"
 #include "tokspur/attention.hpp"
+#include "tokspur/checkpoint_drafter.hpp"
 #include "tokspur/dflash2_drafter.hpp"
 #include "tokspur/expert_lanes.hpp"
 #include "tokspur/gdn_chunk.hpp"
@@ -22,6 +23,7 @@
 #include "tokspur/qsa_prefill.hpp"
 #include "tokspur/sampled_path.hpp"
 #include "tokspur/sampling.hpp"
+#include "tokspur/shared_prefix_restore.hpp"
 #include "tokspur/stack.hpp"
 
 #include <algorithm>
@@ -1490,6 +1492,591 @@ void test_end_to_end_dflash2_drafter(const std::filesystem::path& full_owned,
     std::cout << "PASS Metal 3.2 end-to-end DFlash2Drafter (Qwen4 causal & Flash-Next non-causal) parity vs Metal 4 NAX\n";
 }
 
+// 7A-2. Hardware checkpoint & failure-transaction regressions (#126 / #133 / #136):
+//   - Full-2048-slot-poisoned partial & wrapped V-cache restores across 2-head (Qwen4) and 8-head (Flash-Next),
+//     lengths {1, 512, 2047, 2048, 2049}, and Metal 3.2 / NAX / NAX M8.
+//   - P0 wrapped FLT_MAX failed GPU submit across direct, deferred flush, and inline draft_block paths.
+//   - P1 transactional multi-span write_ssd_cache_span (ordered, skipped hole, duplicate, empty trailer, same-length tail)
+//     and restore_shared_prefix_checkpoint rollback preserving all five DFlash2ControllerState fields.
+//   - P1 low-confidence Qwen4 M8 optimistic_burst_ restore determinism (width, laws, RNG words, selected tokens).
+//   - P2 dirty wrapped draft_block refusal, skipped-interval valid prefix retention, sealed execution config, and
+//     4,096-row prompt-vocabulary overflow fallback.
+void test_dflash2_checkpoint_and_failure_transactions(const std::filesystem::path& full_owned,
+                                                      const std::filesystem::path& isolated_owned,
+                                                      bool host_nax) {
+    const auto expect_throw = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        need(threw, msg);
+    };
+
+    // 1. 2-head / 8-head full-2048-slot-poisoned partial & wrapped restores across Metal 3.2, NAX, and NAX M8.
+    for (const bool qwen4_causal : {true, false}) {
+        TempDir dir(qwen4_causal ? "tokspur_ckpt_m32_qwen4" : "tokspur_ckpt_m32_flash");
+        write_synthetic_dflash2_checkpoint(dir.path, qwen4_causal);
+        const uint32_t hidden = qwen4_causal ? 2048u : 2560u;
+        constexpr uint32_t vocab = 248320u, slice_vocab = 256u;
+        const uint64_t row_bytes = uint64_t(hidden / 32u) * 34ull;
+
+        std::vector<std::byte> first_256_q8(uint64_t(slice_vocab) * row_bytes);
+        for (uint32_t tok = 0; tok < slice_vocab; ++tok) {
+            const uint16_t scale_f16 = ((tok % 29u) == 7u) ? 0x2200u : 0x1b00u;
+            uint32_t wrng = 0x85ebca6bu ^ (tok * 2246822519u);
+            for (uint32_t b = 0; b < hidden / 32u; ++b) {
+                std::byte* blk = first_256_q8.data() + uint64_t(tok) * row_bytes + uint64_t(b) * 34ull;
+                std::memcpy(blk, &scale_f16, 2);
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    wrng = wrng * 1664525u + 1013904223u;
+                    blk[2u + j] = static_cast<std::byte>(int8_t(int((wrng >> 20) % 199u) - 99));
+                }
+            }
+        }
+
+        constexpr uint32_t kChunk = 512u;
+        std::vector<uint16_t> clean_tap_bf16(uint64_t(kChunk) * 5ull * hidden);
+        std::vector<uint16_t> poison_tap_bf16(uint64_t(kChunk) * 5ull * hidden);
+        for (size_t i = 0; i < clean_tap_bf16.size(); ++i) {
+            clean_tap_bf16[i] = f32_to_bf16(float(int((i * 19 + 5) % 61) - 30) * 0.03125f);
+            poison_tap_bf16[i] = f32_to_bf16(float(int((i * 37 + 17) % 83) - 41) * 0.25f + 1.5f);
+        }
+        std::vector<float> anchor_row(hidden);
+        for (uint32_t c = 0; c < hidden; ++c) anchor_row[c] = float(int((c * 13 + 7) % 41) - 20) * 0.0625f;
+        const auto embed_fn = [hidden](uint32_t token_id, std::span<float> dst) {
+            for (uint32_t c = 0; c < hidden; ++c) {
+                dst[c] = float(int(((token_id * 23u + c * 7u) % 47u)) - 23) * 0.03125f;
+            }
+        };
+
+        for (int mode = 0; mode < 3; ++mode) {
+            if (mode > 0 && !host_nax) continue;
+            const auto& lib = (mode == 0) ? isolated_owned : full_owned;
+            MetalGraph g(lib, 4ull << 30);
+            g.configure_q8_tile64_cache(false);
+            g.configure_prefill_dense_f32(true);
+            g.configure_prefill_grouped_f32(true);
+            if (mode == 2) {
+                g.configure_prefill_dense_nax(true);
+                g.configure_verify_nax(true, qwen4_causal);
+                g.configure_verify_nax_m8(true);
+            } else {
+                g.configure_prefill_dense_staged_f32(true);
+            }
+            std::vector<std::byte> full_out_q8(uint64_t(vocab) * row_bytes, std::byte{0});
+            std::memcpy(full_out_q8.data(), first_256_q8.data(), first_256_q8.size());
+            const auto borrowed_out = g.upload(full_out_q8, "ckpt test borrowed output", /*immutable=*/true);
+            full_out_q8.clear();
+            full_out_q8.shrink_to_fit();
+            g.register_q8_matrix(borrowed_out, hidden, vocab);
+
+            const auto clean_gpu = g.upload(std::as_bytes(std::span(clean_tap_bf16)), "ckpt clean tap");
+            const auto poison_gpu = g.upload(std::as_bytes(std::span(poison_tap_bf16)), "ckpt poison tap");
+            {
+                DFlash2Drafter src(g, dir.path, borrowed_out, 512u, embed_fn,
+                                   DFlash2Precision::q8_0, /*defer_context=*/false,
+                                   /*bind_checkpoint_identity=*/true, 8192u,
+                                   DFlash2TapDtype::bf16, DFlash2ProposalSchedule::stock);
+                DFlash2Drafter dst(g, dir.path, borrowed_out, 512u, embed_fn,
+                                   DFlash2Precision::q8_0, /*defer_context=*/false,
+                                   /*bind_checkpoint_identity=*/true, 8192u,
+                                   DFlash2TapDtype::bf16, DFlash2ProposalSchedule::stock);
+                src.configure_draft_vocab_slice(slice_vocab);
+                dst.configure_draft_vocab_slice(slice_vocab);
+
+                SamplingPolicy greedy{};
+                greedy.temperature = 0.0;
+                const SamplingRng rng(0x55aa1234deadbeefull);
+
+                uint32_t cur_pos = 0u;
+                for (const uint32_t target_len : {1u, 512u, 2047u, 2048u, 2049u}) {
+                    while (cur_pos < target_len) {
+                        const uint32_t step = std::min<uint32_t>(kChunk, target_len - cur_pos);
+                        static_cast<void>(src.commit_context(clean_gpu, step, cur_pos));
+                        cur_pos += step;
+                    }
+                    need(src.context_len() == target_len && src.ring_window_clean(),
+                         "src ring window unexpectedly dirty after sequential commit");
+                    const auto ref_draft = src.draft_block(7u, target_len, 3u, anchor_row, greedy, rng, /*adaptive_budget=*/false, 8u);
+                    std::vector<std::byte> snap(src.ssd_cache_bytes());
+                    need(src.read_ssd_cache_span(0u, snap), "src read_ssd_cache_span failed");
+
+                    // Poison all 2,048 physical slots of dst before restoring!
+                    dst.reset();
+                    for (uint32_t p = 0u; p < 2048u; p += kChunk) {
+                        static_cast<void>(dst.commit_context(poison_gpu, kChunk, p));
+                    }
+                    need(dst.write_ssd_cache_span(src.first_absolute_position(), src.cache_rows(), 0u, snap),
+                         "dst write_ssd_cache_span into poisoned 2048-slot ring failed");
+                    need(dst.context_len() == target_len && dst.ring_window_clean(),
+                         "dst ring_window_clean false after complete restore");
+
+                    std::vector<std::byte> got_snap(dst.ssd_cache_bytes());
+                    need(dst.read_ssd_cache_span(0u, got_snap) && got_snap == snap,
+                         "dst restored K/V ring bytes diverged from src snapshot");
+                    const auto got_draft = dst.draft_block(7u, target_len, 3u, anchor_row, greedy, rng, /*adaptive_budget=*/false, 8u);
+                    need(got_draft.count == 7u && ref_draft.count == 7u, "restored draft count mismatch");
+                    for (uint32_t i = 0; i < 7u; ++i) {
+                        need(got_draft.proposals[i].selected == ref_draft.proposals[i].selected &&
+                             got_draft.confidences[i] == ref_draft.confidences[i],
+                             "poisoned partial/wrapped restore changed greedy draft output");
+                    }
+                }
+            }
+            g.release(poison_gpu);
+            g.release(clean_gpu);
+            g.release(borrowed_out);
+        }
+    }
+
+    // 2. P0 wrapped FLT_MAX failed GPU write, P1 transactional restore cursor + rollback + controller symmetry,
+    //    and P2 dirty draft refusal + skipped-interval valid prefix retention + sealed execution configuration.
+    {
+        TempDir q4_dir("tokspur_p0_p1_p2_qwen4");
+        write_synthetic_dflash2_checkpoint(q4_dir.path, /*qwen4_causal=*/true);
+        constexpr uint32_t hidden = 2048u, vocab = 248320u, slice_vocab = 256u;
+        const uint64_t row_bytes = uint64_t(hidden / 32u) * 34ull;
+
+        MetalGraph g(full_owned, 5ull << 30);
+        g.configure_q8_tile64_cache(false);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_grouped_f32(true);
+        if (host_nax) {
+            g.configure_prefill_dense_nax(true);
+            g.configure_verify_nax(true, /*qwen4=*/true);
+            g.configure_verify_nax_m8(true);
+        } else {
+            g.configure_prefill_dense_staged_f32(true);
+        }
+
+        // Low-confidence uniform-scale output head slice so cold vs post-step optimistic_burst_ selects 8 vs <8 rows!
+        std::vector<std::byte> full_out_q8(uint64_t(vocab) * row_bytes, std::byte{0});
+        for (uint32_t tok = 0; tok < 53248u; ++tok) {
+            constexpr uint16_t tiny_scale_f16 = 0x1000u;
+            uint32_t wrng = 0xc2b2ae35u ^ (tok * 2654435761u);
+            for (uint32_t b = 0; b < hidden / 32u; ++b) {
+                std::byte* blk = full_out_q8.data() + uint64_t(tok) * row_bytes + uint64_t(b) * 34ull;
+                std::memcpy(blk, &tiny_scale_f16, 2);
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    wrng = wrng * 1664525u + 1013904223u;
+                    blk[2u + j] = static_cast<std::byte>(int8_t(int((wrng >> 24) % 9u) - 4));
+                }
+            }
+        }
+        const auto borrowed_out = g.upload(full_out_q8, "p0_p1_p2 gguf borrowed output", /*immutable=*/true);
+        full_out_q8.clear();
+        full_out_q8.shrink_to_fit();
+        g.register_q8_matrix(borrowed_out, hidden, vocab);
+
+        constexpr uint32_t kChunk = 512u;
+        std::vector<float> clean_f32(uint64_t(kChunk) * 5ull * hidden);
+        for (size_t i = 0; i < clean_f32.size(); ++i) {
+            clean_f32[i] = float(int((i * 17 + 3) % 59) - 29) * 0.03125f;
+        }
+        std::vector<float> bad6_f32(6ull * 5ull * hidden);
+        for (size_t i = 0; i < 5ull * 5ull * hidden; ++i) {
+            bad6_f32[i] = float(int((i * 13 + 1) % 31) - 15) * 0.03125f;
+        }
+        for (size_t i = 5ull * 5ull * hidden; i < 6ull * 5ull * hidden; ++i) {
+            bad6_f32[i] = std::numeric_limits<float>::max(); // Finite FLT_MAX passes finite_bits, overflows projection!
+        }
+
+        const auto clean_gpu = g.upload(std::as_bytes(std::span(clean_f32)), "p0 clean f32 tap");
+        const auto bad6_gpu = g.upload(std::as_bytes(std::span(bad6_f32)), "p0 flt_max 6-row tap");
+
+        std::vector<float> anchor_row(hidden);
+        for (uint32_t c = 0; c < hidden; ++c) anchor_row[c] = float(int((c * 11 + 5) % 37) - 18) * 0.0625f;
+        const auto embed_fn = [](uint32_t token_id, std::span<float> dst) {
+            for (size_t c = 0; c < dst.size(); ++c) {
+                dst[c] = float(int(((token_id * 19u + uint32_t(c) * 7u) % 43u)) - 21) * 0.03125f;
+            }
+        };
+
+        {
+            DFlash2Drafter d_direct(g, q4_dir.path, borrowed_out, 512u, embed_fn,
+                                    DFlash2Precision::q8_0, /*defer_context=*/false,
+                                    /*bind_checkpoint_identity=*/true, 8192u,
+                                    DFlash2TapDtype::fp32, DFlash2ProposalSchedule::stock);
+            DFlash2Drafter d_deferred(g, q4_dir.path, borrowed_out, 512u, embed_fn,
+                                      DFlash2Precision::bf16, /*defer_context=*/true,
+                                      /*bind_checkpoint_identity=*/true, 8192u,
+                                      DFlash2TapDtype::fp32, DFlash2ProposalSchedule::stock);
+            DFlash2Drafter d_inline(g, q4_dir.path, borrowed_out, 512u, embed_fn,
+                                    DFlash2Precision::q8_0, /*defer_context=*/true,
+                                    /*bind_checkpoint_identity=*/true, 8192u,
+                                    DFlash2TapDtype::fp32, DFlash2ProposalSchedule::stock);
+            DFlash2Drafter d_horizon(g, q4_dir.path, borrowed_out, 512u, embed_fn,
+                                     DFlash2Precision::q8_0, /*defer_context=*/false,
+                                     /*bind_checkpoint_identity=*/true, 8192u,
+                                     DFlash2TapDtype::fp32, DFlash2ProposalSchedule::horizon);
+
+            d_direct.configure_draft_vocab_slice(slice_vocab);
+            d_deferred.configure_draft_vocab_slice(slice_vocab);
+            d_inline.configure_draft_vocab_slice(slice_vocab);
+
+            SamplingPolicy greedy{};
+            greedy.temperature = 0.0;
+            const SamplingRng rng(0x13572468ace0bdf1ull);
+
+            const auto fill_to = [&](DFlash2Drafter& d, uint32_t target) {
+                uint32_t pos = d.context_len();
+                while (pos < target) {
+                    const uint32_t step = std::min<uint32_t>(kChunk, target - pos);
+                    static_cast<void>(d.commit_context(clean_gpu, step, pos));
+                    pos += step;
+                }
+            };
+
+            // --- P0: Failed GPU write (FLT_MAX overflow) on Direct, Deferred, and Inline paths ---
+            fill_to(d_direct, 2100u);
+            fill_to(d_deferred, 2100u);
+            fill_to(d_inline, 2100u);
+            std::vector<std::byte> saved2100(d_direct.ssd_cache_bytes());
+            need(d_direct.ring_window_clean() && d_direct.read_ssd_cache_span(0u, saved2100),
+                 "failed saving baseline 2100-token snapshot");
+            const auto ref2100 = d_direct.draft_block(7u, 2100u, 3u, anchor_row, greedy, rng, /*adaptive_budget=*/false, 8u);
+
+            // (a) Direct path
+            expect_throw([&] { static_cast<void>(d_direct.commit_context(bad6_gpu, 6u, 2100u)); },
+                         "Direct FLT_MAX commit_context did not throw non-finite GPU error");
+            std::vector<std::byte> probe_buf(saved2100.size());
+            need(d_direct.context_len() == 2100u && !d_direct.ring_window_clean() && !d_direct.read_ssd_cache_span(0u, probe_buf),
+                 "Direct failed GPU write left corrupted wrapped ring marked clean");
+            expect_throw([&] { static_cast<void>(d_direct.draft_block(7u, 2100u, 3u, anchor_row, greedy, rng, false, 8u)); },
+                         "Direct failed GPU write allowed draft_block on faulted ring");
+            // Partial fresh write (< 2048 rows) must NOT clear the fault latch.
+            static_cast<void>(d_direct.commit_context(clean_gpu, 40u, 2100u));
+            need(!d_direct.ring_window_clean() && !d_direct.read_ssd_cache_span(0u, probe_buf),
+                 "Partial 40-row write cleared faulted ring before full window replacement");
+            // Verified full restore recovers exact bytes and 7/7 draft parity.
+            need(d_direct.write_ssd_cache_span(52u, 2048u, 0u, saved2100) && d_direct.ring_window_clean(),
+                 "Full write_ssd_cache_span failed to clear direct ring fault");
+            need(d_direct.read_ssd_cache_span(0u, probe_buf) && probe_buf == saved2100,
+                 "Restored 2100-row bytes diverged after direct ring fault");
+            const auto got2100 = d_direct.draft_block(7u, 2100u, 3u, anchor_row, greedy, rng, /*adaptive_budget=*/false, 8u);
+            for (uint32_t i = 0; i < 7u; ++i) {
+                need(got2100.proposals[i].selected == ref2100.proposals[i].selected &&
+                     got2100.confidences[i] == ref2100.confidences[i],
+                     "Direct fault + full restore changed greedy draft");
+            }
+
+            // (b) Deferred flush path + recovery via a complete fresh 2,048-row window
+            d_deferred.stage_context_commit(bad6_gpu, 6u, 2100u);
+            expect_throw([&] { static_cast<void>(d_deferred.flush_context()); },
+                         "Deferred FLT_MAX flush_context did not throw non-finite GPU error");
+            d_deferred.truncate(2100u);
+            need(!d_deferred.ring_window_clean() && !d_deferred.read_ssd_cache_span(0u, probe_buf),
+                 "Deferred failed flush + truncate(2100) left corrupted ring marked clean");
+            expect_throw([&] { static_cast<void>(d_deferred.draft_block(7u, 2100u, 3u, anchor_row, greedy, rng, false, 8u)); },
+                         "Deferred failed flush + truncate(2100) allowed draft_block");
+            static_cast<void>(d_deferred.commit_context(clean_gpu, 512u, 2100u));
+            need(!d_deferred.ring_window_clean(), "512 fresh rows prematurely cleared deferred ring fault");
+            for (uint32_t p = 2612u; p < 4148u; p += 512u) {
+                static_cast<void>(d_deferred.commit_context(clean_gpu, 512u, p));
+            }
+            need(d_deferred.context_len() == 4148u && d_deferred.ring_window_clean() &&
+                 d_deferred.read_ssd_cache_span(0u, probe_buf),
+                 "Complete fresh 2048-row window did not recover deferred ring fault");
+
+            // (c) Inline draft_block flush path (including Qwen4 commit_partial()) + recovery via reset()
+            d_inline.stage_context_commit(bad6_gpu, 6u, 2100u);
+            expect_throw([&] { static_cast<void>(d_inline.draft_block(7u, 2106u, 3u, anchor_row, greedy, rng, false, 8u)); },
+                         "Inline FLT_MAX draft_block did not throw non-finite GPU error");
+            d_inline.truncate(2100u);
+            need(!d_inline.ring_window_clean() && !d_inline.read_ssd_cache_span(0u, probe_buf),
+                 "Inline failed draft_block + truncate(2100) left corrupted ring marked clean");
+            expect_throw([&] { static_cast<void>(d_inline.draft_block(7u, 2100u, 3u, anchor_row, greedy, rng, false, 8u)); },
+                         "Inline failed draft_block + truncate(2100) allowed subsequent draft_block");
+            d_inline.reset();
+            need(d_inline.context_len() == 0u && d_inline.ring_window_clean(),
+                 "reset() did not clear inline ring fault");
+
+            // --- P1: Controller restore determinism (Qwen4 M8 low-confidence optimistic_burst_ A/B test) ---
+            if (host_nax) {
+                d_direct.reset();
+                fill_to(d_direct, 512u);
+                std::vector<std::byte> snap512(d_direct.ssd_cache_bytes(512u));
+                need(d_direct.read_ssd_cache_span(0u, snap512), "failed reading 512-row snapshot for controller test");
+                const SamplingPolicy sampled08{0.8, 0u, 1.0, 0.0};
+                const SamplingRng srng(0x777788889999aaaaull);
+                const auto cold_draft = d_direct.draft_block(7u, 512u, 3u, anchor_row, sampled08, srng, /*adaptive_budget=*/false, 8u);
+                need(cold_draft.count == 7u && (cold_draft.random_after.words_consumed() - srng.words_consumed()) == 7u,
+                     "Cold Qwen4 M8 optimistic_burst_ path did not select 8 rows / 7 proposal words");
+
+                // Mutate outgoing controller state (ordinary 1-token step clears optimistic_burst_).
+                d_direct.reset_burst_streak();
+                need(!d_direct.optimistic_burst(), "reset_burst_streak did not clear optimistic_burst");
+                const auto narrowed = d_direct.draft_block(7u, 512u, 3u, anchor_row, sampled08, srng, /*adaptive_budget=*/false, 8u);
+                need(narrowed.count < 7u, "Low-confidence Qwen4 M8 fixture did not narrow when optimistic_burst is false");
+
+                // Simulate outgoing learned budget + restore + reset_controller_state() / reset_verify_budget().
+                const std::array<float, 7> obs_conf{0.20f, 0.18f, 0.16f, 0.15f, 0.14f, 0.13f, 0.12f};
+                d_direct.observe_verify_round(obs_conf, 4u, 1u, 15.0, true);
+                need(d_direct.write_ssd_cache_span(0u, 512u, 0u, snap512), "512-row restore failed in controller A/B test");
+                d_direct.reset_verify_budget();
+                need(d_direct.optimistic_burst() && d_direct.consecutive_full_accepts() == 0u &&
+                     d_direct.verify_budget().cycles() == 0u,
+                     "reset_verify_budget did not restore cold controller state");
+                const auto restored_draft = d_direct.draft_block(7u, 512u, 3u, anchor_row, sampled08, srng, /*adaptive_budget=*/false, 8u);
+                need(restored_draft.count == cold_draft.count && restored_draft.random_after == cold_draft.random_after,
+                     "Restored Qwen4 width or RNG consumption diverged from cold drafter");
+                for (uint32_t i = 0; i < cold_draft.count; ++i) {
+                    const auto& qa = restored_draft.proposals[i].actual_q;
+                    const auto& qb = cold_draft.proposals[i].actual_q;
+                    need(restored_draft.proposals[i].selected == cold_draft.proposals[i].selected &&
+                         qa.vocabulary() == qb.vocabulary() &&
+                         std::ranges::equal(qa.identifiers(), qb.identifiers()) &&
+                         std::ranges::equal(qa.mass_units(), qb.mass_units()),
+                         "Restored Qwen4 proposal token or law diverged from cold drafter");
+                }
+            }
+
+            // --- P1: Transactional multi-span write_ssd_cache_span + restore_shared_prefix_checkpoint rollback ---
+            {
+                d_direct.reset();
+                fill_to(d_direct, 512u);
+                const uint64_t total_b = d_direct.ssd_cache_bytes(512u); // 2,621,440 bytes
+                std::vector<std::byte> img512(total_b);
+                need(d_direct.read_ssd_cache_span(0u, img512), "read 512-row image failed");
+                const auto ref512 = d_direct.draft_block(7u, 512u, 3u, anchor_row, greedy, rng, false, 8u);
+
+                // Tail-only write on an already-clean same-length 512-row lane must be refused without corrupting it!
+                const auto span512 = std::span<const std::byte>(img512);
+                std::vector<std::byte> junk123(123u, std::byte{0xa5});
+                need(!d_direct.write_ssd_cache_span(0u, 512u, total_b - 123u, junk123),
+                     "Tail-only write on clean same-length lane was not refused");
+                std::vector<std::byte> check512(total_b);
+                need(d_direct.ring_window_clean() && d_direct.read_ssd_cache_span(0u, check512) && check512 == img512,
+                     "Refused tail-only write corrupted clean 512-row lane");
+
+                // Skipped middle hole [0, 123) then [total_b - 123, total_b) must fail and stay dirty.
+                d_inline.reset();
+                need(d_inline.write_ssd_cache_span(0u, 512u, 0u, span512.first(123u)), "chunk 0 [0, 123) failed");
+                need(!d_inline.ring_window_clean() && d_inline.context_len() == 0u && !d_inline.read_ssd_cache_span(0u, check512),
+                     "Partial restore prematurely published frontier or clean status");
+                expect_throw([&] { static_cast<void>(d_inline.draft_block(7u, 0u, 3u, anchor_row, greedy, rng, false, 8u)); },
+                             "draft_block allowed while restore_cursor_ is active");
+                need(!d_inline.write_ssd_cache_span(0u, 512u, total_b - 123u, span512.subspan(total_b - 123u)),
+                     "Skipped middle hole [123, total_b-123) was not refused");
+                need(!d_inline.ring_window_clean() && d_inline.context_len() == 0u,
+                     "Failed hole restore left clean status or nonzero frontier");
+
+                // Duplicate / overlapping offset [0, 123) then [60, 200) must fail.
+                need(d_inline.write_ssd_cache_span(0u, 512u, 0u, span512.first(123u)), "restart at offset 0 failed");
+                need(!d_inline.write_ssd_cache_span(0u, 512u, 60u, span512.subspan(60u, 140u)),
+                     "Overlapping continuation offset 60 != 123 was not refused");
+
+                // Empty trailer at offset == total_b (and empty initial chunk on rows > 0) must fail.
+                need(!d_inline.write_ssd_cache_span(0u, 512u, 0u, {}), "Empty chunk for non-empty 512-row image was not refused");
+                need(d_inline.write_ssd_cache_span(0u, 512u, 0u, span512.first(123u)), "restart at offset 0 failed");
+                need(!d_inline.write_ssd_cache_span(0u, 512u, total_b, {}), "Empty trailer at end offset certified incomplete image");
+                need(!d_inline.ring_window_clean(), "Empty trailer failure left ring clean");
+
+                // Ordered 3-piece restore [0, 700000) + [700000, 1900000) + [1900000, total_b) must succeed and match every byte!
+                constexpr uint64_t p1 = 700000ull, p2 = 1900000ull;
+                need(d_inline.write_ssd_cache_span(0u, 512u, 0u, span512.first(p1)) && !d_inline.ring_window_clean(),
+                     "Ordered piece 1 failed");
+                need(d_inline.write_ssd_cache_span(0u, 512u, p1, span512.subspan(p1, p2 - p1)) && !d_inline.ring_window_clean(),
+                     "Ordered piece 2 failed");
+                need(d_inline.write_ssd_cache_span(0u, 512u, p2, span512.subspan(p2)) &&
+                     d_inline.ring_window_clean() && d_inline.context_len() == 512u,
+                     "Ordered piece 3 failed to publish complete 512-row restore");
+                need(d_inline.read_ssd_cache_span(0u, check512) && check512 == img512,
+                     "Ordered 3-piece restore bytes diverged from source image");
+                const auto got512 = d_inline.draft_block(7u, 512u, 3u, anchor_row, greedy, rng, false, 8u);
+                for (uint32_t i = 0; i < 7u; ++i) {
+                    need(got512.proposals[i].selected == ref512.proposals[i].selected &&
+                         got512.confidences[i] == ref512.confidences[i],
+                         "Ordered 3-piece restore changed greedy draft");
+                }
+
+                // Transactional restore_shared_prefix_checkpoint rollback preserving bytes AND all 5 DFlash2ControllerState fields
+                // (tested from both a 48-row outgoing lane and an empty 0-row outgoing lane!).
+                struct MockStack {
+                    uint32_t pos = 0;
+                    std::vector<std::byte> bytes;
+                    uint32_t position() const { return pos; }
+                    uint64_t ssd_checkpoint_payload_bytes(uint32_t p) const { return uint64_t(p) * 16ull; }
+                    bool read_ssd_checkpoint_span(uint64_t off, std::span<std::byte> out) const {
+                        if (off + out.size() > bytes.size()) return false;
+                        std::copy_n(bytes.begin() + ptrdiff_t(off), out.size(), out.begin());
+                        return true;
+                    }
+                    bool write_ssd_checkpoint_span(uint32_t p, uint64_t off, std::span<const std::byte> in) {
+                        const uint64_t need_b = ssd_checkpoint_payload_bytes(p);
+                        if (off + in.size() > need_b) return false;
+                        if (off == 0u) { pos = p; bytes.assign(size_t(need_b), std::byte{0}); }
+                        std::copy(in.begin(), in.end(), bytes.begin() + ptrdiff_t(off));
+                        return true;
+                    }
+                    void reset() { pos = 0; bytes.clear(); }
+                };
+
+                for (const uint32_t prev_rows : {48u, 0u}) {
+                    d_inline.reset();
+                    if (prev_rows > 0u) static_cast<void>(d_inline.commit_context(clean_gpu, prev_rows, 0u));
+                    std::vector<std::byte> prev_kv(d_inline.ssd_cache_bytes());
+                    if (prev_rows > 0u) need(d_inline.read_ssd_cache_span(0u, prev_kv), "snapshot prev_kv failed");
+
+                    // Give outgoing controller non-default values across all 5 components (fit, costs, cycles, streak, optimism).
+                    const std::array<float, 7> c7{0.92f, 0.85f, 0.80f, 0.75f, 0.70f, 0.65f, 0.60f};
+                    for (uint32_t r = 0; r < 64u; ++r) {
+                        d_inline.observe_verify_round(c7, 8u, 7u, 12.0 + double(r % 3u), true);
+                    }
+                    d_inline.reset_burst_streak();
+                    d_inline.note_lookup_round(7u, 7u, false); // consecutive_full_accepts = 1, optimistic_burst = true
+                    d_inline.observe_verify_round(c7, 4u, 1u, 9.0, true); // consecutive_full_accepts = 0, optimistic_burst = false
+                    DFlash2ControllerState custom_ctrl = d_inline.controller_state();
+                    custom_ctrl.consecutive_full_accepts = 3u;
+                    custom_ctrl.optimistic_burst = false;
+                    d_inline.set_controller_state(custom_ctrl);
+                    const auto saved_ctrl = d_inline.controller_state();
+
+                    MockStack mstack;
+                    std::vector<std::byte> prev_stack_b(size_t(mstack.ssd_checkpoint_payload_bytes(prev_rows)), std::byte{0x3c});
+                    if (prev_rows > 0u) need(mstack.write_ssd_checkpoint_span(prev_rows, 0u, prev_stack_b), "seed mock stack");
+                    CheckpointDrafter owner{nullptr, &d_inline};
+
+                    // Target prefix 512 with invalid target_mtp_first = 99 (violates DFlash2CheckpointLayout::valid() after stack write succeeds!)
+                    // triggers transactional rollback of both stack and drafter!
+                    std::vector<std::byte> next_stack_b(size_t(mstack.ssd_checkpoint_payload_bytes(512u)), std::byte{0x7e});
+                    need(!restore_shared_prefix_checkpoint(mstack, 512u, next_stack_b, &owner, /*target_mtp_first=*/99u, 512u, img512),
+                         "Invalid DFlash2 layout geometry did not fail restore_shared_prefix_checkpoint");
+                    need(mstack.position() == prev_rows && mstack.bytes == prev_stack_b,
+                         "MockStack did not roll back cleanly");
+                    need(d_inline.context_len() == prev_rows && d_inline.ring_window_clean(),
+                         "DFlash2Drafter did not roll back frontier and cleanliness cleanly");
+                    if (prev_rows > 0u) {
+                        std::vector<std::byte> got_prev(prev_kv.size());
+                        need(d_inline.read_ssd_cache_span(0u, got_prev) && got_prev == prev_kv,
+                             "DFlash2Drafter rolled-back K/V bytes diverged");
+                    }
+                    const auto after_ctrl = d_inline.controller_state();
+                    need(after_ctrl.verify_budget.cycles() == saved_ctrl.verify_budget.cycles() &&
+                         after_ctrl.verify_budget.acceptance().slope == saved_ctrl.verify_budget.acceptance().slope &&
+                         after_ctrl.verify_budget.acceptance().intercepts == saved_ctrl.verify_budget.acceptance().intercepts &&
+                         after_ctrl.verify_budget.costs() == saved_ctrl.verify_budget.costs() &&
+                         after_ctrl.consecutive_full_accepts == 3u &&
+                         after_ctrl.optimistic_burst == false,
+                         "Rollback mutated outgoing DFlash2ControllerState");
+                }
+            }
+
+            // --- P2: Dirty wrapped draft_block refusal & skipped-interval valid prefix retention ---
+            {
+                d_direct.reset();
+                fill_to(d_direct, 2100u);
+                d_direct.truncate(2060u);
+                std::vector<std::byte> tmp2048(d_direct.ssd_cache_bytes());
+                need(!d_direct.ring_window_clean() && !d_direct.read_ssd_cache_span(0u, tmp2048),
+                     "Wrapped truncate(2060) failed to mark ring dirty");
+                expect_throw([&] { static_cast<void>(d_direct.draft_block(7u, 2060u, 3u, anchor_row, greedy, rng, false, 8u)); },
+                             "Wrapped truncate(2060) allowed draft_block over stale slots 12..51");
+                static_cast<void>(d_direct.commit_context(clean_gpu, 40u, 2060u));
+                need(d_direct.ring_window_clean() && d_direct.read_ssd_cache_span(0u, tmp2048),
+                     "Writing 40 replacement rows [2060, 2100) did not restore ring cleanliness");
+                const auto recovered_draft = d_direct.draft_block(7u, 2100u, 3u, anchor_row, greedy, rng, false, 8u);
+                need(recovered_draft.count == 7u, "Recovered 2100-row window failed draft_block");
+
+                // Skipped interval: commit 40 at 0, 40 at 20 (-> 60), then 40 at 60 with remaining_after = 2028 (skips [60, 80), writes [80, 100)).
+                // Truncating back to 60 must recognise [0, 60) is still 100% intact!
+                d_direct.reset();
+                static_cast<void>(d_direct.commit_context(clean_gpu, 40u, 0u));
+                static_cast<void>(d_direct.commit_context(clean_gpu, 40u, 20u));
+                need(d_direct.context_len() == 60u && d_direct.ring_window_clean(), "Overlapping [0,40)+[20,60) not clean");
+                std::vector<std::byte> snap60(d_direct.ssd_cache_bytes());
+                need(d_direct.read_ssd_cache_span(0u, snap60), "read snap60 failed");
+                const auto ref60 = d_direct.draft_block(7u, 60u, 3u, anchor_row, greedy, rng, false, 8u);
+
+                static_cast<void>(d_direct.commit_context(clean_gpu, 40u, 60u, /*remaining_after=*/2028u));
+                need(d_direct.context_len() == 100u && !d_direct.ring_window_clean(),
+                     "Skipped [60, 80) interval was not marked dirty at frontier 100");
+                d_direct.truncate(60u);
+                std::vector<std::byte> got60(d_direct.ssd_cache_bytes());
+                need(d_direct.ring_window_clean() && d_direct.read_ssd_cache_span(0u, got60) && got60 == snap60,
+                     "Truncate(60) after skipped [60, 80) failed to retain still-valid [0, 60) prefix");
+                const auto got60_draft = d_direct.draft_block(7u, 60u, 3u, anchor_row, greedy, rng, false, 8u);
+                for (uint32_t i = 0; i < 7u; ++i) {
+                    need(got60_draft.proposals[i].selected == ref60.proposals[i].selected,
+                         "Truncate(60) after skipped [60, 80) changed greedy draft");
+                }
+
+                // Whole-skipped chunk at 2048 (no physical write) + truncate(2048) also retains valid [0, 2048) window!
+                d_direct.reset();
+                fill_to(d_direct, 2048u);
+                need(d_direct.ring_window_clean(), "2048-row ring not clean");
+                static_cast<void>(d_direct.commit_context(clean_gpu, 40u, 2048u, /*remaining_after=*/2048u));
+                need(d_direct.context_len() == 2088u && !d_direct.ring_window_clean(), "Skipped [2048, 2088) marked clean");
+                d_direct.truncate(2048u);
+                need(d_direct.ring_window_clean(), "Truncate(2048) after whole-skipped [2048, 2088) lost valid [0, 2048) window");
+            }
+
+            // --- P2: K/V state_identity_sha256 vs execution-configuration sealing & 4,096-row prompt-vocab overflow fallback ---
+            {
+                need(!d_direct.state_identity_sha256().empty() &&
+                     d_direct.state_identity_sha256() == d_horizon.state_identity_sha256() &&
+                     d_direct.state_identity_sha256() != d_deferred.state_identity_sha256(),
+                     "state_identity_sha256 K/V ring identity semantics mismatch across schedule/precision");
+
+                // Unsealed schedule switch resets controller state.
+                const std::array<float, 7> c7{0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3f, 0.2f};
+                d_horizon.observe_verify_round(c7, 4u, 1u, 10.0, true);
+                need(d_horizon.verify_budget().cycles() == 1u && !d_horizon.optimistic_burst(), "pre-switch controller mutation failed");
+                d_horizon.set_proposal_schedule(DFlash2ProposalSchedule::stock);
+                need(d_horizon.proposal_schedule() == DFlash2ProposalSchedule::stock &&
+                     d_horizon.verify_budget().cycles() == 0u && d_horizon.optimistic_burst(),
+                     "set_proposal_schedule did not discard controller state from old schedule");
+
+                // Configure 49,152-row prompt_delta gathered vocabulary before sealing, then seal and verify 4,096-row overflow fallback!
+                std::vector<uint32_t> base48k(49152u);
+                for (uint32_t i = 0; i < 49152u; ++i) base48k[i] = i;
+                d_horizon.configure_draft_vocab_gather(base48k, /*prompt_delta=*/true);
+                need(d_horizon.active_output_vocabulary() == 49152u && d_horizon.prompt_full_head() && d_horizon.prompt_vocab_rows() == 0u,
+                     "initial prompt_delta gather state mismatch");
+                const std::string kv_id_before = d_horizon.state_identity_sha256();
+
+                d_horizon.seal_execution_configuration();
+                need(d_horizon.execution_configuration_sealed(), "seal_execution_configuration did not latch");
+                expect_throw([&] { d_horizon.set_proposal_schedule(DFlash2ProposalSchedule::horizon); },
+                             "sealed drafter allowed set_proposal_schedule");
+                expect_throw([&] { d_horizon.configure_draft_vocab_slice(256u); },
+                             "sealed drafter allowed configure_draft_vocab_slice");
+                expect_throw([&] { d_horizon.configure_draft_vocab_gather(std::span<const uint32_t>(base48k).first(256u)); },
+                             "sealed drafter allowed configure_draft_vocab_gather");
+                expect_throw([&] { d_horizon.set_max_drafts(4u); },
+                             "sealed drafter allowed set_max_drafts");
+
+                // Per-prompt vocabulary refresh stays allowed when sealed: <= 4,096 out-of-shortlist tokens uses delta; > 4,096 falls back to full head!
+                std::vector<uint32_t> prompt_100(100u);
+                for (uint32_t i = 0; i < 100u; ++i) prompt_100[i] = 49152u + i;
+                d_horizon.refresh_prompt_vocab(prompt_100);
+                need(!d_horizon.prompt_full_head() && d_horizon.prompt_vocab_rows() == 100u &&
+                     d_horizon.state_identity_sha256() == kv_id_before,
+                     "100-token prompt delta refresh failed or altered K/V identity");
+
+                std::vector<uint32_t> prompt_4096(4096u);
+                for (uint32_t i = 0; i < 4096u; ++i) prompt_4096[i] = 49152u + i;
+                d_horizon.refresh_prompt_vocab(prompt_4096);
+                need(!d_horizon.prompt_full_head() && d_horizon.prompt_vocab_rows() == 4096u,
+                     "exact 4096-token prompt delta refresh prematurely fell back to full head");
+
+                std::vector<uint32_t> prompt_4097(4097u);
+                for (uint32_t i = 0; i < 4097u; ++i) prompt_4097[i] = 49152u + i;
+                d_horizon.refresh_prompt_vocab(prompt_4097);
+                need(d_horizon.prompt_full_head() && d_horizon.prompt_vocab_rows() == 0u &&
+                     d_horizon.state_identity_sha256() == kv_id_before,
+                     "4097-token prompt overflow did not fall back to full head");
+            }
+        }
+        g.release(bad6_gpu);
+        g.release(clean_gpu);
+        g.release(borrowed_out);
+    }
+    std::cout << "PASS DFlash2 checkpoint 2-head/8-head poisoned restores, FLT_MAX failure guard, transactional cursor, and controller symmetry\n";
+}
+
 // 7B. End-to-end synthetic TextStack (chunked prefill + planar v3 MoE + QSA + GDN + BF16 DFlash2 tap +
 //     DFlash2ContextStage + verify_sampled8 with partial rollback + continuation decode) Metal 3.2 vs Metal 4 NAX.
 void test_end_to_end_text_stack_speculative_round(const std::filesystem::path& full_owned,
@@ -1835,6 +2422,7 @@ int main(int argc, char** argv) {
         test_planar_grouped_moe_m32(full_owned, isolated_owned, host_nax);
         test_dflash2_kernels(full_owned, isolated_owned, host_nax);
         test_end_to_end_dflash2_drafter(full_owned, isolated_owned, host_nax);
+        test_dflash2_checkpoint_and_failure_transactions(full_owned, isolated_owned, host_nax);
         test_end_to_end_text_stack_speculative_round(full_owned, isolated_owned, host_nax);
 
         std::cout << "PASS test-metal32_portability (" << total_checks << " checks; host_metal4_nax="
