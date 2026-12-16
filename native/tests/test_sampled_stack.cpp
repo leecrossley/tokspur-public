@@ -59,6 +59,9 @@ void sampled_stack(const char* library, bool reuse, [[maybe_unused]] bool concur
     graph.configure_concurrent_dispatch(concurrent);
 #endif
     graph.configure_small_gemv(16); graph.configure_block_gemv(3);
+#ifdef TOKSPUR_PRIVATE_BOUNDED_TOPK
+    graph.prepare_logit_topk();
+#endif
 #ifdef TOKSPUR_PRIVATE_HC_EXACT
     graph.configure_hc_exact(HcExactMode::combined);
 #endif
@@ -645,6 +648,63 @@ void sampled_stack(const char* library, bool reuse, [[maybe_unused]] bool concur
                 "verify_greedy2 HC test changed prepared GPU ledger");
         }
         require(graph.memory().live_bytes == weights_only.live_bytes, "verify_greedy2 HC test leaked prepared GPU resources");
+#ifdef TOKSPUR_PRIVATE_BOUNDED_TOPK
+        {
+            TextStack topk_target(graph, f.weights, shape, policy, spec, StackExecution::direct, 8, reuse);
+            TextStack serial(graph, f.weights, shape, policy, spec);
+            topk_target.configure_sampled_logit_views(host_views);
+            topk_target.configure_sampled_logit_topk(true);
+            require(topk_target.sampled_logit_topk(), "sampled_logit_topk flag did not stick");
+            topk_target.prepare_final_hc_tap(1ull << 20);
+            serial.prepare_final_hc_tap(1ull << 20);
+            topk_target.prepare_sampled_verification2(32ull << 20);
+            const auto topk_resident = graph.memory();
+            const auto advance = [&](TextStack& stack, uint32_t token) {
+                const auto lookup = stack.lookup(token); ++batches;
+                const auto out = stack.step(token, row(token), memory(lookup.rows));
+                return SampledFrame{out.logits, {stack.last_final_hc_residual().begin(), stack.last_final_hc_residual().end()}, stack.accepted_snapshot()};
+            };
+            for (uint32_t i = 0; i < 3; ++i) { static_cast<void>(advance(topk_target, i)); static_cast<void>(advance(serial, i)); }
+            const std::array<uint32_t, 2> ids{5, 8};
+            std::array<SampledFrame, 2> frames{advance(serial, 5), advance(serial, 8)};
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2
+            const auto lookups = topk_target.sampled_verification8_lookups(ids);
+#elif defined(TOKSPUR_PRIVATE_SAMPLED_VERIFICATION_COST)
+            const auto lookups = topk_target.sampled_verification_cost_lookups(ids);
+#else
+            const auto lookups = topk_target.sampled_verification_lookups(ids);
+#endif
+            std::vector<float> in_rows, in_mem;
+            for (size_t i = 0; i < 2; ++i) {
+                const auto r = row(ids[i]), m = memory(lookups[i].rows);
+                in_rows.insert(in_rows.end(), r.begin(), r.end()); in_mem.insert(in_mem.end(), m.begin(), m.end());
+            }
+            struct TopKFallbackSelect {
+                std::span<const SampledFrame> expected;
+                uint32_t calls = 0;
+                static uint32_t choose(void* raw, const StackSampledVerificationRows& rows) {
+                    auto& s = *static_cast<TopKFallbackSelect*>(raw);
+                    ++s.calls;
+                    require(rows.has_topk && rows.count == 2 && rows.read_logit_row != nullptr,
+                        "TopK verification selector missing read_logit_row fallback callback");
+                    for (uint32_t r = 0; r < rows.count; ++r) {
+                        const auto full = rows.read_logit_row(rows.read_logit_row_context, r);
+                        require(same_bytes(full, s.expected[r].logits),
+                            "TopK read_logit_row fallback differs from ordinary full-row logits");
+                    }
+                    return 2u;
+                }
+            } topk_sel{frames};
+            const auto out = topk_target.verify_sampled2(ids, in_rows, in_mem, 3, {TopKFallbackSelect::choose, &topk_sel, true});
+            ++batches;
+            require(topk_sel.calls == 1 && out.committed == 2 && out.evaluated.read_logit_row == nullptr,
+                "TopK read_logit_row callback not invoked or not cleared on exit");
+            const auto now = graph.memory();
+            require(now.live_bytes == topk_resident.live_bytes && now.allocations == topk_resident.allocations,
+                "TopK read_logit_row test changed prepared GPU ledger");
+        }
+        require(graph.memory().live_bytes == weights_only.live_bytes, "TopK read_logit_row test leaked prepared GPU resources");
+#endif
     }
 #ifdef TOKSPUR_TEST_Q8_THREE_ROWS
     const auto n3_routes=graph.q8_three_rows_routes();require(n3_routes[0]>0,"sampled state test never dispatched genuine N3");

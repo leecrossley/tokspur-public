@@ -3362,6 +3362,44 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
         require(result.verification.dispatches == expected + route_snapshot_dispatches && !result.verification.capture_executes &&
             p.g.memory().allocations == allocations, "sampled verification dispatch/allocation invariant failed");
         result.evaluated.vocabulary = vocabulary;
+        struct TopkFallbackReader {
+            Impl& p;
+            VerificationStore8& v;
+            uint32_t steps;
+            uint32_t vocabulary;
+            std::array<bool, 16> loaded{};
+            std::array<std::span<const float>, 16> cached{};
+            static std::span<const float> read(void* raw, uint32_t row_index) {
+                auto& self = *static_cast<TopkFallbackReader*>(raw);
+                require(row_index < self.steps, "out-of-bounds verification logit row fallback");
+                if (!self.loaded[row_index]) {
+                    std::span<const float> row_span;
+                    if (self.p.sampled_logit_views) {
+                        const float* shared = self.p.g.host_floats(self.v.logits);
+                        row_span = std::span<const float>(shared + uint64_t(row_index) * self.vocabulary, self.vocabulary);
+                    } else {
+                        auto dst = std::span<float>(self.v.host_logits).subspan(
+                            uint64_t(row_index + 1u) * self.vocabulary, self.vocabulary);
+                        self.p.g.read(
+                            self.p.g.slice(self.v.logits, uint64_t(row_index) * self.vocabulary * sizeof(float),
+                                           uint64_t(self.vocabulary) * sizeof(float)),
+                            std::as_writable_bytes(dst));
+                        row_span = dst;
+                    }
+                    require_all_finite(row_span, "nonfinite sampled target logits");
+                    self.cached[row_index] = row_span;
+                    self.loaded[row_index] = true;
+                }
+                return self.cached[row_index];
+            }
+        } topk_fallback{p, v, steps, vocabulary};
+        struct ClearFallbackGuard {
+            StackSampledVerificationRows& rows;
+            ~ClearFallbackGuard() {
+                rows.read_logit_row = nullptr;
+                rows.read_logit_row_context = nullptr;
+            }
+        } clear_fallback{result.evaluated};
         if (use_topk) {
             p.g.read(p.g.slice(v.topk_rows, 0, uint64_t(steps) * sizeof(GpuLogitTopKRow)),
                      std::as_writable_bytes(std::span(result.evaluated.topk).first(steps)));
@@ -3370,6 +3408,8 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
                 require(result.evaluated.topk[t].first_nonfinite_col == 0xffffffffu, "nonfinite sampled target logits");
             }
             result.evaluated.has_topk = true;
+            result.evaluated.read_logit_row = TopkFallbackReader::read;
+            result.evaluated.read_logit_row_context = &topk_fallback;
         } else {
             const float* shared_logits = nullptr;
             if (p.sampled_logit_views) shared_logits = p.g.host_floats(v.logits);

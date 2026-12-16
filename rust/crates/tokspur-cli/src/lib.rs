@@ -4,6 +4,7 @@
 
 pub mod error;
 pub mod layout;
+pub mod mcp;
 mod model_config;
 pub mod ops;
 mod pack_command;
@@ -59,6 +60,7 @@ pub enum HelpTopic {
     Serve,
     ServeQwen4,
     Review,
+    Mcp,
     Pack,
     PackPlan,
     PackBuild,
@@ -125,6 +127,7 @@ pub enum Command {
     VerifyBuild,
     Serve(Box<ServeOptions>),
     Review(Box<ReviewOptions>),
+    Mcp(crate::mcp::McpOptions),
     PackPlan {
         format: PackFormat,
         target_dir: Option<PathBuf>,
@@ -183,6 +186,7 @@ impl fmt::Debug for Command {
             Self::VerifyBuild => formatter.write_str("VerifyBuild"),
             Self::Serve(opts) => formatter.debug_tuple("Serve").field(opts).finish(),
             Self::Review(opts) => formatter.debug_tuple("Review").field(opts).finish(),
+            Self::Mcp(opts) => formatter.debug_tuple("Mcp").field(opts).finish(),
             Self::PackPlan {
                 format,
                 target_dir,
@@ -359,6 +363,7 @@ commands:
   pull              Download and verify pinned weights; configures local state
   serve             Foreground API; refuses other inference workers
   review            Run or resume a clause-by-clause contract review (--evidence-ledger opt-in)
+  mcp               Local zero-egress stdio Model Context Protocol (MCP) server
   status            Show whether local model servers are running or stopped
   stop              Cooperatively stop a running local server and drain its worker
   key               Print the local bearer API key for the selected model
@@ -476,6 +481,8 @@ options:
   --verify-claims[=auto|audit]  Check findings after drafting (auto tries inline, audit skips repairs)\n  --evidence-ledger           Explicit opt-in to compact evidence-ledger review at session start
   --no-evidence-ledger        Explicitly select stock review mode at session start
   --legacy-history <file>     Import an archived stock chat-completion request JSON into --session
+  --export-docx <file>        Write reviewed agreement with margin comments to <file.docx>
+  --docx-track-changes        Emit tracked-change redlines alongside margin comments (requires --export-docx)
   --language <mode>           Review output language: japanese, bilingual or english (default: auto)
   --port <port>               Local server TCP port override (1024..65535)
   --api-key-file <file>       Read bearer API key from <file> instead of state/api-key
@@ -484,6 +491,7 @@ options:
   --top-p <0..1>              Nucleus sampling top-p (default: 0.95)
   --top-k <u32>               Top-k sampling limit (default: 20)
   --thinking-budget <u32>     Thinking token budget per turn (default: 2048)
+  --thinking-schedule <mode>  Per-turn thinking budget schedule: fixed or adaptive (default: fixed)
   --reasoning-effort <level>  Reasoning effort: low, medium or high (default: medium)
   --max-tokens <u32>          Maximum completion tokens per turn (default: 4096)
   --max-rejections <1..16>    Consecutive rejected turns before pausing for resume (default: 4)
@@ -491,6 +499,17 @@ options:
   --warmup-count <0..4>       Number of warmup requests to run on a new session (default: 0)
   --no-stream                 Use buffered JSON responses instead of SSE streaming
   -h, --help                  Show this help message and exit
+";
+
+const MCP_HELP_TEXT: &str = "\
+usage: tokspur [--model flash-next|qwen4] [--state-root <abs-path>] mcp [--port <port>] [--api-key-file <path>] [-h | --help]
+
+Run a local zero-egress JSON-RPC 2.0 stdio Model Context Protocol (MCP) server.
+
+options:
+  --port <port>          Local server TCP port override (1024..65535)
+  --api-key-file <path>  Read bearer API key from <path> instead of state/api-key
+  -h, --help             Show this help message and exit
 ";
 
 const SERVE_HELP_TEXT: &str = "\
@@ -638,6 +657,7 @@ impl HelpTopic {
                 "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072|262144|524288|1048576] [--native-memory-gib 24..96] [--checkpoint-cap-gib 0..32] [--checkpoint-dir <dir>] [--checkpoint-floor-gib 0..100] [--checkpoint-policy recompute-cost|lru] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prefill-swizzle|--no-prefill-swizzle] [--qsa-prefill-fused|--no-qsa-prefill-fused] [--agents 1|4|8] [--agent-batch off|on|lookup] [--kv-mode auto|off|verify|share] [--private-prefix-trace] [--diagnostic-errors|--no-diagnostic-errors] [--repetition-guard|--no-repetition-guard] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
             }
             Self::Review => REVIEW_HELP_TEXT,
+            Self::Mcp => MCP_HELP_TEXT,
             Self::Pack => PACK_HELP_TEXT,
             Self::PackPlan => PACK_PLAN_HELP_TEXT,
             Self::PackBuild => PACK_BUILD_HELP_TEXT,
@@ -2395,6 +2415,32 @@ where
                         })?;
                         opts.thinking_budget = Some(tb);
                     }
+                    "--thinking-schedule" => {
+                        let v = value("requires fixed or adaptive")?;
+                        let Some(sched) = review::session::ThinkingSchedule::parse(&v) else {
+                            return Err(CliError::Usage(format!(
+                                "invalid --thinking-schedule '{v}' (expected fixed or adaptive)"
+                            )));
+                        };
+                        opts.thinking_schedule = Some(sched);
+                    }
+                    "--export-docx" => {
+                        let v = value("requires an output .docx file path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage(
+                                "--export-docx cannot be empty".to_owned(),
+                            ));
+                        }
+                        opts.export_docx_path = Some(PathBuf::from(v));
+                    }
+                    "--docx-track-changes" => {
+                        if inline_val.is_some() {
+                            return Err(CliError::Usage(
+                                "--docx-track-changes does not take a value".to_owned(),
+                            ));
+                        }
+                        opts.docx_track_changes = true;
+                    }
                     "--reasoning-effort" => {
                         let v = value("requires low, medium or high")?;
                         if !matches!(v.as_str(), "low" | "medium" | "high") {
@@ -2498,7 +2544,80 @@ where
                     "--warmup-count requires --warmup-request <file>".to_owned(),
                 ));
             }
+            if opts.docx_track_changes && opts.export_docx_path.is_none() {
+                return Err(CliError::Usage(
+                    "--docx-track-changes requires --export-docx <file.docx>".to_owned(),
+                ));
+            }
+            if opts.export_docx_path.is_some() {
+                if opts.clauses_path.is_some() {
+                    return Err(CliError::Usage(
+                        "--export-docx requires a .docx source document (--document <file.docx>), not --clauses"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(ref doc_path) = opts.document_path
+                    && !doc_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+                {
+                    return Err(CliError::Usage(
+                        "--export-docx requires a .docx input document (--document <file.docx>)"
+                            .to_owned(),
+                    ));
+                }
+            }
             Command::Review(Box::new(opts))
+        }
+        "mcp" => {
+            let mut opts = mcp::McpOptions::default();
+            let mut i = 0usize;
+            while i < rest.len() {
+                let (flag, inline_val) = split_inline_value(&rest[i]);
+                let mut value = |hint: &str| flag_value(rest, &mut i, flag, inline_val, hint);
+                match flag {
+                    "--port" => {
+                        let v = value("requires an integer in 1024..65535")?;
+                        let port = v
+                            .parse::<u16>()
+                            .map_err(|_| CliError::Usage(format!("invalid --port integer: {v}")))?;
+                        if port < 1024 {
+                            return Err(CliError::Usage(
+                                "--port must be between 1024 and 65535".to_owned(),
+                            ));
+                        }
+                        opts.port = Some(port);
+                    }
+                    "--api-key-file" => {
+                        let v = value("requires a file path")?;
+                        if v.is_empty() {
+                            return Err(CliError::Usage(
+                                "--api-key-file cannot be empty".to_owned(),
+                            ));
+                        }
+                        opts.api_key_file = Some(PathBuf::from(v));
+                    }
+                    "--help" | "-h" => {
+                        if inline_val.is_some() {
+                            return Err(CliError::Usage(format!("{flag} does not take a value")));
+                        }
+                        return Ok(CliArgs {
+                            model,
+                            state_root,
+                            command: Command::PrintHelp(HelpTopic::Mcp),
+                        });
+                    }
+                    _ => {
+                        return Err(CliError::Usage(format!(
+                            "unrecognised mcp argument: {}",
+                            rest[i]
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            Command::Mcp(opts)
         }
         "pack" => {
             let Some(action) = rest.first().map(String::as_str) else {
@@ -2849,8 +2968,42 @@ pub fn execute(cli: CliArgs, out: &mut dyn Write) -> Result<i32, CliError> {
                     ));
                 }
             }
+            if let Some(ref export_path) = opts.export_docx_path {
+                let absolute = std::path::absolute(export_path).map_err(|source| CliError::Io {
+                    context: "cannot resolve export docx output".to_owned(),
+                    source,
+                })?;
+                layout::ensure_no_symlink_components(&absolute, "export docx output")?;
+                if let RuntimeLayout::Staged(staged) = &layout
+                    && layout::at_or_below_directory(&absolute, &staged.package_dir)?
+                {
+                    return Err(CliError::Validation(
+                        "export docx output must be outside the immutable package directory"
+                            .to_owned(),
+                    ));
+                }
+            }
             let _signal_guard = serve::SignalGuard::install()?;
             run_review(&layout, &opts, out)
+        }
+        Command::Mcp(opts) => {
+            if let Some(ref key_file) = opts.api_key_file {
+                let absolute = std::path::absolute(key_file).map_err(|source| CliError::Io {
+                    context: "cannot resolve API key file".to_owned(),
+                    source,
+                })?;
+                layout::ensure_no_symlink_components(&absolute, "API key file")?;
+                if let RuntimeLayout::Staged(staged) = &layout
+                    && layout::at_or_below_directory(&absolute, &staged.package_dir)?
+                {
+                    return Err(CliError::Validation(
+                        "API key file must be outside the immutable package directory".to_owned(),
+                    ));
+                }
+            }
+            let stdin = std::io::stdin();
+            let mut input = stdin.lock();
+            crate::mcp::run_mcp_stdio(&opts, cli.state_root.as_deref(), &layout, &mut input, out)
         }
         Command::Adopt {
             target,

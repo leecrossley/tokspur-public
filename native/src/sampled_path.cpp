@@ -224,7 +224,7 @@ SampledPathDecision decide_sampled_path_core(
     SampledPathIdentity proposals_identity, std::span<const SampledProposalRow> proposals,
     SampledPathIdentity target_identity, TargetRowSpan target_rows, SamplingPolicy policy,
     uint32_t remaining, std::span<const uint32_t> stops, const SamplingRng& after_proposals,
-    uint64_t proposal_begin_words, SampledPathCancellation cancellation,
+    uint64_t proposal_begin_words, SampledPathCancellation cancellation, SampledPathUtf8Context utf8,
     ValidateRowFn&& validate_row, BuildDistFn&& build_dist, SourceLogitFn&& source_logit) {
     const auto poll = [&] {
         require(!cancellation.requested || !cancellation.requested(cancellation.context),
@@ -262,16 +262,17 @@ SampledPathDecision decide_sampled_path_core(
     out.identity = identity; out.target_policy = policy;
     out.proposal_words = after_proposals.words_consumed() - proposal_begin_words;
     out.active_proposals = uint32_t(std::min<size_t>(proposals.size(), remaining - 1));
+    uint8_t cur_utf8_state = utf8.initial_state;
     const auto next = [&] { return uint64_t(std::ldexp(out.random_after.uniform(), 53)); };
     const auto emit = [&](uint32_t id, uint32_t row, bool accepted) {
         require(out.count < out.tokens.size() && out.count < remaining, "sampled path output budget overflow");
-        out.tokens[out.count++] = {id, source_logit(target_rows[row], id), accepted};
+        out.tokens[out.count++] = {id, source_logit(row, target_rows[row], id), accepted};
         out.stopped = stop(id, stops); out.output_budget_exhausted = out.count == remaining;
     };
 #ifdef TOKSPUR_PRIVATE_SPARSE_RESIDUAL
     for (uint32_t i = 0;; ++i) {
         poll();
-        auto masses = target_sparse_grid_units(build_dist(target_rows[i], policy));
+        auto masses = target_sparse_grid_units(build_dist(i, target_rows[i], policy, cur_utf8_state));
         poll();
         const auto lookup_p = [&](uint32_t token) -> uint64_t {
             auto it = std::lower_bound(masses.begin(), masses.end(), token,
@@ -299,6 +300,9 @@ SampledPathDecision decide_sampled_path_core(
         if (accepted) {
             emit(proposal.selected, i, true); ++out.accepted;
             if (out.stopped) { out.terminal = SampledPathTerminal::accepted_stop; break; }
+            if (utf8.mask && utf8.mask->enabled()) {
+                cur_utf8_state = utf8.mask->advance_committed(cur_utf8_state, proposal.selected);
+            }
             continue;
         }
         const auto ids = proposal.actual_q.identifiers();
@@ -323,7 +327,7 @@ SampledPathDecision decide_sampled_path_core(
 #else
     for (uint32_t i = 0;; ++i) {
         poll();
-        auto masses = target_grid_units(build_dist(target_rows[i], policy));
+        auto masses = target_grid_units(build_dist(i, target_rows[i], policy, cur_utf8_state));
         poll();
         if (i == out.active_proposals) {
             const auto before = out.random_after.words_consumed();
@@ -343,6 +347,9 @@ SampledPathDecision decide_sampled_path_core(
         if (accepted) {
             emit(proposal.selected, i, true); ++out.accepted;
             if (out.stopped) { out.terminal = SampledPathTerminal::accepted_stop; break; }
+            if (utf8.mask && utf8.mask->enabled()) {
+                cur_utf8_state = utf8.mask->advance_committed(cur_utf8_state, proposal.selected);
+            }
             continue;
         }
         for (uint32_t id = 0; id < identity.vocabulary; ++id) {
@@ -368,12 +375,12 @@ SampledPathDecision decide_sampled_path(SampledPathIdentity proposals_identity,
     std::span<const SampledProposalRow> proposals, SampledPathIdentity target_identity,
     std::span<const SampledTargetRow> target_rows, SamplingPolicy policy, uint32_t remaining,
     std::span<const uint32_t> stops, const SamplingRng& after_proposals, uint64_t proposal_begin_words,
-    SampledPathCancellation cancellation) {
+    SampledPathCancellation cancellation, SampledPathUtf8Context utf8) {
     std::array<SamplingRowScan, sampled_path_maximum_proposals + 1> scans;
     const bool prepared = prepared_sampling();
     return sampled_path_detail::decide_sampled_path_core(
         proposals_identity, proposals, target_identity, target_rows, policy, remaining,
-        stops, after_proposals, proposal_begin_words, cancellation,
+        stops, after_proposals, proposal_begin_words, cancellation, utf8,
         [&](size_t i, const SampledTargetRow& row, const SampledPathIdentity& identity, const auto& poll) {
             require(row.position == identity.prefix + i && row.logits.size() == identity.vocabulary,
                 "sampled path complete aligned target rows");
@@ -410,11 +417,12 @@ SampledPathDecision decide_sampled_path(SampledPathIdentity proposals_identity,
             }
 #endif
         },
-        [&](const SampledTargetRow& row, SamplingPolicy p) {
-            if (prepared) return sampling_distribution_after_scan(row.logits, p, scans[&row - target_rows.data()]);
-            return sampling_distribution(row.logits, p);
+        [&](uint32_t row_idx, const SampledTargetRow& row, SamplingPolicy p, uint8_t row_utf8_state) {
+            const Utf8MaskView mask_view{utf8.mask, row_utf8_state};
+            if (prepared) return sampling_distribution_after_scan(row.logits, p, scans[row_idx], mask_view);
+            return sampling_distribution(row.logits, p, mask_view);
         },
-        [](const SampledTargetRow& row, uint32_t id) {
+        [](uint32_t, const SampledTargetRow& row, uint32_t id) {
             return row.logits[id];
         });
 }
@@ -423,10 +431,11 @@ SampledPathDecision decide_sampled_path_topk(SampledPathIdentity proposals_ident
     std::span<const SampledProposalRow> proposals, SampledPathIdentity target_identity,
     std::span<const SampledTargetTopKRow> target_rows, SamplingPolicy policy, uint32_t remaining,
     std::span<const uint32_t> stops, const SamplingRng& after_proposals, uint64_t proposal_begin_words,
-    SampledPathCancellation cancellation) {
+    SampledPathCancellation cancellation, SampledPathUtf8Context utf8) {
+    std::array<std::span<const float>, sampled_path_maximum_proposals + 1> fallback_rows{};
     return sampled_path_detail::decide_sampled_path_core(
         proposals_identity, proposals, target_identity, target_rows, policy, remaining,
-        stops, after_proposals, proposal_begin_words, cancellation,
+        stops, after_proposals, proposal_begin_words, cancellation, utf8,
         [](size_t i, const SampledTargetTopKRow& row, const SampledPathIdentity& identity, const auto&) {
             require(row.position == identity.prefix + i && row.topk.vocabulary == identity.vocabulary,
                 "sampled path complete aligned target rows");
@@ -434,10 +443,19 @@ SampledPathDecision decide_sampled_path_topk(SampledPathIdentity proposals_ident
                 "sampled path corrupted GPU top-k nonfinite index");
             require(row.topk.first_nonfinite_col == 0xffffffffu, "sampled path nonfinite target logit");
         },
-        [](const SampledTargetTopKRow& row, SamplingPolicy p) {
-            return sampling_distribution_from_topk(row.topk, p);
+        [&](uint32_t row_idx, const SampledTargetTopKRow& row, SamplingPolicy p, uint8_t row_utf8_state) {
+            const Utf8MaskView mask_view{utf8.mask, row_utf8_state};
+            if (auto fast = try_sampling_distribution_from_topk(row.topk, p, mask_view)) {
+                return *std::move(fast);
+            }
+            require(utf8.read_fallback_row != nullptr, "UTF-8 masked GPU top-k exhausted without full-row fallback");
+            const auto full = utf8.read_fallback_row(utf8.fallback_context, row_idx);
+            require(full.size() == row.topk.vocabulary, "sampled path fallback row size mismatch");
+            fallback_rows[row_idx] = full;
+            return sampling_distribution(full, p, mask_view);
         },
-        [](const SampledTargetTopKRow& row, uint32_t id) {
+        [&](uint32_t row_idx, const SampledTargetTopKRow& row, uint32_t id) {
+            if (!fallback_rows[row_idx].empty()) return fallback_rows[row_idx][id];
             return sampled_path_detail::lookup_topk_logit(row.topk, id);
         });
 }

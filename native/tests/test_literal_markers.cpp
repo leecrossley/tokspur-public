@@ -105,6 +105,78 @@ void run() {
         check(published.size() == 2 && published[0].name == "edit" && published[1].name == "ping", "multi-function call count/names mismatch");
         check(published[0].arguments.find("old")->string().empty() && published[0].arguments.find("new")->string() == "ok", "empty parameter parsing mismatch");
     }
+    // Control-token <tool_call> outside Markdown literals must never downgrade to literal "<tool_call>" text:
+    // dangling / partial "<function=" prefixes at EOS fail with "truncated response tool call", and non-function
+    // payloads fail with "response call lacks function frame" (even after an earlier valid call), while
+    // control_tokens == false, byte-spelled feed("<tool_call>"), toolless manifests, and fenced <tool_call> remain text.
+    {
+        for (const std::string_view suffix : {std::string_view{}, std::string_view{"\n  \t"}, std::string_view{"<func"}, std::string_view{"\n<function"}}) {
+            ResponseParser trunc(manifest(), false, {}, false, true);
+            trunc.enable_control_tokens();
+            check(trunc.feed_control("<tool_call>") == ResponseStatus::incomplete, "dangling control <tool_call> failed early");
+            if (!suffix.empty()) check(trunc.feed(suffix) == ResponseStatus::incomplete, "partial <function= prefix failed early");
+            check(trunc.finish() == ResponseStatus::error && trunc.error() == "truncated response tool call" && trunc.records().empty(),
+                "dangling control <tool_call> did not report truncated response tool call");
+        }
+        for (const std::string_view bad_body : {std::string_view{"not_a_func"}, std::string_view{"\n{\"name\":\"write\"}"}, std::string_view{"<parameter=text>\nx\n</parameter>"}}) {
+            ResponseParser malformed(manifest(), false, {}, false, true);
+            malformed.enable_control_tokens();
+            check(malformed.feed_control("<tool_call>") == ResponseStatus::incomplete, "control <tool_call> before bad body failed");
+            check(malformed.feed(bad_body) == ResponseStatus::error && malformed.error() == "response call lacks function frame" && malformed.records().empty(),
+                "malformed control <tool_call> body did not report response call lacks function frame");
+        }
+        {
+            ResponseParser empty_frame(manifest(), false, {}, false, true);
+            empty_frame.enable_control_tokens();
+            check(empty_frame.feed_control("<tool_call>") == ResponseStatus::incomplete, "empty control <tool_call> open failed");
+            check(empty_frame.feed_control("</tool_call>") == ResponseStatus::error &&
+                empty_frame.error() == "response call lacks function frame" && empty_frame.records().empty(),
+                "empty control <tool_call></tool_call> did not report response call lacks function frame");
+        }
+        {
+            ResponseParser after_call(manifest(), false, {}, false, true);
+            after_call.enable_control_tokens();
+            check(after_call.feed_control("<tool_call>") == ResponseStatus::incomplete, "first control <tool_call> failed");
+            check(after_call.feed("<function=write><parameter=text>\nok\n</parameter></function>") == ResponseStatus::incomplete, "first call body failed");
+            check(after_call.feed_control("</tool_call>") == ResponseStatus::incomplete, "first control </tool_call> failed");
+            check(after_call.feed_control("<tool_call>") == ResponseStatus::incomplete, "second control <tool_call> failed");
+            check(after_call.feed("not_a_func") == ResponseStatus::error &&
+                after_call.error() == "response call lacks function frame" && after_call.records().empty(),
+                "second malformed control <tool_call> did not report response call lacks function frame");
+        }
+        {
+            // control_tokens == false preserves literal downgrade for bare/non-function <tool_call>.
+            for (const std::string_view raw_text : {std::string_view{"<tool_call>"}, std::string_view{"<tool_call>not_a_func"}}) {
+                ResponseParser non_ctrl(manifest(), false, {}, false, true);
+                check(non_ctrl.feed(raw_text) == ResponseStatus::incomplete, "token-framed literal <tool_call> refused");
+                check(non_ctrl.finish() == ResponseStatus::complete && text(non_ctrl, ResponseKind::text) == raw_text,
+                    "control_tokens=false changed literal <tool_call> behaviour");
+            }
+            // Byte-spelled feed("<tool_call>"), toolless manifest, and Markdown fence in control_tokens == true remain literal text.
+            ResponseParser byte_spelled(manifest(), false, {}, false, true);
+            byte_spelled.enable_control_tokens();
+            check(byte_spelled.feed("<tool_call>not_a_func") == ResponseStatus::incomplete &&
+                byte_spelled.finish() == ResponseStatus::complete &&
+                text(byte_spelled, ResponseKind::text) == "<tool_call>not_a_func",
+                "byte-spelled <tool_call> in control_tokens mode was not preserved as text");
+
+            ResponseParser toolless({}, false, {}, false, true);
+            toolless.enable_control_tokens();
+            check(toolless.feed_control("<tool_call>") == ResponseStatus::incomplete &&
+                toolless.finish() == ResponseStatus::complete &&
+                text(toolless, ResponseKind::text) == "<tool_call>",
+                "toolless control <tool_call> was not preserved as text");
+
+            ResponseParser fenced(manifest(), false, {}, false, true);
+            fenced.enable_control_tokens();
+            check(fenced.feed("```xml\n") == ResponseStatus::incomplete &&
+                fenced.feed_control("<tool_call>") == ResponseStatus::incomplete &&
+                fenced.feed("\nnot_a_func\n```") == ResponseStatus::incomplete &&
+                fenced.finish() == ResponseStatus::complete &&
+                text(fenced, ResponseKind::text) == "```xml\n<tool_call>\nnot_a_func\n```",
+                "fenced control <tool_call> was not preserved as text");
+        }
+    }
     for (const uint32_t terminal : {256, 257}) {
         const std::string literal = "Literal <|im_end|> <|endoftext|> <|im_start|>.";
         const std::array<std::pair<size_t, size_t>, 1> ranges{{{0, literal.size()}}};

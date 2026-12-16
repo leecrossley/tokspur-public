@@ -1137,6 +1137,13 @@ impl ResponseParser {
                 if !final_input && b"<function=".starts_with(rest) {
                     return Ok(());
                 }
+                if self.control_tokens {
+                    require(
+                        !b"<function=".starts_with(rest),
+                        "truncated response tool call",
+                    )?;
+                    return Err(ResponseError::Parse("response call lacks function frame"));
+                }
                 require(
                     rest.is_empty() || !b"<function=".starts_with(rest),
                     "truncated response tool call",

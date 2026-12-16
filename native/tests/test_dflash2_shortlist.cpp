@@ -449,6 +449,55 @@ int main(int argc, char** argv) {
             check(dec.accepted == 0u && dec.count == 1u && dec.tokens[0].id == 3999u,
                   "32K draft slice blocked out-of-slice target token 3999 during rejection recovery");
 
+            // Verify DFlash2 CPU shortlist UTF-8 filtering (s = 2 -> 1 -> 0) and 0-valid shortlist fallback (#147).
+            {
+                std::vector<std::string_view> raw_vocab(full_vocab, "A");
+                std::vector<uint32_t> vocab_types(full_vocab, 1u);
+                raw_vocab[high_anchor] = "\xE6"; // 0 -> 2 ("日" byte 0)
+                raw_vocab[200u] = "\x97";        // 2 -> 1 ("日" byte 1)
+                raw_vocab[201u] = "\xA5";        // 1 -> 0 ("日" byte 2)
+                raw_vocab[202u] = "<|im_end|>";
+                vocab_types[202u] = 3u;          // valid only at s == 0
+                const auto utf8_mask = Utf8TokenMask::from_raw_bytes(raw_vocab, vocab_types);
+
+                std::vector<std::byte> synth_sel(7ull * 16ull * 8ull + 7ull * 256ull * 4ull, std::byte{0});
+                auto* sc = reinterpret_cast<uint32_t*>(synth_sel.data());
+                auto* su = reinterpret_cast<float*>(synth_sel.data() + 7ull * 16ull * sizeof(uint32_t));
+                for (uint32_t pos = 0; pos < 3u; ++pos) {
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        sc[pos * 16u + j] = 10u + j; // ASCII 'A' (invalid at s == 2 and s == 1)
+                        su[pos * 16u + j] = 30.0f - float(j);
+                    }
+                }
+                // Position 0 (s == 2): slot 14 is valid continuation 200 ("\x97", 2 -> 1), slot 15 is control 202.
+                sc[0u * 16u + 14u] = 200u; su[0u * 16u + 14u] = -5.0f;
+                sc[0u * 16u + 15u] = 202u; su[0u * 16u + 15u] = 50.0f;
+                // Position 1 (s == 1): slot 15 is valid continuation 201 ("\xA5", 1 -> 0), slot 0 is control 202.
+                sc[1u * 16u + 0u] = 202u;  su[1u * 16u + 0u] = 50.0f;
+                sc[1u * 16u + 15u] = 201u; su[1u * 16u + 15u] = -5.0f;
+                // Position 2 (s == 0, clean boundary!): control token 202 is now valid and has highest score!
+                sc[2u * 16u + 0u] = 202u;  su[2u * 16u + 0u] = 50.0f;
+
+                const SamplingPolicy df_pol{1.0, 20, 0.95, 0.0};
+                const auto drawn = dflash2_selector_proposals(
+                    synth_sel, 3u, full_vocab, 500u, high_anchor, df_pol, SamplingRng(19),
+                    DFlash2ProposalSchedule::stock, {&utf8_mask, 2u});
+                check(drawn.proposals[0].selected == 200u && drawn.proposals[0].actual_q.deterministic(),
+                      "DFlash2 shortlist did not filter to sole valid UTF-8 continuation at pos 0");
+                check(drawn.proposals[1].selected == 201u && drawn.proposals[1].actual_q.deterministic(),
+                      "DFlash2 shortlist did not advance UTF-8 state and block control token at pos 1");
+                check(drawn.proposals[2].selected == 202u,
+                      "DFlash2 shortlist did not re-enable control token at clean boundary s == 0");
+
+                // When 0 of the 16 shortlist entries are valid for s == 2, build_selector_law falls back cleanly.
+                sc[0u * 16u + 14u] = 50u;
+                const auto fb_drawn = dflash2_selector_proposals(
+                    synth_sel, 1u, full_vocab, 500u, high_anchor, df_pol, SamplingRng(19),
+                    DFlash2ProposalSchedule::stock, {&utf8_mask, 2u});
+                check(fb_drawn.proposals[0].selected == 202u,
+                      "DFlash2 shortlist 0-valid fallback did not preserve unfiltered candidate scores");
+            }
+
             g.release(sel_out_gpu);
             g.release(top_vals_gpu);
             g.release(top_ids_gpu);

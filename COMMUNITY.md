@@ -2,7 +2,7 @@
 
 See how fast your Mac edits code and generates completions with tokspur, and compare local runtimes head to head on the same hardware.
 
-On a 128 GB M5 Max with tokspur 0.11.0, Qwen4-35B-A3B completes repeated Python edits in **38.5 ms** (**26.8 ms** to first text) and leads all 16 public `Qwen4-35B-A3B` entries on Anubis at **194.26 tokens/s** (**195.42 tokens/s** five-run average). Community reports across 32 GB, 36 GB, 48 GB, 64 GB and 128 GB Macs help teams pick the fastest configuration for every Apple silicon machine.
+On a 128 GB M5 Max, Qwen4-35B-A3B completes repeated Python edits in **38.5 ms** (**26.8 ms** to first text) and leads all 18 public `Qwen4-35B-A3B` entries on Anubis at **194.26 tokens/s** (**195.42 tokens/s** five-run average). Community reports across 32 GB, 36 GB, 48 GB, 64 GB and 128 GB Macs help teams pick the fastest configuration for every Apple silicon machine.
 
 ## Run the two-edit speed test
 
@@ -37,7 +37,7 @@ Set `BENCH_API_KEY` in your shell if the target server requires authentication. 
 
 ## Reproduce the #1 Anubis Qwen4 result
 
-Start a fresh Qwen4 server on tokspur 0.11.0 with Q4_K weights, the BF16 DFlash2 drafter and the speed preset:
+Start a fresh Qwen4 server on tokspur 0.12.0 with Q4_K weights, the BF16 DFlash2 drafter and the speed preset:
 
 ```sh
 tokspur --model qwen4 serve --speed-preset

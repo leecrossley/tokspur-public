@@ -385,6 +385,10 @@ void ResponseParser::process_token_framed(bool final) {
             const auto rest = std::string_view(pending_).substr(call_search_);
             if (rest.starts_with("<function=")) { mode_ = Mode::call; call_search_ = 0; call_in_parameter_ = false; continue; }
             if (!final && std::string_view("<function=").starts_with(rest)) return;
+            if (control_tokens_) {
+                require(!std::string_view("<function=").starts_with(rest), "truncated response tool call");
+                throw FormatError("response call lacks function frame");
+            }
             require(rest.empty() || !std::string_view("<function=").starts_with(rest), "truncated response tool call");
             require(!had_calls_, "text after response tool calls"); emit(ResponseKind::text, "<tool_call>");
             mode_ = Mode::text; call_search_ = 0; continue;

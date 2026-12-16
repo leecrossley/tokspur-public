@@ -75,6 +75,13 @@ struct SampledPathCancellation {
     void* context = nullptr;
 };
 
+struct SampledPathUtf8Context {
+    const Utf8TokenMask* mask = nullptr;
+    uint8_t initial_state = 0; // Committed UTF-8 state entering target_rows[0] (after identity.last_token).
+    std::span<const float> (*read_fallback_row)(void* context, uint32_t row_index) = nullptr;
+    void* fallback_context = nullptr;
+};
+
 enum class SampledPathTerminal : uint32_t { correction, target_bonus, accepted_stop };
 
 struct SampledPathToken {
@@ -112,13 +119,13 @@ struct SampledPathDecision {
     SampledPathIdentity target_identity, std::span<const SampledTargetRow> target_rows,
     SamplingPolicy target_policy, uint32_t remaining_outputs, std::span<const uint32_t> stop_ids,
     const SamplingRng& after_proposals, uint64_t proposal_begin_words,
-    SampledPathCancellation cancellation = {});
+    SampledPathCancellation cancellation = {}, SampledPathUtf8Context utf8 = {});
 
 [[nodiscard]] SampledPathDecision decide_sampled_path_topk(
     SampledPathIdentity proposals_identity, std::span<const SampledProposalRow> proposals,
     SampledPathIdentity target_identity, std::span<const SampledTargetTopKRow> target_rows,
     SamplingPolicy target_policy, uint32_t remaining_outputs, std::span<const uint32_t> stop_ids,
     const SamplingRng& after_proposals, uint64_t proposal_begin_words,
-    SampledPathCancellation cancellation = {});
+    SampledPathCancellation cancellation = {}, SampledPathUtf8Context utf8 = {});
 
 } // namespace tokspur

@@ -12,7 +12,8 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
     CarrierAction carrier_action(gpu, stack, carrier_mode, is_v2, !carrier_capture_path.empty(), mtp_generation.controller_state(), false, &carrier_packet_tail);
 #endif
     auto random = sampler.random(); const auto& current = retained.get(base);
-    const auto anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy), random);
+    const auto anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy, sampler.utf8_mask_view()), random);
+    const uint8_t utf8_after_anchor = utf8_mask.advance_committed(sampler.utf8_state(), anchor);
     const auto anchor_score = pending ? pending->source_logit : current.logits[anchor];
     const bool anchor_stop = std::find(job.stops.begin(), job.stops.end(), anchor) != job.stops.end();
     const auto* carried_metrics = pending ? mtp_anchor.peek_metrics(base) : nullptr;
@@ -103,17 +104,28 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
         if (!is_probe_round && width_gate.allow_lookup && width_gate.max_lookup_width >= 1) {
             const auto prop = mtp_lookup->propose(mtp_lookup->epoch(), base + 1);
             if (prop.outcome == LookupOutcome::proposed && prop.count >= 1) {
-                lookup_proposed[0] = prop.tokens[0];
-                if (prop.count >= 2) lookup_proposed[1] = prop.tokens[1];
-                if (prop.count >= 3) lookup_proposed[2] = prop.tokens[2];
-                const bool p0_stop = std::find(job.stops.begin(), job.stops.end(), lookup_proposed[0]) != job.stops.end();
-                const bool p1_stop = prop.count >= 2 && std::find(job.stops.begin(), job.stops.end(), lookup_proposed[1]) != job.stops.end();
-                if (mtp_depth == 3 && width_gate.max_lookup_width >= 3 && compute_remaining >= 4 && prop.count >= 3 && !p0_stop && !p1_stop) {
-                    lookup_bypass_depth = 3;
-                } else if (width_gate.max_lookup_width >= 2 && compute_remaining >= 3 && prop.count >= 2 && !p0_stop) {
-                    lookup_bypass_depth = 2;
-                } else if (mtp_lookup_mode == MtpLookupMode::hybrid && prop.count >= 1) {
-                    lookup_bypass_depth = 1;
+                uint32_t valid_prop_count = 0;
+                uint8_t lkp_utf8 = utf8_after_anchor;
+                const uint32_t prop_cap = std::min<uint32_t>(prop.count, 3u);
+                for (uint32_t t = 0; t < prop_cap; ++t) {
+                    if (sampler.options().policy.temperature > 0 && utf8_mask.enabled() &&
+                        !utf8_mask.allows(lkp_utf8, prop.tokens[t])) {
+                        break;
+                    }
+                    lookup_proposed[t] = prop.tokens[t];
+                    valid_prop_count = t + 1;
+                    lkp_utf8 = utf8_mask.advance_committed(lkp_utf8, prop.tokens[t]);
+                }
+                if (valid_prop_count >= 1) {
+                    const bool p0_stop = std::find(job.stops.begin(), job.stops.end(), lookup_proposed[0]) != job.stops.end();
+                    const bool p1_stop = valid_prop_count >= 2 && std::find(job.stops.begin(), job.stops.end(), lookup_proposed[1]) != job.stops.end();
+                    if (mtp_depth == 3 && width_gate.max_lookup_width >= 3 && compute_remaining >= 4 && valid_prop_count >= 3 && !p0_stop && !p1_stop) {
+                        lookup_bypass_depth = 3;
+                    } else if (width_gate.max_lookup_width >= 2 && compute_remaining >= 3 && valid_prop_count >= 2 && !p0_stop) {
+                        lookup_bypass_depth = 2;
+                    } else if (mtp_lookup_mode == MtpLookupMode::hybrid && valid_prop_count >= 1) {
+                        lookup_bypass_depth = 1;
+                    }
                 }
             }
         }
@@ -162,7 +174,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 }
                 cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(4 * channels));
             }
-            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, &*third, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
+            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, &*third, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width, &utf8_mask, utf8_after_anchor});
             verified = stack.verify_sampled_depth3(candidates,
                 std::span(mtp_candidate_rows).first(4 * channels),
                 std::span(mtp_candidate_memory).first(4 * channels),
@@ -187,7 +199,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 }
                 cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(3 * channels));
             }
-            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
+            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width, &utf8_mask, utf8_after_anchor});
             verified = stack.verify_sampled_depth2(candidates,
                 std::span(mtp_candidate_rows).first(3 * channels),
                 std::span(mtp_candidate_memory).first(3 * channels),
@@ -212,7 +224,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 }
                 cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(2 * channels));
             }
-            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, nullptr, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
+            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, nullptr, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width, &utf8_mask, utf8_after_anchor});
             verified = stack.verify_sampled2(std::span(candidates),
                 std::span(mtp_candidate_rows).first(2 * channels),
                 std::span(mtp_candidate_memory).first(2 * channels),
@@ -228,7 +240,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
         mtp_spare->batch.gpu_ms += verified.recovery.gpu_ms; mtp_spare->batch.wall_ms += verified.recovery.wall_ms;
         retained.exchange(mtp_spare, stack.position(), {});
         for (uint32_t t = 1; t <= verified.committed; ++t)
-            require(sampler.committed_input(base + t), "lookup-bypass target publication invalidated entropy");
+            require(sampler.committed_input(base + t, t == 1 ? anchor : lookup_proposed[t - 2]), "lookup-bypass target publication invalidated entropy");
         if (mtp_lookup && mtp_lookup_valid && decision.accepted > 0) {
             mtp_lookup->append(mtp_lookup->epoch(), base + 1, std::span(lookup_proposed).first(decision.accepted));
         }
@@ -345,24 +357,27 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
         const bool want_d3_pre = measured_controller ? measured_after.rows >= 4 : want_d2_pre && mtp_depth == 3 && compute_remaining >= 4 &&
             width_gate.max_mtp_depth >= 3 && stage_a_d3;
         const uint32_t greedy_chain_depth = (mtp_fast_round && mtp->can_greedy_chain() && want_d2_pre &&
-            token_table.type == 8 && (draft_policy.temperature == 0.0 || draft_policy.top_k == 1))
+            token_table.type == 8 &&
+            (draft_policy.temperature == 0.0 || (draft_policy.top_k == 1 && (!utf8_mask.enabled() || utf8_after_anchor == 0u))))
             ? (want_d3_pre ? 3u : 2u) : 0u;
         const float sampled_inv_temp = (draft_policy.temperature > 0.0 && std::isfinite(draft_policy.temperature))
             ? float(1.0 / draft_policy.temperature) : 0.0f;
         const uint32_t sampled_chain_depth = (!greedy_chain_depth && mtp_fast_round && mtp->can_greedy_chain() &&
             want_d2_pre && token_table.type == 8 &&
+            (!utf8_mask.enabled() || utf8_after_anchor == 0u) &&
             std::isfinite(sampled_inv_temp) && sampled_inv_temp > 0.0f &&
             draft_policy.top_k != 1 && draft_policy.top_k <= maximum_sampling_vocabulary &&
             std::isfinite(draft_policy.top_p) && draft_policy.top_p > 0.0 && draft_policy.top_p <= 1.0 &&
             std::isfinite(draft_policy.min_p) && draft_policy.min_p >= 0.0 && draft_policy.min_p <= 1.0)
             ? (want_d3_pre ? 3u : 2u) : 0u;
+        const Utf8MaskView utf8_view_d1{&utf8_mask, utf8_after_anchor};
         if (greedy_chain_depth >= 2) {
             const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
             greedy_chain.emplace(hc_gpu.owner
                 ? mtp->advance_fast_greedy_chain(hc_gpu, std::span(mtp_candidate_rows).first(channels), base, greedy_chain_depth)
                 : mtp->advance_fast_greedy_chain_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base, greedy_chain_depth));
             head1_gpu = greedy_chain->batch.gpu_ms;
-            first_opt.emplace(draw_mtp_depth1_topk(greedy_chain->topks[0], draft_policy, random, shape.vocabulary));
+            first_opt.emplace(draw_mtp_depth1_topk(greedy_chain->topks[0], draft_policy, random, shape.vocabulary, utf8_view_d1));
         } else if (sampled_chain_depth >= 2) {
             auto ticket_rng = random;
             const std::array<uint64_t, 3> pre_tickets{
@@ -382,16 +397,18 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 ? mtp->advance_fast(hc_gpu, std::span(mtp_candidate_rows).first(channels), base)
                 : mtp->advance_fast_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base);
             head1_gpu = head1.batch.gpu_ms;
-            first_opt.emplace(draw_mtp_depth1_topk(head1.topk, draft_policy, random, shape.vocabulary));
+            first_opt.emplace(draw_mtp_depth1_topk(head1.topk, draft_policy, random, shape.vocabulary, utf8_view_d1));
         } else {
             const auto residual_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
             const auto head1 = residual_gpu.owner
                 ? mtp->advance(residual_gpu, std::span(mtp_candidate_rows).first(channels), base)
                 : mtp->advance(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base);
             head1_gpu = head1.batch.gpu_ms;
-            first_opt.emplace(draw_mtp_depth1(head1.logits, draft_policy, random, shape.vocabulary));
+            first_opt.emplace(draw_mtp_depth1(head1.logits, draft_policy, random, shape.vocabulary, utf8_view_d1));
         }
         const auto& first = *first_opt;
+        const uint8_t utf8_after_first = utf8_mask.advance_committed(utf8_after_anchor, first.token);
+        const Utf8MaskView utf8_view_d2{&utf8_mask, utf8_after_first};
         if (ple_async) ple_hist = ple_guard.finish();
 
         const bool first_stop = std::find(job.stops.begin(), job.stops.end(), first.token) != job.stops.end();
@@ -403,7 +420,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
 
         if (allow_depth2) {
             if (greedy_chain) {
-                second = draw_mtp_depth1_topk(greedy_chain->topks[1], draft_policy, first.random_after, shape.vocabulary);
+                second = draw_mtp_depth1_topk(greedy_chain->topks[1], draft_policy, first.random_after, shape.vocabulary, utf8_view_d2);
             } else if (sampled_chain) {
                 second = draw_sampled_chain_law(sampled_chain->laws[1], first.random_after);
             } else {
@@ -416,19 +433,21 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 if (mtp_fast_round) {
                     const auto head2 = mtp->advance_fast_chain(std::span(mtp_candidate_rows).subspan(channels, channels), base + 1);
                     head2_gpu = head2.batch.gpu_ms;
-                    second = draw_mtp_depth1_topk(head2.topk, draft_policy, first.random_after, shape.vocabulary);
+                    second = draw_mtp_depth1_topk(head2.topk, draft_policy, first.random_after, shape.vocabulary, utf8_view_d2);
                 } else {
                     const auto head2 = mtp->advance(mtp->hidden_gpu(), std::span(mtp_candidate_rows).subspan(channels, channels), base + 1);
                     head2_gpu = head2.batch.gpu_ms;
-                    second = draw_mtp_depth1(head2.logits, draft_policy, first.random_after, shape.vocabulary);
+                    second = draw_mtp_depth1(head2.logits, draft_policy, first.random_after, shape.vocabulary, utf8_view_d2);
                 }
                 if (ple_async) ple_hist = ple_guard.finish();
             }
+            const uint8_t utf8_after_second = utf8_mask.advance_committed(utf8_after_first, second->token);
+            const Utf8MaskView utf8_view_d3{&utf8_mask, utf8_after_second};
             const bool second_stop = std::find(job.stops.begin(), job.stops.end(), second->token) != job.stops.end();
             const bool allow_depth3 = want_d3_pre && !second_stop;
             if (allow_depth3) {
                 if (greedy_chain) {
-                    third = draw_mtp_depth1_topk(greedy_chain->topks[2], draft_policy, second->random_after, shape.vocabulary);
+                    third = draw_mtp_depth1_topk(greedy_chain->topks[2], draft_policy, second->random_after, shape.vocabulary, utf8_view_d3);
                 } else if (sampled_chain) {
                     third = draw_sampled_chain_law(sampled_chain->laws[2], second->random_after);
                 } else {
@@ -441,11 +460,11 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                     if (mtp_fast_round) {
                         const auto head3 = mtp->advance_fast_chain(std::span(mtp_candidate_rows).subspan(2 * channels, channels), base + 2);
                         head3_gpu = head3.batch.gpu_ms;
-                        third = draw_mtp_depth1_topk(head3.topk, draft_policy, second->random_after, shape.vocabulary);
+                        third = draw_mtp_depth1_topk(head3.topk, draft_policy, second->random_after, shape.vocabulary, utf8_view_d3);
                     } else {
                         const auto head3 = mtp->advance(mtp->hidden_gpu(), std::span(mtp_candidate_rows).subspan(2 * channels, channels), base + 2);
                         head3_gpu = head3.batch.gpu_ms;
-                        third = draw_mtp_depth1(head3.logits, draft_policy, second->random_after, shape.vocabulary);
+                        third = draw_mtp_depth1(head3.logits, draft_policy, second->random_after, shape.vocabulary, utf8_view_d3);
                     }
                     if (ple_async) ple_hist = ple_guard.finish();
                 }
@@ -480,7 +499,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                     }
                     cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(4 * channels));
                 }
-                selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, &*third, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
+                selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, &*third, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width, &utf8_mask, utf8_after_anchor});
                 const auto verified = stack.verify_sampled_depth3(candidates,
                     std::span(mtp_candidate_rows).first(4 * channels),
                     std::span(mtp_candidate_memory).first(4 * channels),
@@ -495,7 +514,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 mtp_spare->batch.gpu_ms += verified.recovery.gpu_ms; mtp_spare->batch.wall_ms += verified.recovery.wall_ms;
                 retained.exchange(mtp_spare, stack.position(), {});
                 for (uint32_t t = 1; t <= verified.committed; ++t)
-                    require(sampler.committed_input(base + t), "depth-three target publication invalidated entropy");
+                    require(sampler.committed_input(base + t, candidates[t - 1]), "depth-three target publication invalidated entropy");
                 if (mtp_lookup && mtp_lookup_valid && decision.accepted > 0) {
                     mtp_lookup->append(mtp_lookup->epoch(), base + 1, std::span(candidates).subspan(1, decision.accepted));
                 }
@@ -584,7 +603,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                         cache.gather(staged[t].rows, std::span(mtp_candidate_memory).subspan(uint64_t(t) * channels, channels));
                     }
                 }
-                selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
+                selector_storage.emplace(TargetMtpSelection2{base, anchor, first, &*second, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width, &utf8_mask, utf8_after_anchor});
                 const auto verified = stack.verify_sampled_depth2(candidates,
                     std::span(mtp_candidate_rows).first(3 * channels),
                     std::span(mtp_candidate_memory).first(3 * channels),
@@ -599,7 +618,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 mtp_spare->batch.gpu_ms += verified.recovery.gpu_ms; mtp_spare->batch.wall_ms += verified.recovery.wall_ms;
                 retained.exchange(mtp_spare, stack.position(), {});
                 for (uint32_t t = 1; t <= verified.committed; ++t)
-                    require(sampler.committed_input(base + t), "depth-two target publication invalidated entropy");
+                    require(sampler.committed_input(base + t, candidates[t - 1]), "depth-two target publication invalidated entropy");
                 if (mtp_lookup && mtp_lookup_valid && decision.accepted > 0) {
                     mtp_lookup->append(mtp_lookup->epoch(), base + 1, std::span(candidates).subspan(1, decision.accepted));
                 }
@@ -680,7 +699,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
                 }
                 cache.gather(batch_ple_rows, std::span(mtp_candidate_memory).first(2 * channels));
             }
-            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, nullptr, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width});
+            selector_storage.emplace(TargetMtpSelection2{base, anchor, first, nullptr, nullptr, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width, &utf8_mask, utf8_after_anchor});
             const auto verified = stack.verify_sampled2(std::span(candidates),
                 std::span(mtp_candidate_rows).first(2 * channels),
                 std::span(mtp_candidate_memory).first(2 * channels),
@@ -695,7 +714,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
             mtp_spare->batch.gpu_ms += verified.recovery.gpu_ms; mtp_spare->batch.wall_ms += verified.recovery.wall_ms;
             retained.exchange(mtp_spare, stack.position(), {});
             for (uint32_t t = 1; t <= verified.committed; ++t)
-                require(sampler.committed_input(base + t), "depth-one target publication invalidated entropy");
+                require(sampler.committed_input(base + t, candidates[t - 1]), "depth-one target publication invalidated entropy");
             if (mtp_lookup && mtp_lookup_valid && decision.accepted > 0) {
                 mtp_lookup->append(mtp_lookup->epoch(), base + 1, std::span(candidates).subspan(1, decision.accepted));
             }
