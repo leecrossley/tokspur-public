@@ -1,10 +1,12 @@
 #pragma once
 
 #include "tokspur/cpu_features.hpp"
+#include "tokspur/utf8_mask.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <random>
 #include <span>
 #include <utility>
@@ -89,24 +91,37 @@ private:
     mutable std::vector<double> probabilities_; // Dense target mass, materialised lazily when built from GPU top-k or fast top-k.
     std::vector<uint32_t> support_; // Descending logits, lowest-ID tie break.
     std::vector<double> support_probabilities_; // Masses aligned 1:1 with support_.
-    friend SamplingDistribution sampling_distribution(std::span<const float>, SamplingPolicy);
-    friend SamplingDistribution sampling_distribution_after_scan(std::span<const float>, SamplingPolicy, SamplingRowScan&);
-    friend SamplingDistribution sampling_distribution(std::span<const double>, SamplingPolicy);
-    friend SamplingDistribution sampling_distribution_from_topk(const GpuLogitTopKRow&, SamplingPolicy);
+    friend SamplingDistribution sampling_distribution(std::span<const float>, SamplingPolicy, Utf8MaskView);
+    friend SamplingDistribution sampling_distribution_after_scan(std::span<const float>, SamplingPolicy, SamplingRowScan&, Utf8MaskView);
+    friend SamplingDistribution sampling_distribution(std::span<const double>, SamplingPolicy, Utf8MaskView);
+    friend std::optional<SamplingDistribution> try_sampling_distribution_from_topk(const GpuLogitTopKRow&, SamplingPolicy, Utf8MaskView);
+    friend SamplingDistribution sampling_distribution_from_topk(const GpuLogitTopKRow&, SamplingPolicy, Utf8MaskView);
+    friend SamplingDistribution sampling_distribution_from_topk_shortlist(const GpuLogitTopKRow&, SamplingPolicy, Utf8MaskView);
 };
 
 [[nodiscard]] SamplingDistribution sampling_distribution(std::span<const float> logits,
-                                                        SamplingPolicy policy = {});
+                                                        SamplingPolicy policy = {},
+                                                        Utf8MaskView mask = {});
 [[nodiscard]] SamplingDistribution sampling_distribution(std::span<const double> logits,
-                                                        SamplingPolicy policy = {});
+                                                        SamplingPolicy policy = {},
+                                                        Utf8MaskView mask = {});
 [[nodiscard]] bool sampling_topk_eligible(SamplingPolicy policy,
                                           size_t vocabulary = maximum_sampling_vocabulary) noexcept;
 [[nodiscard]] GpuLogitTopKRow cpu_logit_topk_row(std::span<const float> logits);
 [[nodiscard]] GpuLogitTopKRow cpu_logit_topk_row_with_backend(
     std::span<const float> logits,
     CpuSimdBackend backend);
+[[nodiscard]] std::optional<SamplingDistribution> try_sampling_distribution_from_topk(
+    const GpuLogitTopKRow& row,
+    SamplingPolicy policy = {},
+    Utf8MaskView mask = {});
 [[nodiscard]] SamplingDistribution sampling_distribution_from_topk(const GpuLogitTopKRow& row,
-                                                                   SamplingPolicy policy = {});
+                                                                   SamplingPolicy policy = {},
+                                                                   Utf8MaskView mask = {});
+[[nodiscard]] SamplingDistribution sampling_distribution_from_topk_shortlist(
+    const GpuLogitTopKRow& row,
+    SamplingPolicy policy = {},
+    Utf8MaskView mask = {});
 
 // Caller-owned entropy, deliberately separate from reusable model/cache state.
 // This uses the C++ standard's specified mt19937_64 engine, seeded with exactly

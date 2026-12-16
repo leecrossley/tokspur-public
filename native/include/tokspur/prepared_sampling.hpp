@@ -44,5 +44,5 @@ private:
     uint32_t maximum_ = 0;
     bool subnormal_ = false;
 };
-SamplingDistribution sampling_distribution_after_scan(std::span<const float> row, SamplingPolicy policy, SamplingRowScan& scan);
+SamplingDistribution sampling_distribution_after_scan(std::span<const float> row, SamplingPolicy policy, SamplingRowScan& scan, Utf8MaskView mask = {});
 } // namespace tokspur

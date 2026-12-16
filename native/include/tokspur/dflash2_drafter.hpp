@@ -50,12 +50,14 @@ struct DFlash2SelectorProposals {
 };
 [[nodiscard]] DFlash2SelectorProposals dflash2_selector_proposals(std::span<const std::byte> selector_out, uint32_t count,
     uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
-    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock);
+    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock,
+    Utf8MaskView mask_after_anchor = {});
 
 // Compute deterministic, RNG-free expected controller confidences across evaluated positions by propagating exact SampledSparseLaw predecessor masses.
 [[nodiscard]] std::array<float, 15> dflash2_selector_pre_draw_confidences(std::span<const std::byte> selector_out, uint32_t count,
     uint32_t vocabulary, uint32_t anchor_id, const SamplingPolicy& policy,
-    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock);
+    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock,
+    Utf8MaskView mask_after_anchor = {});
 
 // Adapted from incoai/splash 1.4.0 runtime/model/VerifyBudget.hpp (Apache-2.0).
 class DFlash2VerifyBudget {
@@ -178,7 +180,8 @@ struct DFlash2AdaptiveSelectorProposals {
     uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
     const DFlash2VerifyBudget& verify_budget, const DFlash2VerifyRowSelectionOptions& selection_options,
     const DFlash2MeasuredBudget& measured_budget = {},
-    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock);
+    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock,
+    Utf8MaskView mask_after_anchor = {});
 
 // The caller owns the fixed scratch allocation. Pending rows never borrow the target's reusable tap storage.
 class DFlash2ContextStage {
@@ -251,12 +254,14 @@ public:
     DFlash2DraftResult draft_block(uint32_t k, uint32_t base_position, uint32_t anchor_id,
                                    std::span<const float> anchor_row, SamplingPolicy policy,
                                    const SamplingRng& after_anchor, bool adaptive_budget = true,
-                                   uint32_t max_verify_rows = 8u);
+                                   uint32_t max_verify_rows = 8u,
+                                   Utf8MaskView mask_after_anchor = {});
 
     DFlash2DraftResult draft_block8(uint32_t k, uint32_t base_position, uint32_t anchor_id,
                                     std::span<const float> anchor_row, SamplingPolicy policy,
                                     const SamplingRng& after_anchor, bool adaptive_budget = true,
-                                    uint32_t max_verify_rows = 8u);
+                                    uint32_t max_verify_rows = 8u,
+                                    Utf8MaskView mask_after_anchor = {});
 
     void observe_verify_round(std::span<const float, DFlash2VerifyBudget::kPositions> confidences,
                               uint32_t verify_rows, uint32_t accepted, double milliseconds,

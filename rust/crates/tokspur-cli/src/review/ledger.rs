@@ -675,6 +675,14 @@ pub(super) fn render_ledger_json(
             if !(1..=400).contains(&trimmed_chars) {
                 return Err(format!("finding {key} must contain 1–400 characters"));
             }
+            if reopen_consent.is_none() {
+                check_residual_control_markers(
+                    &format!("finding {key}"),
+                    text,
+                    current_clause_text,
+                    &cited_quotes,
+                )?;
+            }
             let sources: Vec<_> = cited_spans
                 .iter()
                 .flat_map(|sp| [sp.label.as_str(), sp.quote.as_str()])
@@ -831,6 +839,43 @@ pub(super) fn render_ledger_json(
         citations,
         body: lines.join("\n"),
     })
+}
+
+pub const RESIDUAL_CONTROL_MARKERS: &[&str] = &[
+    "<tool_call>",
+    "</tool_call>",
+    "<final_answer>",
+    "</final_answer>",
+    "<think>",
+    "</think>",
+    "<function=",
+    "</function>",
+    "<parameter=",
+    "</parameter>",
+    "<tool_response>",
+    "</tool_response>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+];
+
+pub fn check_residual_control_markers(
+    field_label: &str,
+    text: &str,
+    clause_text: &str,
+    cited_quotes: &[&str],
+) -> Result<(), String> {
+    for &marker in RESIDUAL_CONTROL_MARKERS {
+        if text.contains(marker)
+            && !clause_text.contains(marker)
+            && !cited_quotes.iter().any(|q| q.contains(marker))
+        {
+            return Err(format!(
+                "{field_label} contains residual control tag '{marker}'; remove model wrapper or control markup"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn exact_keys(fields: &[(Vec<u8>, Json)], expected: &[&str]) -> bool {

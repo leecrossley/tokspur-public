@@ -16,7 +16,7 @@ if (dflash2 && mtp_depth == 7) {
 #endif
     auto random = sampler.random();
     const auto& current = retained.get(base);
-    auto anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy), random);
+    auto anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy, sampler.utf8_mask_view()), random);
     if (plain_start && generated.empty()) {
         ++agent_plain_starts;
         require(!pending && current.logits.size()==shape.vocabulary, "plain start requires target logits");
@@ -27,6 +27,7 @@ if (dflash2 && mtp_depth == 7) {
             ++agent_start_reselections;
         }
     }
+    const uint8_t utf8_after_anchor = utf8_mask.advance_committed(sampler.utf8_state(), anchor);
     const auto anchor_score = pending ? pending->source_logit : current.logits[anchor];
     const bool anchor_stop = std::find(job.stops.begin(), job.stops.end(), anchor) != job.stops.end();
     const auto* carried_metrics = pending ? mtp_anchor.peek_metrics(base) : nullptr;
@@ -109,9 +110,15 @@ if (dflash2 && mtp_depth == 7) {
             if (prop.outcome == LookupOutcome::proposed && prop.count >= 1) {
                 const uint32_t limit = std::min({prop.count, lookup_max_k, max_lkp_w});
                 uint32_t usable = 0;
+                uint8_t lkp_utf8 = utf8_after_anchor;
                 for (uint32_t t = 0; t < limit; ++t) {
+                    if (sampler.options().policy.temperature > 0 && utf8_mask.enabled() &&
+                        !utf8_mask.allows(lkp_utf8, prop.tokens[t])) {
+                        break;
+                    }
                     lookup_proposed[t] = prop.tokens[t];
                     usable = t + 1;
+                    lkp_utf8 = utf8_mask.advance_committed(lkp_utf8, prop.tokens[t]);
                     if (std::find(job.stops.begin(), job.stops.end(), prop.tokens[t]) != job.stops.end()) {
                         break;
                     }
@@ -162,7 +169,8 @@ if (dflash2 && mtp_depth == 7) {
         measured_observer.drafted_rows = max_k + 1;
         const uint32_t cap_verify_rows = apply_anchor_gate ? width_gate.max_dflash2_verify_rows : (1u + max_k);
         draft = dflash2->draft_block(max_k, base, anchor, std::span(mtp_candidate_rows).first(channels),
-            sampler.options().policy, random, dflash2->adaptive_budget(), cap_verify_rows);
+            sampler.options().policy, random, dflash2->adaptive_budget(), cap_verify_rows,
+            {&utf8_mask, utf8_after_anchor});
         if (measured_controller) {
             measured_observer.probabilities = dflash_measured_probabilities(
                 *dflash2, std::span<const float, 7>(draft.confidences.data(), 7));
@@ -254,7 +262,7 @@ if (dflash2 && mtp_depth == 7) {
                      std::span(mtp_candidate_memory).first(uint64_t(1 + k) * channels));
     }
 
-    TargetDFlash2Selection selector{base, anchor, draft, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width};
+    TargetDFlash2Selection selector{base, anchor, draft, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width, &utf8_mask, utf8_after_anchor};
     const auto verified = dflash2_verify16
         ? stack.verify_sampled16(cand_span,
             std::span(mtp_candidate_rows).first(uint64_t(1 + k) * channels),
@@ -280,7 +288,7 @@ if (dflash2 && mtp_depth == 7) {
     mtp_spare->batch.wall_ms += verified.recovery.wall_ms;
     retained.exchange(mtp_spare, stack.position(), {});
     for (uint32_t t = 1; t <= verified.committed; ++t) {
-        require(sampler.committed_input(base + t), "DFlash2 target publication invalidated entropy");
+        require(sampler.committed_input(base + t, cand_span[t - 1]), "DFlash2 target publication invalidated entropy");
     }
 
     const auto cap = stack.last_dflash_capture();

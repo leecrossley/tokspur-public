@@ -99,6 +99,8 @@ struct StackSampledVerificationRows {
 #endif
     std::span<const float> final_hc_rows{};
     GpuView final_hc_gpu_rows{};
+    std::span<const float> (*read_logit_row)(void* context, uint32_t row_index) = nullptr;
+    void* read_logit_row_context = nullptr;
 };
 struct StackSampledVerificationSelector {
     uint32_t (*choose)(void*, const StackSampledVerificationRows&) = nullptr;

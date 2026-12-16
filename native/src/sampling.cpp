@@ -477,7 +477,7 @@ struct BuiltDistribution {
 };
 
 #ifdef TOKSPUR_FAST_CPU_SAMPLING
-[[maybe_unused]] BuiltDistribution build_float_fast(std::span<const float> logits, const SamplingPolicy& policy) {
+[[maybe_unused]] BuiltDistribution build_float_fast(std::span<const float> logits, const SamplingPolicy& policy, Utf8MaskView mask = {}) {
     validate_policy(policy);
     if (logits.empty() || logits.size() > maximum_sampling_vocabulary)
         throw FormatError("sampling vocabulary limit");
@@ -528,11 +528,12 @@ struct BuiltDistribution {
         return BuiltDistribution{logits.size(), {}, {maximum}, {1.0}};
     }
 
-    const size_t retained = std::min(size_t(policy.top_k), logits.size());
+    const bool masked = mask.active();
+    size_t retained = std::min(size_t(policy.top_k), logits.size());
     std::array<uint32_t, 64> selected;
     bool selected_ready = false;
 #if defined(__aarch64__) && defined(__APPLE__)
-    if (cpu_has_sme2()) {
+    if (!masked && cpu_has_sme2()) {
         const int rc = sme2_bounded_topk_select_f32(logits.data(), logits.size(), retained, selected.data());
         if (rc == -1) throw FormatError("nonfinite sampling logit");
         if (rc == -2) throw FormatError("subnormal sampling logit");
@@ -545,48 +546,106 @@ struct BuiltDistribution {
             const auto lb = canon_f32(logits[b]);
             return la > lb || (la == lb && a < b);
         };
-        for (size_t i = 0; i < retained; ++i) {
-            check_scalar_logit_f32(logits[i]);
-            selected[i] = uint32_t(i);
-        }
-        const auto end = selected.begin() + ptrdiff_t(retained);
-        std::make_heap(selected.begin(), end, rank);
-        float threshold = canon_f32(logits[selected.front()]);
-
-        size_t base = retained;
-        for (; base + 64 <= logits.size(); base += 64) {
-            const float* ptr = logits.data() + base;
-            uint32_t bad_flag = 0;
-            float block_max = -std::numeric_limits<float>::infinity();
-#if defined(__aarch64__)
-            scan_block64_neon(ptr, bad_flag, block_max);
-#else
-            scan_block64_scalar(ptr, bad_flag, block_max);
-#endif
-            if (bad_flag) [[unlikely]] {
-                for (size_t j = 0; j < 64; ++j) check_scalar_logit_f32(ptr[j]);
+        if (!masked) {
+            for (size_t i = 0; i < retained; ++i) {
+                check_scalar_logit_f32(logits[i]);
+                selected[i] = uint32_t(i);
             }
-            if (canon_f32(block_max) > threshold) {
-                for (size_t j = 0; j < 64; ++j) {
-                    if (canon_f32(ptr[j]) > threshold) {
+            const auto end = selected.begin() + ptrdiff_t(retained);
+            std::make_heap(selected.begin(), end, rank);
+            float threshold = canon_f32(logits[selected.front()]);
+
+            size_t base = retained;
+            for (; base + 64 <= logits.size(); base += 64) {
+                const float* ptr = logits.data() + base;
+                uint32_t bad_flag = 0;
+                float block_max = -std::numeric_limits<float>::infinity();
+#if defined(__aarch64__)
+                scan_block64_neon(ptr, bad_flag, block_max);
+#else
+                scan_block64_scalar(ptr, bad_flag, block_max);
+#endif
+                if (bad_flag) [[unlikely]] {
+                    for (size_t j = 0; j < 64; ++j) check_scalar_logit_f32(ptr[j]);
+                }
+                if (canon_f32(block_max) > threshold) {
+                    for (size_t j = 0; j < 64; ++j) {
+                        if (canon_f32(ptr[j]) > threshold) {
+                            std::pop_heap(selected.begin(), end, rank);
+                            *(end - 1) = uint32_t(base + j);
+                            std::push_heap(selected.begin(), end, rank);
+                            threshold = canon_f32(logits[selected.front()]);
+                        }
+                    }
+                }
+            }
+            for (size_t id = base; id < logits.size(); ++id) {
+                check_scalar_logit_f32(logits[id]);
+                if (canon_f32(logits[id]) > threshold) {
+                    std::pop_heap(selected.begin(), end, rank);
+                    *(end - 1) = uint32_t(id);
+                    std::push_heap(selected.begin(), end, rank);
+                    threshold = canon_f32(logits[selected.front()]);
+                }
+            }
+            std::sort_heap(selected.begin(), end, rank);
+        } else {
+            size_t valid_count = 0;
+            size_t idx = 0;
+            for (; idx < logits.size() && valid_count < retained; ++idx) {
+                check_scalar_logit_f32(logits[idx]);
+                if (mask.allows(uint32_t(idx))) {
+                    selected[valid_count++] = uint32_t(idx);
+                }
+            }
+            if (valid_count < retained) {
+                if (valid_count == 0) {
+                    return build_float_fast(logits, policy, {});
+                }
+                retained = valid_count;
+                std::sort(selected.begin(), selected.begin() + ptrdiff_t(retained), rank);
+            } else {
+                const auto end = selected.begin() + ptrdiff_t(retained);
+                std::make_heap(selected.begin(), end, rank);
+                float threshold = canon_f32(logits[selected.front()]);
+
+                size_t base = idx;
+                for (; base + 64 <= logits.size(); base += 64) {
+                    const float* ptr = logits.data() + base;
+                    uint32_t bad_flag = 0;
+                    float block_max = -std::numeric_limits<float>::infinity();
+#if defined(__aarch64__)
+                    scan_block64_neon(ptr, bad_flag, block_max);
+#else
+                    scan_block64_scalar(ptr, bad_flag, block_max);
+#endif
+                    if (bad_flag) [[unlikely]] {
+                        for (size_t j = 0; j < 64; ++j) check_scalar_logit_f32(ptr[j]);
+                    }
+                    if (canon_f32(block_max) > threshold) {
+                        for (size_t j = 0; j < 64; ++j) {
+                            const uint32_t cand_id = uint32_t(base + j);
+                            if (canon_f32(ptr[j]) > threshold && mask.allows(cand_id)) {
+                                std::pop_heap(selected.begin(), end, rank);
+                                *(end - 1) = cand_id;
+                                std::push_heap(selected.begin(), end, rank);
+                                threshold = canon_f32(logits[selected.front()]);
+                            }
+                        }
+                    }
+                }
+                for (size_t id = base; id < logits.size(); ++id) {
+                    check_scalar_logit_f32(logits[id]);
+                    if (canon_f32(logits[id]) > threshold && mask.allows(uint32_t(id))) {
                         std::pop_heap(selected.begin(), end, rank);
-                        *(end - 1) = uint32_t(base + j);
+                        *(end - 1) = uint32_t(id);
                         std::push_heap(selected.begin(), end, rank);
                         threshold = canon_f32(logits[selected.front()]);
                     }
                 }
+                std::sort_heap(selected.begin(), end, rank);
             }
         }
-        for (size_t id = base; id < logits.size(); ++id) {
-            check_scalar_logit_f32(logits[id]);
-            if (canon_f32(logits[id]) > threshold) {
-                std::pop_heap(selected.begin(), end, rank);
-                *(end - 1) = uint32_t(id);
-                std::push_heap(selected.begin(), end, rank);
-                threshold = canon_f32(logits[selected.front()]);
-            }
-        }
-        std::sort_heap(selected.begin(), end, rank);
     }
 
     const uint32_t maximum = selected[0];
@@ -647,21 +706,30 @@ float canonical_logit(uint32_t key) noexcept {
     return std::bit_cast<float>((key & 0x80000000u) ? key : key ^ 0x7fffffffu);
 }
 
-// Every token as (key << 32 | id), in the ranking comparator's order: descending
+struct RankedLogits {
+    std::unique_ptr<uint64_t[]> entries;
+    size_t count = 0;
+};
+
+// Every valid token as (key << 32 | id), in the ranking comparator's order: descending
 // canonical logit, then ascending token ID. That order is total, so any correct
 // sort yields it; the stable radix passes start from ascending IDs and
 // therefore keep the lowest-ID-first tie break. Callers validate the logits.
-std::unique_ptr<uint64_t[]> rank_all(std::span<const float> logits) {
-    const size_t count = logits.size();
-    auto ranked = std::make_unique_for_overwrite<uint64_t[]>(count);
-    auto scratch = std::make_unique_for_overwrite<uint64_t[]>(count);
+RankedLogits rank_all(std::span<const float> logits, Utf8MaskView mask = {}) {
+    const size_t n = logits.size();
+    auto ranked = std::make_unique_for_overwrite<uint64_t[]>(n);
     constexpr std::array<uint32_t, 3> shifts{0, 11, 22};
     std::array<std::array<uint32_t, 2048>, 3> offsets{};
-    for (size_t id = 0; id < count; ++id) {
+    size_t count = 0;
+    const bool masked = mask.active();
+    for (size_t id = 0; id < n; ++id) {
+        if (masked && !mask.allows(uint32_t(id))) continue;
         const uint32_t key = descending_key(logits[id]);
-        ranked[id] = uint64_t(key) << 32 | id;
+        ranked[count++] = uint64_t(key) << 32 | id;
         for (size_t pass = 0; pass < shifts.size(); ++pass) ++offsets[pass][(key >> shifts[pass]) & 2047u];
     }
+    if (count <= 1) return {std::move(ranked), count};
+    auto scratch = std::make_unique_for_overwrite<uint64_t[]>(count);
     for (size_t pass = 0; pass < shifts.size(); ++pass) {
         auto& bucket = offsets[pass];
         const uint32_t shift = 32 + shifts[pass];
@@ -672,11 +740,11 @@ std::unique_ptr<uint64_t[]> rank_all(std::span<const float> logits) {
         for (size_t i = 0; i < count; ++i) scratch[bucket[(ranked[i] >> shift) & 2047u]++] = ranked[i];
         ranked.swap(scratch);
     }
-    return ranked;
+    return {std::move(ranked), count};
 }
 
 template <typename T>
-BuiltDistribution build(std::span<const T> logits, const SamplingPolicy& policy, SamplingRowScan* scan = nullptr) {
+BuiltDistribution build(std::span<const T> logits, const SamplingPolicy& policy, SamplingRowScan* scan = nullptr, Utf8MaskView mask = {}) {
     validate_policy(policy);
     if (logits.empty() || logits.size() > maximum_sampling_vocabulary)
         throw FormatError("sampling vocabulary limit");
@@ -708,17 +776,23 @@ BuiltDistribution build(std::span<const T> logits, const SamplingPolicy& policy,
         const auto lb = canon(logits[b]);
         return la > lb || (la == lb && a < b);
     };
-    const size_t retained = policy.top_k ? std::min(size_t(policy.top_k), logits.size()) : logits.size();
+    bool masked = mask.active();
+    const size_t unmasked_retained = policy.top_k ? std::min(size_t(policy.top_k), logits.size()) : logits.size();
     if constexpr (std::is_same_v<T, float>) {
-        if (retained > 64) {
+        if (unmasked_retained > 64) {
             // An absent or wide top-k ranks the whole vocabulary, which is what a request without top_k asks for on every row. Rank it by radix and keep the weights beside the order; each weight, sum and quotient is the one the comparison sort below would produce, taken in the same order.
-            const auto ranked = rank_all(logits);
-            const double best = double(canonical_logit(uint32_t(ranked[0] >> 32)));
+            auto ranked = rank_all(logits, mask);
+            if (masked && ranked.count == 0) {
+                masked = false;
+                ranked = rank_all(logits);
+            }
+            const size_t retained = policy.top_k ? std::min(size_t(policy.top_k), ranked.count) : ranked.count;
+            const double best = double(canonical_logit(uint32_t(ranked.entries[0] >> 32)));
             const auto weights = std::make_unique_for_overwrite<double[]>(retained);
             Sum sum;
             size_t positive = 0;
             for (; positive < retained; ++positive) {
-                const double weight = relative_weight(double(canonical_logit(uint32_t(ranked[positive] >> 32))), best, policy.temperature);
+                const double weight = relative_weight(double(canonical_logit(uint32_t(ranked.entries[positive] >> 32))), best, policy.temperature);
                 if (weight == 0 || weight < policy.min_p) break;
                 weights[positive] = weight;
                 sum.add(weight);
@@ -743,7 +817,7 @@ BuiltDistribution build(std::span<const T> logits, const SamplingPolicy& policy,
             for (size_t i = 0; i < positive; ++i) {
                 const double probability = weights[i] / denominator;
                 if (!(probability > 0)) continue;
-                const uint32_t id = uint32_t(ranked[i]);
+                const uint32_t id = uint32_t(ranked.entries[i]);
                 out.probabilities[id] = probability;
                 out.support.push_back(id);
                 out.support_probabilities.push_back(probability);
@@ -752,13 +826,13 @@ BuiltDistribution build(std::span<const T> logits, const SamplingPolicy& policy,
         }
     }
 #ifdef TOKSPUR_PRIVATE_BOUNDED_TOPK
-    if (policy.top_k && policy.top_k <= 64) {
+    if (!masked && policy.top_k && policy.top_k <= 64) {
         // The same heap selection as partial_sort, without materialising a vocabulary-sized index vector. Validation and all mass arithmetic remain unchanged. The worst retained token is the heap root.
         std::array<uint32_t, 64> selected;
-        std::iota(selected.begin(), selected.begin() + ptrdiff_t(retained), 0);
-        const auto end = selected.begin() + ptrdiff_t(retained);
+        std::iota(selected.begin(), selected.begin() + ptrdiff_t(unmasked_retained), 0);
+        const auto end = selected.begin() + ptrdiff_t(unmasked_retained);
         std::make_heap(selected.begin(), end, rank);
-        for (size_t id = retained; id < logits.size(); ++id) {
+        for (size_t id = unmasked_retained; id < logits.size(); ++id) {
             if (!rank(uint32_t(id), selected.front())) continue;
             std::pop_heap(selected.begin(), end, rank);
             *(end - 1) = uint32_t(id);
@@ -769,8 +843,20 @@ BuiltDistribution build(std::span<const T> logits, const SamplingPolicy& policy,
     } else
 #endif
     {
-        out.support.resize(logits.size());
-        std::iota(out.support.begin(), out.support.end(), 0);
+        if (masked) {
+            out.support.reserve(logits.size());
+            for (size_t id = 0; id < logits.size(); ++id) {
+                if (mask.allows(uint32_t(id))) out.support.push_back(uint32_t(id));
+            }
+            if (out.support.empty()) {
+                masked = false;
+            }
+        }
+        if (!masked) {
+            out.support.resize(logits.size());
+            std::iota(out.support.begin(), out.support.end(), 0);
+        }
+        const size_t retained = policy.top_k ? std::min(size_t(policy.top_k), out.support.size()) : out.support.size();
         // The comparator totally orders distinct token IDs. When every token is
         // retained (no top_k, the OpenAI default), introsort gives the identical
         // order without a full heap sort, so every mode takes it. Leave mass
@@ -780,6 +866,7 @@ BuiltDistribution build(std::span<const T> logits, const SamplingPolicy& policy,
         else
             std::partial_sort(out.support.begin(), out.support.begin() + ptrdiff_t(retained), out.support.end(), rank);
         out.support.resize(retained);
+        if (masked) maximum = out.support[0];
     }
 
     Sum sum;
@@ -871,35 +958,35 @@ namespace { thread_local bool use_prepared_sampling = false; }
 void configure_prepared_sampling(bool enabled) noexcept { use_prepared_sampling = enabled; }
 bool prepared_sampling() noexcept { return use_prepared_sampling; }
 
-SamplingDistribution sampling_distribution_after_scan(std::span<const float> logits, SamplingPolicy policy, SamplingRowScan& scan) {
+SamplingDistribution sampling_distribution_after_scan(std::span<const float> logits, SamplingPolicy policy, SamplingRowScan& scan, Utf8MaskView mask) {
     TOKSPUR_CARRIER_PHASE(sampling);
 #ifdef TOKSPUR_FAST_CPU_SAMPLING
     if (policy.temperature == 0 || (policy.top_k > 0 && policy.top_k <= 64)) {
         validate_policy(policy);
         static_cast<void>(scan.consume(logits));
-        return sampling_distribution(logits, policy);
+        return sampling_distribution(logits, policy, mask);
     }
 #endif
-    auto out = build(logits, policy, &scan);
+    auto out = build(logits, policy, &scan, mask);
     return SamplingDistribution(logits.size(), std::move(out.probabilities), std::move(out.support), std::move(out.support_probabilities));
 }
 
-SamplingDistribution sampling_distribution(std::span<const float> logits, SamplingPolicy policy) {
+SamplingDistribution sampling_distribution(std::span<const float> logits, SamplingPolicy policy, Utf8MaskView mask) {
     TOKSPUR_CARRIER_PHASE(sampling);
 #ifdef TOKSPUR_FAST_CPU_SAMPLING
     if (policy.temperature == 0 || (policy.top_k > 0 && policy.top_k <= 64)) {
-        auto out = build_float_fast(logits, policy);
+        auto out = build_float_fast(logits, policy, mask);
         return SamplingDistribution(out.vocabulary, std::move(out.probabilities),
                                     std::move(out.support), std::move(out.support_probabilities));
     }
 #endif
-    auto out = build(logits, policy);
+    auto out = build(logits, policy, nullptr, mask);
     return SamplingDistribution(logits.size(), std::move(out.probabilities), std::move(out.support), std::move(out.support_probabilities));
 }
 
-SamplingDistribution sampling_distribution(std::span<const double> logits, SamplingPolicy policy) {
+SamplingDistribution sampling_distribution(std::span<const double> logits, SamplingPolicy policy, Utf8MaskView mask) {
     TOKSPUR_CARRIER_PHASE(sampling);
-    auto out = build(logits, policy);
+    auto out = build(logits, policy, nullptr, mask);
     return SamplingDistribution(logits.size(), std::move(out.probabilities), std::move(out.support), std::move(out.support_probabilities));
 }
 
@@ -1003,8 +1090,17 @@ GpuLogitTopKRow cpu_logit_topk_row(std::span<const float> logits) {
     return cpu_logit_topk_row_with_backend(logits, CpuSimdBackend::auto_detect);
 }
 
-SamplingDistribution sampling_distribution_from_topk(const GpuLogitTopKRow& row, SamplingPolicy policy) {
-    TOKSPUR_CARRIER_PHASE(sampling);
+namespace {
+
+struct TopKFilteredCandidates {
+    std::array<uint32_t, gpu_logit_topk_capacity> ids{};
+    std::array<float, gpu_logit_topk_capacity> logits{};
+    size_t count = 0;
+    bool complete = false;
+};
+
+TopKFilteredCandidates filter_validated_topk_row(const GpuLogitTopKRow& row, SamplingPolicy policy,
+                                                 Utf8MaskView mask, bool shortlist_mode) {
     validate_policy(policy);
     if (row.vocabulary == 0 || row.vocabulary > maximum_sampling_vocabulary)
         throw FormatError("sampling vocabulary limit");
@@ -1037,21 +1133,73 @@ SamplingDistribution sampling_distribution_from_topk(const GpuLogitTopKRow& row,
         }
     }
 
+    TopKFilteredCandidates out{};
     if (policy.temperature == 0) {
-        return SamplingDistribution(row.vocabulary, {}, {row.ids[0]}, {1.0});
+        out.ids[0] = row.ids[0];
+        out.logits[0] = row.logits[0];
+        out.count = 1;
+        out.complete = true;
+        return out;
     }
 
-    const size_t retained = policy.top_k ? std::min<size_t>(policy.top_k, row.vocabulary) : size_t(row.vocabulary);
+    const size_t needed = policy.top_k ? std::min<size_t>(policy.top_k, row.vocabulary) : size_t(row.vocabulary);
+    if (!mask.active()) {
+        for (size_t k = 0; k < needed; ++k) {
+            out.ids[k] = row.ids[k];
+            out.logits[k] = row.logits[k];
+        }
+        out.count = needed;
+        out.complete = true;
+        return out;
+    }
+
+    for (uint32_t k = 0; k < expected && out.count < needed; ++k) {
+        if (mask.allows(row.ids[k])) {
+            out.ids[out.count] = row.ids[k];
+            out.logits[out.count] = row.logits[k];
+            ++out.count;
+        }
+    }
+    if (out.count >= needed) {
+        out.complete = true;
+        return out;
+    }
+    if (row.vocabulary <= gpu_logit_topk_capacity || shortlist_mode) {
+        if (out.count == 0) {
+            for (size_t k = 0; k < needed; ++k) {
+                out.ids[k] = row.ids[k];
+                out.logits[k] = row.logits[k];
+            }
+            out.count = needed;
+        }
+        out.complete = true;
+        return out;
+    }
+    out.complete = false;
+    return out;
+}
+
+BuiltDistribution build_from_topk_candidates([[maybe_unused]] uint32_t vocabulary,
+                                             const TopKFilteredCandidates& cands,
+                                             SamplingPolicy policy) {
+    if (policy.temperature == 0) {
+        return BuiltDistribution{
+#ifdef TOKSPUR_FAST_CPU_SAMPLING
+            vocabulary,
+#endif
+            {}, {cands.ids[0]}, {1.0}};
+    }
+
     std::array<uint32_t, gpu_logit_topk_capacity> ids{};
     std::array<double, gpu_logit_topk_capacity> probs{};
-    const double max_logit = double(canon_f32(row.logits[0]));
+    const double max_logit = double(canon_f32(cands.logits[0]));
 
     Sum sum;
     size_t positive = 0;
-    for (size_t k = 0; k < retained; ++k) {
-        const double weight = relative_weight(double(canon_f32(row.logits[k])), max_logit, policy.temperature);
+    for (size_t k = 0; k < cands.count; ++k) {
+        const double weight = relative_weight(double(canon_f32(cands.logits[k])), max_logit, policy.temperature);
         if (weight == 0 || weight < policy.min_p) break;
-        ids[positive] = row.ids[k];
+        ids[positive] = cands.ids[k];
         probs[positive] = weight;
         ++positive;
         sum.add(weight);
@@ -1087,7 +1235,42 @@ SamplingDistribution sampling_distribution_from_topk(const GpuLogitTopKRow& row,
             support_probs.push_back(p);
         }
     }
-    return SamplingDistribution(row.vocabulary, {}, std::move(support), std::move(support_probs));
+    return BuiltDistribution{
+#ifdef TOKSPUR_FAST_CPU_SAMPLING
+        vocabulary,
+#endif
+        {}, std::move(support), std::move(support_probs)};
+}
+
+} // namespace
+
+std::optional<SamplingDistribution> try_sampling_distribution_from_topk(const GpuLogitTopKRow& row,
+                                                                        SamplingPolicy policy,
+                                                                        Utf8MaskView mask) {
+    TOKSPUR_CARRIER_PHASE(sampling);
+    const auto cands = filter_validated_topk_row(row, policy, mask, /*shortlist_mode=*/false);
+    if (!cands.complete) return std::nullopt;
+    auto built = build_from_topk_candidates(row.vocabulary, cands, policy);
+    return SamplingDistribution(row.vocabulary, std::move(built.probabilities),
+                                std::move(built.support), std::move(built.support_probabilities));
+}
+
+SamplingDistribution sampling_distribution_from_topk(const GpuLogitTopKRow& row,
+                                                     SamplingPolicy policy,
+                                                     Utf8MaskView mask) {
+    auto out = try_sampling_distribution_from_topk(row, policy, mask);
+    if (!out) throw FormatError("UTF-8 masked GPU top-k requires full vocabulary fallback");
+    return *std::move(out);
+}
+
+SamplingDistribution sampling_distribution_from_topk_shortlist(const GpuLogitTopKRow& row,
+                                                               SamplingPolicy policy,
+                                                               Utf8MaskView mask) {
+    TOKSPUR_CARRIER_PHASE(sampling);
+    const auto cands = filter_validated_topk_row(row, policy, mask, /*shortlist_mode=*/true);
+    auto built = build_from_topk_candidates(row.vocabulary, cands, policy);
+    return SamplingDistribution(row.vocabulary, std::move(built.probabilities),
+                                std::move(built.support), std::move(built.support_probabilities));
 }
 
 std::span<const double> SamplingDistribution::probabilities() const {

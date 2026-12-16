@@ -48,6 +48,7 @@
 #include "tokspur/metal.hpp"
 #include "tokspur/numeric.hpp"
 #include "tokspur/sampling.hpp"
+#include "tokspur/utf8_mask.hpp"
 #include "tokspur/prepared_sampling.hpp"
 #include "tokspur/prompt_lookup.hpp"
 #if defined(TOKSPUR_PRIVATE_CONCURRENT_DISPATCH) && !defined(TOKSPUR_PRIVATE_HC_EXACT)
@@ -625,27 +626,36 @@ TargetSampling target_sampling(const Json& data, bool reset) {
 class TargetSampler {
     TargetSampling options_;
     SamplingRng random_;
+    const Utf8TokenMask* utf8_mask_ = nullptr;
     uint32_t prefix_ = 0;
     uint32_t context_length_ = 65536;
+    uint8_t utf8_state_ = 0;
     bool valid_ = true;
 public:
-    explicit TargetSampler(TargetSampling options = {}, uint32_t context_length = 65536)
-        : options_(options), random_(options.seed), context_length_(context_length) {
+    explicit TargetSampler(TargetSampling options = {}, uint32_t context_length = 65536,
+                           const Utf8TokenMask* utf8_mask = nullptr, uint8_t utf8_state = 0)
+        : options_(options), random_(options.seed), utf8_mask_(utf8_mask),
+          context_length_(context_length), utf8_state_(utf8_state) {
         require(is_supported_context_length(context_length_), "unsupported target context length");
     }
-    static TargetSampler fresh_branch(TargetSampling options, uint32_t prefix, uint32_t context_length = 65536) {
+    static TargetSampler fresh_branch(TargetSampling options, uint32_t prefix, uint32_t context_length = 65536,
+                                      const Utf8TokenMask* utf8_mask = nullptr, uint8_t utf8_state = 0) {
         require(is_supported_context_length(context_length) &&
             options.policy.temperature == 0 && prefix && prefix <= context_length,
             "branch restore requires greedy policy and nonempty bounded prefix");
-        TargetSampler out(options, context_length); out.prefix_ = prefix; return out;
+        TargetSampler out(options, context_length, utf8_mask, utf8_state); out.prefix_ = prefix; return out;
     }
-    static TargetSampler restore_branch(TargetSampling options, uint32_t prefix, const SamplingRng& rng, uint32_t context_length = 65536) {
+    static TargetSampler restore_branch(TargetSampling options, uint32_t prefix, const SamplingRng& rng,
+                                        uint32_t context_length = 65536,
+                                        const Utf8TokenMask* utf8_mask = nullptr, uint8_t utf8_state = 0) {
         require(is_supported_context_length(context_length) && prefix && prefix <= context_length,
             "branch restore requires nonempty bounded prefix");
-        TargetSampler out(options, context_length); out.prefix_ = prefix; out.random_ = rng; return out;
+        TargetSampler out(options, context_length, utf8_mask, utf8_state); out.prefix_ = prefix; out.random_ = rng; return out;
     }
-    static TargetSampler restore_stochastic_branch(TargetSampling options, uint32_t prefix, const SamplingRng& rng, uint32_t context_length = 65536) {
-        return restore_branch(options, prefix, rng, context_length);
+    static TargetSampler restore_stochastic_branch(TargetSampling options, uint32_t prefix, const SamplingRng& rng,
+                                                   uint32_t context_length = 65536,
+                                                   const Utf8TokenMask* utf8_mask = nullptr, uint8_t utf8_state = 0) {
+        return restore_branch(options, prefix, rng, context_length, utf8_mask, utf8_state);
     }
     // The sampler a prefix-cache hit (SSD checkpoint or shared-prefix anchor)
     // publishes at prefix. An append packet passes its live stream and keeps
@@ -654,10 +664,11 @@ public:
     // reset continues the saved stream for the same stochastic seed and
     // otherwise starts its own.
     static TargetSampler restore_cached_prefix(TargetSampling options, uint32_t prefix, const SamplingRng& saved,
-                                               const SamplingRng* inherited, uint32_t context_length = 65536) {
-        if (inherited) return restore_branch(options, prefix, *inherited, context_length);
-        if (options.policy.temperature > 0 && options.seed == saved.seed()) return restore_branch(options, prefix, saved, context_length);
-        return restore_branch(options, prefix, SamplingRng(options.seed), context_length);
+                                               const SamplingRng* inherited, uint32_t context_length = 65536,
+                                               const Utf8TokenMask* utf8_mask = nullptr, uint8_t utf8_state = 0) {
+        if (inherited) return restore_branch(options, prefix, *inherited, context_length, utf8_mask, utf8_state);
+        if (options.policy.temperature > 0 && options.seed == saved.seed()) return restore_branch(options, prefix, saved, context_length, utf8_mask, utf8_state);
+        return restore_branch(options, prefix, SamplingRng(options.seed), context_length, utf8_mask, utf8_state);
     }
     [[nodiscard]] bool matches(uint32_t prefix) const noexcept { return valid_ && prefix_ == prefix; }
     [[nodiscard]] bool valid() const noexcept { return valid_; }
@@ -665,10 +676,15 @@ public:
     [[nodiscard]] uint32_t context_length() const noexcept { return context_length_; }
     [[nodiscard]] const TargetSampling& options() const noexcept { return options_; }
     [[nodiscard]] const SamplingRng& random() const noexcept { return random_; }
+    [[nodiscard]] const Utf8TokenMask* utf8_mask() const noexcept { return utf8_mask_; }
+    [[nodiscard]] uint8_t utf8_state() const noexcept { return utf8_state_; }
+    [[nodiscard]] Utf8MaskView utf8_mask_view() const noexcept { return {utf8_mask_, utf8_state_}; }
     void invalidate() noexcept { valid_ = false; }
-    bool committed_input(uint32_t prefix) noexcept {
+    bool committed_input(uint32_t prefix, uint32_t token = 0) noexcept {
         if (!valid_ || prefix_ >= context_length_ || prefix != prefix_ + 1) { invalidate(); return false; }
-        prefix_ = prefix; return true;
+        prefix_ = prefix;
+        utf8_state_ = (utf8_mask_ && utf8_mask_->enabled()) ? utf8_mask_->advance_committed(utf8_state_, token) : 0u;
+        return true;
     }
     void publish(SamplingRng&& random) noexcept {
         static_assert(std::is_nothrow_move_assignable_v<SamplingRng>);
@@ -685,7 +701,7 @@ template<class Result> void reconcile_failure(CommittedResult<Result>& retained,
 
 template<class Result, class Reset> void reset_session(CommittedResult<Result>& retained, TargetSampler& sampler,
                                                       TargetSampling options, Reset&& reset) {
-    TargetSampler replacement(options, sampler.context_length()); // Construct before any model mutation.
+    TargetSampler replacement(options, sampler.context_length(), sampler.utf8_mask(), 0u); // Construct before any model mutation.
     reset(); // Refusal preserves the old policy, engine and retained logits.
     retained.clear();
     static_assert(std::is_nothrow_move_assignable_v<TargetSampler>);
@@ -703,7 +719,7 @@ template<class Commit> uint32_t sampled_step(TargetSampler& sampler, std::span<c
         require(!logits.empty() && logits.size() <= maximum_sampling_vocabulary, "target sampling vocabulary limit");
         for (auto value : logits) require(std::isfinite(value), "nonfinite target sampling logit");
         id = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
-    } else id = sample(sampling_distribution(logits, sampler.options().policy), tentative);
+    } else id = sample(sampling_distribution(logits, sampler.options().policy, sampler.utf8_mask_view()), tentative);
     try { commit(id); }
     catch (...) {
         // A callback that publishes model/prefix state then throws cannot
@@ -955,6 +971,9 @@ public:
             retained.get(used_).logits.capacity() <= transfer_->logits.capacity(),
             "current logits cannot preserve bounded branch transfer storage");
         for (auto value : retained.get(used_).logits) require(std::isfinite(value), "nonfinite current branch logits");
+        const uint8_t restored_utf8 = sampler.utf8_mask()
+            ? sampler.utf8_mask()->advance_span(0u, std::span<const uint32_t>(history_).first(prefix))
+            : 0u;
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         // This build admits stochastic branch requests. One whose seed differs
         // from the record's, or whose record holds no stream, starts its own
@@ -962,9 +981,11 @@ public:
         // would: fresh_branch is greedy-only and refused it on every retry.
         auto replacement = TargetSampler::restore_branch(options, prefix,
             record.has_rng && options.policy.temperature > 0 && options.seed == record.rng.seed()
-                ? record.rng : SamplingRng(options.seed), context_length_);
+                ? record.rng : SamplingRng(options.seed), context_length_,
+            sampler.utf8_mask(), restored_utf8);
 #else
-        auto replacement = TargetSampler::fresh_branch(options, prefix, context_length_);
+        auto replacement = TargetSampler::fresh_branch(options, prefix, context_length_,
+            sampler.utf8_mask(), restored_utf8);
 #endif
         stage(record.result.logits);
         const auto actual = restore(record.handle);
@@ -1111,9 +1132,9 @@ public:
             // this session rather than invisibly generating again.
             std::copy(logits.begin(), logits.end(), spare_->logits.begin());
             retained.exchange(spare_, actual_prefix, {});
-            for (uint32_t i = 1; i <= accepted; ++i)
-                require(sampler.committed_input(uint32_t(proposal.base_prefix) + i), "verified lookup entropy prefix mismatch");
             const auto tokens = proposal.proposed().first(accepted);
+            for (uint32_t i = 1; i <= accepted; ++i)
+                require(sampler.committed_input(uint32_t(proposal.base_prefix) + i, tokens[i - 1]), "verified lookup entropy prefix mismatch");
             committed(actual_prefix, tokens); track(actual_prefix, tokens);
         } catch (...) { invalidate(); retained.clear(); sampler.invalidate(); throw; }
     }
@@ -1754,16 +1775,24 @@ struct TargetMtpSelection {
     std::optional<SampledPathDecision> decision;
     std::optional<MtpAnchorPublication> anchor_publication;
     uint32_t context_limit, residual_width;
+    const Utf8TokenMask* utf8_mask = nullptr;
+    uint8_t utf8_after_anchor = 0;
     static uint32_t choose(void* raw, const StackSampledVerificationRows& rows) {
         auto& self = *static_cast<TargetMtpSelection*>(raw);
         require(rows.position == self.base && rows.count == 2 && rows.residual_width == self.residual_width,
             "native MTP target verification row identity mismatch");
+        const SampledPathUtf8Context utf8_ctx{
+            self.utf8_mask,
+            self.utf8_after_anchor,
+            rows.read_logit_row,
+            rows.read_logit_row_context,
+        };
         if (rows.has_topk) {
             self.decision.emplace(decide_mtp_depth1_topk(self.base + 1, self.anchor, self.draft,
-                rows.topk[0], rows.topk[1], self.policy, self.stops));
+                rows.topk[0], rows.topk[1], self.policy, self.stops, utf8_ctx));
         } else {
             self.decision.emplace(decide_mtp_depth1(self.base + 1, self.anchor, self.draft,
-                rows.logits[0], rows.logits[1], self.policy, self.stops));
+                rows.logits[0], rows.logits[1], self.policy, self.stops, utf8_ctx));
         }
         require(self.decision->accepted <= 1 && self.decision->count >= 1 && self.decision->count <= 2,
             "native MTP sampled decision shape mismatch");
@@ -1871,37 +1900,45 @@ struct TargetMtpSelection2 {
     std::optional<SampledPathDecision> decision;
     std::optional<MtpAnchorPublication> publication;
     uint32_t context_limit, residual_width;
+    const Utf8TokenMask* utf8_mask = nullptr;
+    uint8_t utf8_after_anchor = 0;
     static uint32_t choose(void* raw, const StackSampledVerificationRows& rows) {
         auto& self = *static_cast<TargetMtpSelection2*>(raw);
+        const SampledPathUtf8Context utf8_ctx{
+            self.utf8_mask,
+            self.utf8_after_anchor,
+            rows.read_logit_row,
+            rows.read_logit_row_context,
+        };
         if (self.third) {
             require(self.second && rows.position == self.base && rows.count == 4 && rows.residual_width == self.residual_width,
                 "depth-three MTP target verification row identity mismatch");
             if (rows.has_topk) {
                 self.decision.emplace(decide_mtp_depth3_topk(self.base + 1, self.anchor, self.first, *self.second, *self.third,
-                    rows.topk[0], rows.topk[1], rows.topk[2], rows.topk[3], self.policy, self.stops));
+                    rows.topk[0], rows.topk[1], rows.topk[2], rows.topk[3], self.policy, self.stops, utf8_ctx));
             } else {
                 self.decision.emplace(decide_mtp_depth3(self.base + 1, self.anchor, self.first, *self.second, *self.third,
-                    rows.logits[0], rows.logits[1], rows.logits[2], rows.logits[3], self.policy, self.stops));
+                    rows.logits[0], rows.logits[1], rows.logits[2], rows.logits[3], self.policy, self.stops, utf8_ctx));
             }
         } else if (self.second) {
             require(rows.position == self.base && rows.count == 3 && rows.residual_width == self.residual_width,
                 "depth-two MTP target verification row identity mismatch");
             if (rows.has_topk) {
                 self.decision.emplace(decide_mtp_depth2_topk(self.base + 1, self.anchor, self.first, *self.second,
-                    rows.topk[0], rows.topk[1], rows.topk[2], self.policy, self.stops));
+                    rows.topk[0], rows.topk[1], rows.topk[2], self.policy, self.stops, utf8_ctx));
             } else {
                 self.decision.emplace(decide_mtp_depth2(self.base + 1, self.anchor, self.first, *self.second,
-                    rows.logits[0], rows.logits[1], rows.logits[2], self.policy, self.stops));
+                    rows.logits[0], rows.logits[1], rows.logits[2], self.policy, self.stops, utf8_ctx));
             }
         } else {
             require(rows.position == self.base && rows.count == 2 && rows.residual_width == self.residual_width,
                 "depth-one MTP target verification row identity mismatch");
             if (rows.has_topk) {
                 self.decision.emplace(decide_mtp_depth1_topk(self.base + 1, self.anchor, self.first,
-                    rows.topk[0], rows.topk[1], self.policy, self.stops));
+                    rows.topk[0], rows.topk[1], self.policy, self.stops, utf8_ctx));
             } else {
                 self.decision.emplace(decide_mtp_depth1(self.base + 1, self.anchor, self.first,
-                    rows.logits[0], rows.logits[1], self.policy, self.stops));
+                    rows.logits[0], rows.logits[1], self.policy, self.stops, utf8_ctx));
             }
         }
         self.publication.emplace(prepare_mtp_anchor_publication2(self.base, *self.decision, self.context_limit));
@@ -1921,12 +1958,20 @@ struct TargetDFlash2Selection {
     std::optional<SampledPathDecision> decision;
     std::optional<MtpAnchorPublication> publication;
     uint32_t context_limit, residual_width;
+    const Utf8TokenMask* utf8_mask = nullptr;
+    uint8_t utf8_after_anchor = 0;
     static uint32_t choose(void* raw, const StackSampledVerificationRows& rows) {
         auto& self = *static_cast<TargetDFlash2Selection*>(raw);
         require(rows.position == self.base && rows.count == 1 + self.draft.count &&
             rows.residual_width == self.residual_width && self.draft.count >= 1 && self.draft.count <= 15,
             "DFlash2 target verification row identity mismatch");
         const uint32_t prefix = self.base + 1;
+        const SampledPathUtf8Context utf8_ctx{
+            self.utf8_mask,
+            self.utf8_after_anchor,
+            rows.read_logit_row,
+            rows.read_logit_row_context,
+        };
         if (rows.has_topk) {
             const SampledPathIdentity identity{1, 1, 1, prefix, rows.vocabulary, self.anchor};
             std::array<SampledTargetTopKRow, 16> target_rows{};
@@ -1935,7 +1980,8 @@ struct TargetDFlash2Selection {
                 identity, std::span(self.draft.proposals).first(self.draft.count),
                 identity, std::span(target_rows).first(1 + self.draft.count),
                 self.policy, 1 + self.draft.count, self.stops,
-                self.draft.random_after, self.draft.proposal_begin_words));
+                self.draft.random_after, self.draft.proposal_begin_words,
+                {}, utf8_ctx));
         } else {
             const SampledPathIdentity identity{1, 1, 1, prefix, uint32_t(rows.logits[0].size()), self.anchor};
             std::array<SampledTargetRow, 16> target_rows{};
@@ -1944,7 +1990,8 @@ struct TargetDFlash2Selection {
                 identity, std::span(self.draft.proposals).first(self.draft.count),
                 identity, std::span(target_rows).first(1 + self.draft.count),
                 self.policy, 1 + self.draft.count, self.stops,
-                self.draft.random_after, self.draft.proposal_begin_words));
+                self.draft.random_after, self.draft.proposal_begin_words,
+                {}, utf8_ctx));
         }
         self.publication.emplace(self.draft.count <= 7u
             ? prepare_mtp_anchor_publication8(self.base, *self.decision, self.context_limit)
@@ -5895,7 +5942,24 @@ int target_cli(int argc, char** argv) {
         lookup = std::move(prepared); own_memory_guard();
     }
     bool lookup_active = bool(lookup);
-    TargetSampler sampler({}, target_context_length);
+    Utf8TokenMask utf8_mask;
+    {
+        const Gguf* tokens_shard = nullptr;
+        const Gguf* types_shard = nullptr;
+        for (const auto& shard : files.shards()) {
+            if (!tokens_shard && shard.find("tokenizer.ggml.tokens")) tokens_shard = &shard;
+            if (!types_shard && shard.find("tokenizer.ggml.token_type")) types_shard = &shard;
+        }
+        if (tokens_shard && types_shard) {
+            const auto gguf_tokens = tokens_shard->string_array("tokenizer.ggml.tokens");
+            const auto gguf_types = types_shard->unsigned_array("tokenizer.ggml.token_type");
+            if (gguf_tokens.size() == shape.vocabulary && gguf_types.size() == shape.vocabulary) {
+                utf8_mask = Utf8TokenMask::from_gguf(gguf_tokens, gguf_types);
+                own_memory_guard();
+            }
+        }
+    }
+    TargetSampler sampler({}, target_context_length, &utf8_mask, 0u);
     CommittedResult<StackResult> retained;
     std::unique_ptr<TargetBroker> broker;
     if (worker_broker) {
@@ -7016,7 +7080,7 @@ int target_cli(int argc, char** argv) {
         // implementation commits then throws, the catch below invalidates the
         // mismatched retained value instead of sampling from stale logits.
         retained.commit(std::move(result), stack.position());
-        require(sampler.committed_input(stack.position()), "unexpected committed model position invalidated entropy");
+        require(sampler.committed_input(stack.position(), token), "unexpected committed model position invalidated entropy");
         if (branches) require(branches->committed(stack.position(), std::span(&token, 1)), "committed token invalidated branch history");
         if (lookup_active) lookup->committed(stack.position(), std::span(&token, 1));
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -7144,7 +7208,7 @@ int target_cli(int argc, char** argv) {
         // transition is acknowledged for each position, only AFTER atomic
         // all-N model publication. Any invariant failure invalidates the session.
         for (uint32_t i = 1; i <= tokens.size(); ++i)
-            require(sampler.committed_input(base + i), "known-token publication invalidated entropy prefix");
+            require(sampler.committed_input(base + i, tokens[i - 1]), "known-token publication invalidated entropy prefix");
         if (branches) require(branches->committed(stack.position(), tokens), "known-token publication invalidated branch history");
         if (lookup_active) lookup->committed(stack.position(), tokens);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -7609,7 +7673,8 @@ int target_cli(int argc, char** argv) {
         restored_res.logits_available = expect_logits;
         if (expect_logits) restored_res.logits = std::move(out_meta.logits);
         retained.commit(std::move(restored_res), target_pfx, expect_logits);
-        sampler = TargetSampler::restore_cached_prefix(sampling_opts, target_pfx, out_meta.rng, inherited_stream, target_context_length);
+        sampler = TargetSampler::restore_cached_prefix(sampling_opts, target_pfx, out_meta.rng, inherited_stream,
+            target_context_length, &utf8_mask, utf8_mask.advance_span(0u, prefix_tokens));
         if (has_speculative) {
             mtp_generation.controller_state() = restore_controller_policy(out_meta.controller_state, mtp_generation.controller_policy(), mtp_generation.controller_policy() != default_controller_policy_digest);
         }
@@ -7885,7 +7950,8 @@ int target_cli(int argc, char** argv) {
         restored_res.logits_available = expect_logits;
         if (expect_logits) restored_res.logits = anchor.logits;
         retained.commit(std::move(restored_res), target_pfx, expect_logits);
-        sampler = TargetSampler::restore_cached_prefix(sampling_opts, target_pfx, anchor.rng, inherited_stream, target_context_length);
+        sampler = TargetSampler::restore_cached_prefix(sampling_opts, target_pfx, anchor.rng, inherited_stream,
+            target_context_length, &utf8_mask, utf8_mask.advance_span(0u, anchor.tokens));
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (has_speculative) {
             mtp_generation.controller_state() = restore_controller_policy(anchor.controller_state, mtp_generation.controller_policy(), mtp_generation.controller_policy() != default_controller_policy_digest);
@@ -9611,7 +9677,7 @@ int target_cli(int argc, char** argv) {
                     const auto base = stack.position(); const auto* pending = mtp_anchor.peek(base);
                     auto random = sampler.random();
                     const auto& logits = retained.get(base).logits;
-                    const auto id = pending ? pending->id : sample(sampling_distribution(logits, sampler.options().policy), random);
+                    const auto id = pending ? pending->id : sample(sampling_distribution(logits, sampler.options().policy, sampler.utf8_mask_view()), random);
                     const auto score = pending ? pending->source_logit : logits[id];
                     advance(id); sampler.publish(std::move(random));
                     if (pending) ++mtp_carried_anchors;
@@ -9638,7 +9704,8 @@ int target_cli(int argc, char** argv) {
                     auto random = sampler.random();
                     const auto& current = retained.get(base);
                     const auto* pending = mtp_lookahead_anchor ? mtp_anchor.peek(base) : nullptr;
-                    const auto anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy), random);
+                    const auto anchor = pending ? pending->id : sample(sampling_distribution(current.logits, sampler.options().policy, sampler.utf8_mask_view()), random);
+                    const uint8_t utf8_after_anchor = utf8_mask.advance_committed(sampler.utf8_state(), anchor);
                     const auto anchor_score = pending ? pending->source_logit : current.logits[anchor];
                     if (std::find(job.stops.begin(), job.stops.end(), anchor) == job.stops.end()) {
 #ifdef TOKSPUR_PRIVATE_MTP_DISPATCH_PROFILE
@@ -9661,20 +9728,21 @@ int target_cli(int argc, char** argv) {
                         const auto head_started = Clock::now();
                         double draft_gpu = 0;
                         std::optional<MtpDraftDraw> draft_opt;
+                        const Utf8MaskView utf8_view_d1{&utf8_mask, utf8_after_anchor};
                         if (mtp_fast_round) {
                             const auto hc_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
                             const auto head = hc_gpu.owner
                                 ? mtp->advance_fast(hc_gpu, std::span(mtp_candidate_rows).first(channels), base)
                                 : mtp->advance_fast_host(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base);
                             draft_gpu = head.batch.gpu_ms;
-                            draft_opt.emplace(draw_mtp_depth1_topk(head.topk, sampler.options().policy, random, shape.vocabulary));
+                            draft_opt.emplace(draw_mtp_depth1_topk(head.topk, sampler.options().policy, random, shape.vocabulary, utf8_view_d1));
                         } else {
                             const auto residual_gpu = stack.has_last_final_hc_gpu() ? stack.last_final_hc_gpu_residual() : GpuView{};
                             const auto head = residual_gpu.owner
                                 ? mtp->advance(residual_gpu, std::span(mtp_candidate_rows).first(channels), base)
                                 : mtp->advance(stack.last_final_hc_residual(), std::span(mtp_candidate_rows).first(channels), base);
                             draft_gpu = head.batch.gpu_ms;
-                            draft_opt.emplace(draw_mtp_depth1(head.logits, sampler.options().policy, random, shape.vocabulary));
+                            draft_opt.emplace(draw_mtp_depth1(head.logits, sampler.options().policy, random, shape.vocabulary, utf8_view_d1));
                         }
                         const auto draft_wall = milliseconds(head_started);
                         const auto& draft = *draft_opt;
@@ -9697,7 +9765,7 @@ int target_cli(int argc, char** argv) {
                                 cache.gather(staged[t].rows, std::span(mtp_candidate_memory).subspan(uint64_t(t) * channels, channels));
                             }
                         }
-                        TargetMtpSelection selector{base, anchor, draft, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width};
+                        TargetMtpSelection selector{base, anchor, draft, sampler.options().policy, job.stops, {}, {}, shape.attention.capacity, hc_width, &utf8_mask, utf8_after_anchor};
                         const auto verified = stack.verify_sampled2(candidates, mtp_candidate_rows, mtp_candidate_memory,
                             base, {TargetMtpSelection::choose, &selector, current_allow_topk()});
                         require(selector.decision && verified.committed == 1 + selector.decision->accepted,
@@ -9713,7 +9781,7 @@ int target_cli(int argc, char** argv) {
                         mtp_spare->batch.wall_ms += verified.recovery.wall_ms;
                         retained.exchange(mtp_spare, stack.position(), {});
                         for (uint32_t t = 1; t <= verified.committed; ++t)
-                            require(sampler.committed_input(base + t), "native MTP consumed target prefix invalidated entropy");
+                            require(sampler.committed_input(base + t, candidates[t - 1]), "native MTP consumed target prefix invalidated entropy");
                         if (decision.accepted) {
                             // The head already consumed the anchor. Catch up the
                             // accepted draft from authoritative HC after anchor.

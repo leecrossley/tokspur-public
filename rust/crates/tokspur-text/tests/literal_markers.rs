@@ -881,3 +881,125 @@ fn multi_function_tool_call_frames_and_empty_single_newline_parameters_parse_cle
     assert_eq!(bad.finish(), ResponseStatus::Error);
     assert_eq!(bad.error(), "data after response function frame");
 }
+
+#[test]
+fn control_token_possible_call_rejects_dangling_and_non_function_frames_while_preserving_literals()
+{
+    for suffix in [b"".as_slice(), b"\n  \t", b"<func", b"\n<function"] {
+        let mut trunc = ResponseParser::new(manifest(), false, ResponseLimits::default())
+            .unwrap()
+            .with_control_tokens();
+        assert_eq!(
+            trunc.feed_control(b"<tool_call>"),
+            ResponseStatus::Incomplete
+        );
+        if !suffix.is_empty() {
+            assert_eq!(trunc.feed(suffix), ResponseStatus::Incomplete);
+        }
+        assert_eq!(trunc.finish(), ResponseStatus::Error);
+        assert_eq!(trunc.error(), "truncated response tool call");
+        assert!(trunc.records().is_empty());
+    }
+
+    for bad_body in [
+        b"not_a_func".as_slice(),
+        b"\n{\"name\":\"write\"}",
+        b"<parameter=text>\nx\n</parameter>",
+    ] {
+        let mut malformed = ResponseParser::new(manifest(), false, ResponseLimits::default())
+            .unwrap()
+            .with_control_tokens();
+        assert_eq!(
+            malformed.feed_control(b"<tool_call>"),
+            ResponseStatus::Incomplete
+        );
+        assert_eq!(malformed.feed(bad_body), ResponseStatus::Error);
+        assert_eq!(malformed.error(), "response call lacks function frame");
+        assert!(malformed.records().is_empty());
+    }
+
+    let mut empty_frame = ResponseParser::new(manifest(), false, ResponseLimits::default())
+        .unwrap()
+        .with_control_tokens();
+    assert_eq!(
+        empty_frame.feed_control(b"<tool_call>"),
+        ResponseStatus::Incomplete
+    );
+    assert_eq!(
+        empty_frame.feed_control(b"</tool_call>"),
+        ResponseStatus::Error
+    );
+    assert_eq!(empty_frame.error(), "response call lacks function frame");
+    assert!(empty_frame.records().is_empty());
+
+    let mut after_call = ResponseParser::new(manifest(), false, ResponseLimits::default())
+        .unwrap()
+        .with_control_tokens();
+    assert_eq!(
+        after_call.feed_control(b"<tool_call>"),
+        ResponseStatus::Incomplete
+    );
+    assert_eq!(
+        after_call.feed(b"<function=write><parameter=text>\nok\n</parameter></function>"),
+        ResponseStatus::Incomplete
+    );
+    assert_eq!(
+        after_call.feed_control(b"</tool_call>"),
+        ResponseStatus::Incomplete
+    );
+    assert_eq!(
+        after_call.feed_control(b"<tool_call>"),
+        ResponseStatus::Incomplete
+    );
+    assert_eq!(after_call.feed(b"not_a_func"), ResponseStatus::Error);
+    assert_eq!(after_call.error(), "response call lacks function frame");
+    assert!(after_call.records().is_empty());
+
+    for raw_text in [b"<tool_call>".as_slice(), b"<tool_call>not_a_func"] {
+        let mut non_ctrl = parser(false);
+        assert_eq!(non_ctrl.feed(raw_text), ResponseStatus::Incomplete);
+        assert_eq!(non_ctrl.finish(), ResponseStatus::Complete);
+        assert_eq!(text(&non_ctrl, ResponseKind::Text), raw_text);
+    }
+
+    let mut byte_spelled = ResponseParser::new(manifest(), false, ResponseLimits::default())
+        .unwrap()
+        .with_control_tokens();
+    assert_eq!(
+        byte_spelled.feed(b"<tool_call>not_a_func"),
+        ResponseStatus::Incomplete
+    );
+    assert_eq!(byte_spelled.finish(), ResponseStatus::Complete);
+    assert_eq!(
+        text(&byte_spelled, ResponseKind::Text),
+        b"<tool_call>not_a_func"
+    );
+
+    let mut toolless = ResponseParser::new(Vec::new(), false, ResponseLimits::default())
+        .unwrap()
+        .with_control_tokens();
+    assert_eq!(
+        toolless.feed_control(b"<tool_call>"),
+        ResponseStatus::Incomplete
+    );
+    assert_eq!(toolless.finish(), ResponseStatus::Complete);
+    assert_eq!(text(&toolless, ResponseKind::Text), b"<tool_call>");
+
+    let mut fenced = ResponseParser::new(manifest(), false, ResponseLimits::default())
+        .unwrap()
+        .with_control_tokens();
+    assert_eq!(fenced.feed(b"```xml\n"), ResponseStatus::Incomplete);
+    assert_eq!(
+        fenced.feed_control(b"<tool_call>"),
+        ResponseStatus::Incomplete
+    );
+    assert_eq!(
+        fenced.feed(b"\nnot_a_func\n```"),
+        ResponseStatus::Incomplete
+    );
+    assert_eq!(fenced.finish(), ResponseStatus::Complete);
+    assert_eq!(
+        text(&fenced, ResponseKind::Text),
+        b"```xml\n<tool_call>\nnot_a_func\n```"
+    );
+}

@@ -219,7 +219,8 @@ inline float selector_controller_confidence(std::span<const float, 16> scores, f
 
 SampledSparseLaw build_selector_law(uint32_t vocab_size, std::span<const uint32_t, 16> cands,
                                     std::span<const float, 16> scores, const SamplingPolicy& policy,
-                                    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock) {
+                                    DFlash2ProposalSchedule schedule = DFlash2ProposalSchedule::stock,
+                                    Utf8MaskView mask = {}) {
     validate_policy(policy);
     const auto canon = [](float v) -> float { return v == 0.0f ? 0.0f : v; };
     for (size_t i = 0; i < 16; ++i) {
@@ -243,14 +244,29 @@ SampledSparseLaw build_selector_law(uint32_t vocab_size, std::span<const uint32_
         return SampledSparseLaw::from_grid_units(vocab_size, std::span(&best, 1), std::span(&unit, 1));
     }
 
-    const double max_s = double(canon(scores[order[0]]));
+    std::array<uint32_t, 16> active_order = order;
+    size_t active_n = 16;
+    if (mask.active()) {
+        size_t valid_n = 0;
+        for (size_t i = 0; i < 16; ++i) {
+            const uint32_t idx = order[i];
+            if (mask.allows(cands[idx])) {
+                active_order[valid_n++] = idx;
+            }
+        }
+        if (valid_n > 0) {
+            active_n = valid_n;
+        }
+    }
+
+    const double max_s = double(canon(scores[active_order[0]]));
     std::array<uint32_t, 16> ids{};
     std::array<double, 16> weights{};
     double sum = 0.0;
     size_t count = 0;
-    for (size_t i = 0; i < 16; ++i) {
-        const uint32_t idx = order[i];
-        const double w = (idx == order[0]) ? 1.0 : std::exp((double(canon(scores[idx])) - max_s) / policy.temperature);
+    for (size_t i = 0; i < active_n; ++i) {
+        const uint32_t idx = active_order[i];
+        const double w = (idx == active_order[0]) ? 1.0 : std::exp((double(canon(scores[idx])) - max_s) / policy.temperature);
         if (!(w > 0.0) || (schedule == DFlash2ProposalSchedule::horizon && policy.min_p > 0.0 && i > 0 && w < policy.min_p)) continue;
         ids[count] = cands[idx];
         weights[count] = w;
@@ -305,7 +321,7 @@ SampledSparseLaw build_selector_law(uint32_t vocab_size, std::span<const uint32_
 
 DFlash2SelectorProposals dflash2_selector_proposals_strided(std::span<const std::byte> selector_out, uint64_t max_pos,
     uint32_t count, uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy,
-    const SamplingRng& after_anchor, DFlash2ProposalSchedule schedule) {
+    const SamplingRng& after_anchor, DFlash2ProposalSchedule schedule, Utf8MaskView mask_after_anchor) {
     require(uint32_t(schedule) <= 1u, "unsupported DFlash2 proposal schedule");
     require((max_pos == 7ull || max_pos == 15ull) && count >= 1u && count <= max_pos && anchor_id < vocabulary &&
         selector_out.size() == max_pos * 16ull * (sizeof(uint32_t) + sizeof(float)) + max_pos * 256ull * sizeof(float),
@@ -324,6 +340,7 @@ DFlash2SelectorProposals dflash2_selector_proposals_strided(std::span<const std:
     SamplingRng trial_rng = after_anchor;
     uint32_t pred_idx = 0;
     uint32_t prev_token = anchor_id;
+    Utf8MaskView cur_mask = mask_after_anchor;
     for (uint32_t pos = 0; pos < count; ++pos) {
         std::array<uint32_t, 16> cands{};
         std::array<float, 16> scores{};
@@ -344,7 +361,7 @@ DFlash2SelectorProposals dflash2_selector_proposals_strided(std::span<const std:
             pos_policy.temperature = horizon_temperature(pos, policy.temperature);
             pos_policy.top_p = horizon_top_p(pos, policy.top_p);
         }
-        auto law = build_selector_law(vocabulary, cands, scores, pos_policy, schedule);
+        auto law = build_selector_law(vocabulary, cands, scores, pos_policy, schedule, cur_mask);
         const uint64_t ticket = law.deterministic() ? 0ull : uint64_t(std::ldexp(trial_rng.uniform(), 53));
         const uint32_t selected = law.sample_at(ticket);
 
@@ -360,6 +377,9 @@ DFlash2SelectorProposals dflash2_selector_proposals_strided(std::span<const std:
         out.proposals[pos] = SampledProposalRow{base_position + 1u + pos, prev_token, selected, std::move(law)};
         prev_token = selected;
         pred_idx = next_pred_idx;
+        if (cur_mask.active()) {
+            cur_mask.state = cur_mask.mask->advance_committed(cur_mask.state, selected);
+        }
     }
     out.random_after = std::move(trial_rng);
     return out;
@@ -369,14 +389,15 @@ DFlash2SelectorProposals dflash2_selector_proposals_strided(std::span<const std:
 
 DFlash2SelectorProposals dflash2_selector_proposals(std::span<const std::byte> selector_out, uint32_t count,
     uint32_t vocabulary, uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
-    DFlash2ProposalSchedule schedule) {
+    DFlash2ProposalSchedule schedule, Utf8MaskView mask_after_anchor) {
     const uint64_t max_pos = count <= 7u ? 7ull : 15ull;
     return dflash2_selector_proposals_strided(
-        selector_out, max_pos, count, vocabulary, base_position, anchor_id, policy, after_anchor, schedule);
+        selector_out, max_pos, count, vocabulary, base_position, anchor_id, policy, after_anchor, schedule, mask_after_anchor);
 }
 
 std::array<float, 15> dflash2_selector_pre_draw_confidences(std::span<const std::byte> selector_out, uint32_t count,
-    uint32_t vocabulary, uint32_t anchor_id, const SamplingPolicy& policy, DFlash2ProposalSchedule schedule) {
+    uint32_t vocabulary, uint32_t anchor_id, const SamplingPolicy& policy, DFlash2ProposalSchedule schedule,
+    Utf8MaskView mask_after_anchor) {
     require(uint32_t(schedule) <= 1u, "unsupported DFlash2 proposal schedule");
     validate_policy(policy);
     const uint64_t max_pos = count <= 7u ? 7ull : 15ull;
@@ -393,9 +414,11 @@ std::array<float, 15> dflash2_selector_pre_draw_confidences(std::span<const std:
         require(finite_bits(tables[i]), "nonfinite DFlash2 selector edge score");
     }
 
+    const bool use_utf8 = policy.temperature > 0.0 && mask_after_anchor.active();
+    const uint32_t state_slots = use_utf8 ? kUtf8StateCount : 1u;
     std::array<float, 15> confidences{};
-    std::array<double, 16> pred_mass{};
-    pred_mass[0] = 1.0;
+    std::array<std::array<double, kUtf8StateCount>, 16> pred_mass{};
+    pred_mass[0][use_utf8 ? mask_after_anchor.state : 0u] = 1.0;
 
     for (uint32_t pos = 0; pos < count; ++pos) {
         std::array<uint32_t, 16> cands{};
@@ -421,7 +444,7 @@ std::array<float, 15> dflash2_selector_pre_draw_confidences(std::span<const std:
 
         const uint32_t max_pred = (pos == 0u) ? 1u : 16u;
         double expected_conf = 0.0;
-        std::array<double, 16> next_pred_mass{};
+        std::array<std::array<double, kUtf8StateCount>, 16> next_pred_mass{};
         for (uint32_t pred_idx = 0; pred_idx < max_pred; ++pred_idx) {
             std::array<float, 16> scores{};
             const float* pos_edges = tables + (pos * 16u + pred_idx) * 16u;
@@ -431,24 +454,33 @@ std::array<float, 15> dflash2_selector_pre_draw_confidences(std::span<const std:
                 require(finite_bits(scores[i]), "nonfinite DFlash2 candidate score");
                 best_score = std::max(best_score, scores[i]);
             }
-            const double mass = pred_mass[pred_idx];
-            if (!(mass > 0.0)) continue;
-            expected_conf += mass * double(selector_controller_confidence(scores, best_score, schedule));
-            if (pos + 1u < count) {
-                const auto law = build_selector_law(vocabulary, cands, scores, pos_policy, schedule);
-                const auto ids = law.identifiers();
-                const auto units = law.mass_units();
-                for (uint32_t b = 0; b < law.size(); ++b) {
-                    const uint32_t tok = ids[b];
-                    uint32_t next_idx = 16u;
-                    for (uint32_t i = 0; i < 16u; ++i) {
-                        if (cands[i] == tok) {
-                            next_idx = i;
-                            break;
+            const double conf = double(selector_controller_confidence(scores, best_score, schedule));
+            for (uint32_t s = 0; s < state_slots; ++s) {
+                const double mass = pred_mass[pred_idx][s];
+                if (!(mass > 0.0)) continue;
+                expected_conf += mass * conf;
+                if (pos + 1u < count) {
+                    const Utf8MaskView step_mask = use_utf8
+                        ? Utf8MaskView{mask_after_anchor.mask, static_cast<uint8_t>(s)}
+                        : Utf8MaskView{};
+                    const auto law = build_selector_law(vocabulary, cands, scores, pos_policy, schedule, step_mask);
+                    const auto ids = law.identifiers();
+                    const auto units = law.mass_units();
+                    for (uint32_t b = 0; b < law.size(); ++b) {
+                        const uint32_t tok = ids[b];
+                        uint32_t next_idx = 16u;
+                        for (uint32_t i = 0; i < 16u; ++i) {
+                            if (cands[i] == tok) {
+                                next_idx = i;
+                                break;
+                            }
                         }
+                        require(next_idx < 16u, "DFlash2 selected token missing from candidate support");
+                        const uint8_t next_s = use_utf8
+                            ? mask_after_anchor.mask->advance_committed(static_cast<uint8_t>(s), tok)
+                            : 0u;
+                        next_pred_mass[next_idx][next_s] += mass * std::ldexp(double(units[b]), -53);
                     }
-                    require(next_idx < 16u, "DFlash2 selected token missing from candidate support");
-                    next_pred_mass[next_idx] += mass * std::ldexp(double(units[b]), -53);
                 }
             }
         }
@@ -531,7 +563,8 @@ DFlash2AdaptiveSelectorProposals dflash2_adaptive_selector_proposals(
     std::span<const std::byte> selector_out, uint32_t evaluated_count, uint32_t vocabulary,
     uint32_t base_position, uint32_t anchor_id, const SamplingPolicy& policy, const SamplingRng& after_anchor,
     const DFlash2VerifyBudget& verify_budget, const DFlash2VerifyRowSelectionOptions& selection_options,
-    const DFlash2MeasuredBudget& measured_budget, DFlash2ProposalSchedule schedule) {
+    const DFlash2MeasuredBudget& measured_budget, DFlash2ProposalSchedule schedule,
+    Utf8MaskView mask_after_anchor) {
     validate_policy(policy);
     auto opts = selection_options;
     opts.base_position = base_position;
@@ -550,7 +583,7 @@ DFlash2AdaptiveSelectorProposals dflash2_adaptive_selector_proposals(
 
     // Choose verification width causally from RNG-free pre-draw confidences before consuming any proposal entropy.
     const auto pre_conf = dflash2_selector_pre_draw_confidences(
-        selector_out, evaluated_count, vocabulary, anchor_id, policy, schedule);
+        selector_out, evaluated_count, vocabulary, anchor_id, policy, schedule, mask_after_anchor);
     const uint32_t verify_rows = dflash2_choose_verify_rows(pre_conf, verify_budget, opts, measured_budget);
     const uint32_t active_k = verify_rows - 1u;
     DFlash2AdaptiveSelectorProposals out{};
@@ -562,7 +595,7 @@ DFlash2AdaptiveSelectorProposals dflash2_adaptive_selector_proposals(
     }
     const uint64_t max_pos = evaluated_count <= 7u ? 7ull : 15ull;
     auto drawn = dflash2_selector_proposals_strided(
-        selector_out, max_pos, active_k, vocabulary, base_position, anchor_id, policy, after_anchor, schedule);
+        selector_out, max_pos, active_k, vocabulary, base_position, anchor_id, policy, after_anchor, schedule, mask_after_anchor);
     out.proposals = std::move(drawn.proposals);
     out.random_after = std::move(drawn.random_after);
     return out;
@@ -1911,16 +1944,17 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
 DFlash2DraftResult DFlash2Drafter::draft_block8(uint32_t k, uint32_t base_position, uint32_t anchor_id,
                                                 std::span<const float> anchor_row, SamplingPolicy policy,
                                                 const SamplingRng& after_anchor, bool adaptive_budget,
-                                                uint32_t max_verify_rows) {
+                                                uint32_t max_verify_rows, Utf8MaskView mask_after_anchor) {
     require(k >= 1u && k <= 7u, "DFlash2 draft_block8 proposal count must be in 1..7");
     k = std::min(k, std::min(max_drafts_, 7u));
-    return draft_block(k, base_position, anchor_id, anchor_row, policy, after_anchor, adaptive_budget, std::min(max_verify_rows, 8u));
+    return draft_block(k, base_position, anchor_id, anchor_row, policy, after_anchor, adaptive_budget,
+                       std::min(max_verify_rows, 8u), mask_after_anchor);
 }
 
 DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_position, uint32_t anchor_id,
                                                std::span<const float> anchor_row, SamplingPolicy policy,
                                                const SamplingRng& after_anchor, bool adaptive_budget,
-                                               uint32_t max_verify_rows) {
+                                               uint32_t max_verify_rows, Utf8MaskView mask_after_anchor) {
     require(base_position == context_len_, "DFlash2 context frontier differs from target base position");
     require(!restore_cursor_.active, "DFlash2 checkpoint restore is incomplete");
     require(!ring_faulted_, "DFlash2 context ring faulted; reset or restore required");
@@ -2178,7 +2212,7 @@ DFlash2DraftResult DFlash2Drafter::draft_block(uint32_t k, uint32_t base_positio
     };
     auto selected = dflash2_adaptive_selector_proposals(
         host_sel_span, k, vocab_size_, base_position, anchor_id, policy, after_anchor,
-        verify_budget_, selection_opts, measured_budget_, proposal_schedule_);
+        verify_budget_, selection_opts, measured_budget_, proposal_schedule_, mask_after_anchor);
     out.proposals = std::move(selected.proposals);
     out.confidences = selected.confidences;
     out.count = selected.count;

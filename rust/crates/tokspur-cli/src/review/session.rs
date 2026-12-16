@@ -21,9 +21,9 @@ use crate::review::corpus::Corpus;
 use crate::review::ingest::{ClauseProvenance, DocumentFormat};
 use crate::review::ledger::{
     ClauseLanguage, ClauseRegistry, EvidenceSpan, RenderedCitation, RenderedLedgerNote,
-    RetrievedSource, ReviewLanguage, ValidatedFinding, clause_evidence, contains_japanese,
-    json_str, ledger_lookup_result, parse_positive_clause_number, render_ledger_json, sha256_hex,
-    verify_registry_against_clause,
+    RetrievedSource, ReviewLanguage, ValidatedFinding, check_residual_control_markers,
+    clause_evidence, contains_japanese, json_str, ledger_lookup_result,
+    parse_positive_clause_number, render_ledger_json, sha256_hex, verify_registry_against_clause,
 };
 use crate::review::rubric::{
     DEFAULT_MAX_REFERENCE_LOOKUPS_PER_CLAUSE, Rubric, RubricGuards, check_forbidden_phrases,
@@ -102,6 +102,31 @@ impl ClauseInput {
     }
 }
 
+/// Per-turn decode thinking-budget schedule (`--thinking-schedule`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThinkingSchedule {
+    #[default]
+    Fixed,
+    Adaptive,
+}
+
+impl ThinkingSchedule {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Adaptive => "adaptive",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "fixed" => Some(Self::Fixed),
+            "adaptive" => Some(Self::Adaptive),
+            _ => None,
+        }
+    }
+}
+
 /// Sampling and generation parameters persisted across `--resume`.
 #[derive(Clone, PartialEq)]
 pub struct RequestControls {
@@ -111,6 +136,7 @@ pub struct RequestControls {
     pub top_p: f64,
     pub top_k: u32,
     pub thinking_budget: u32,
+    pub thinking_schedule: ThinkingSchedule,
     pub reasoning_effort: String,
     pub max_tokens: u32,
     pub stream: bool,
@@ -125,6 +151,7 @@ impl Default for RequestControls {
             top_p: 0.95,
             top_k: 20,
             thinking_budget: 2048,
+            thinking_schedule: ThinkingSchedule::Fixed,
             reasoning_effort: "medium".to_owned(),
             max_tokens: 4096,
             stream: true,
@@ -151,11 +178,12 @@ pub struct LookupReceipt {
     pub reference_id: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectionReceipt {
     pub turn: u32,
     pub clause_id: String,
     pub error: String,
+    pub message_omitted: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -340,6 +368,7 @@ pub struct SessionState {
     pub mode: ReviewMode,
     pub language: ReviewLanguage,
     pub document_format: DocumentFormat,
+    pub source_document_path: Option<String>,
     pub clauses: Vec<ClauseInput>,
     pub controls: RequestControls,
     pub corpus: Option<Corpus>,
@@ -419,6 +448,7 @@ impl SessionState {
             mode,
             language,
             document_format,
+            source_document_path: None,
             clauses,
             controls,
             corpus,
@@ -440,6 +470,21 @@ impl SessionState {
             reasoning_tokens_total: 0,
             thermal_after_requests: Vec::new(),
         })
+    }
+
+    pub fn record_rejection(
+        &mut self,
+        turn: u32,
+        clause_id: String,
+        error: String,
+        message_omitted: bool,
+    ) {
+        self.rejections.push(RejectionReceipt {
+            turn,
+            clause_id,
+            error,
+            message_omitted,
+        });
     }
 
     pub fn effective_guards(&self) -> RubricGuards {
@@ -730,6 +775,7 @@ impl SessionState {
             mode: ReviewMode::Stock,
             language,
             document_format: DocumentFormat::ClausesJson,
+            source_document_path: None,
             clauses,
             controls,
             corpus: None,
@@ -1108,7 +1154,10 @@ impl SessionState {
         let missing = self
             .rejections
             .iter()
-            .filter(|r| r.turn >= receipt.turn && r.error.starts_with("incomplete_stream:"))
+            .filter(|r| {
+                r.turn >= receipt.turn
+                    && (r.message_omitted || r.error.starts_with("incomplete_stream:"))
+            })
             .map(|r| r.turn)
             .collect::<BTreeSet<_>>()
             .len();
@@ -1326,14 +1375,17 @@ impl SessionState {
                 } => {
                     let args = super::typed::encode(&saved.to_notes_json())
                         .map_err(CliError::Validation)?;
-                    validate_stock_note(
+                    validate_stock_note_inner(
                         &args,
                         &clause.id,
                         &clause.text_sha256,
+                        &clause.text,
+                        &[],
                         self.language,
                         self.rubric.as_ref(),
                         *turn,
                         *elapsed_s,
+                        false,
                     )
                     .is_ok()
                 }
@@ -1591,8 +1643,52 @@ impl SessionState {
         false
     }
 
+    /// Computes the KV-prefix-cache-safe decode `thinking_budget` for the next drafting turn.
+    ///
+    /// Never alters `reasoning_effort`, never emits `enable_thinking: false`, and never returns
+    /// `0` when `self.controls.thinking_budget > 0`.
+    pub fn effective_thinking_budget(&self, consecutive_rejections: u32, retry: u32) -> u32 {
+        let base = self.controls.thinking_budget;
+        if self.controls.thinking_schedule == ThinkingSchedule::Fixed || base == 0 {
+            return base;
+        }
+        let has_corpus = self.corpus.is_some() || self.corpus_sha256.is_some();
+        let resumed_after_rejection = consecutive_rejections == 0
+            && self.turns_completed > 0
+            && self.next_pending_clause().is_some_and(|clause| {
+                self.rejections
+                    .last()
+                    .is_some_and(|r| r.turn == self.turns_completed && r.clause_id == clause.id)
+                    && !self.lookups.iter().any(|l| {
+                        l.turn == self.turns_completed
+                            && l.clause_id == clause.id
+                            && l.origin == "corpus"
+                    })
+            });
+        if consecutive_rejections > 0 || retry > 0 || resumed_after_rejection {
+            base
+        } else if (self.mode == ReviewMode::Stock && self.pending_lookup.is_none())
+            || (self.mode == ReviewMode::EvidenceLedger
+                && has_corpus
+                && self
+                    .pending_lookup
+                    .as_ref()
+                    .is_some_and(|p| p.reference_lookups == 0))
+        {
+            base.min(256)
+        } else {
+            base.min(512)
+        }
+    }
+
     /// Builds the chat-completion request body for the next turn.
     pub fn build_turn_request(&self) -> Json {
+        self.build_turn_request_with_context(0, 0)
+    }
+
+    /// Builds the chat-completion request body for the next turn with active rejection/retry state.
+    pub fn build_turn_request_with_context(&self, consecutive_rejections: u32, retry: u32) -> Json {
+        let effective_budget = self.effective_thinking_budget(consecutive_rejections, retry);
         let mut fields = vec![
             (
                 b"model".to_vec(),
@@ -1610,7 +1706,7 @@ impl SessionState {
             (b"presence_penalty".to_vec(), Json::integer(0)),
             (
                 b"thinking_budget".to_vec(),
-                Json::integer(u64::from(self.controls.thinking_budget)),
+                Json::integer(u64::from(effective_budget)),
             ),
             (
                 b"reasoning_effort".to_vec(),
@@ -1675,6 +1771,10 @@ impl SessionState {
             (
                 b"thinking_budget".to_vec(),
                 Json::integer(u64::from(self.controls.thinking_budget)),
+            ),
+            (
+                b"thinking_schedule".to_vec(),
+                Json::from(self.controls.thinking_schedule.as_str()),
             ),
             (
                 b"reasoning_effort".to_vec(),
@@ -1778,7 +1878,7 @@ impl SessionState {
                     (b"error".to_vec(), Json::from(r.error.as_str())),
                     (
                         b"message_omitted".to_vec(),
-                        Json::Bool(r.error.starts_with("incomplete_stream:")),
+                        Json::Bool(r.message_omitted || r.error.starts_with("incomplete_stream:")),
                     ),
                 ])
             })
@@ -1862,6 +1962,13 @@ impl SessionState {
                 Json::Array(thermals_json),
             ),
         ]);
+        if let Some(ref src_doc) = self.source_document_path {
+            super::typed::set(
+                &mut checkpoint,
+                "source_document_path",
+                Json::from(src_doc.as_str()),
+            );
+        }
         if self.extractor_schema == 2 {
             super::typed::set(&mut checkpoint, "extractor_schema", Json::integer(2));
         }
@@ -1990,6 +2097,21 @@ impl SessionState {
         if let Some(tb) = json_get_u32(ctrl_obj, "thinking_budget") {
             controls.thinking_budget = tb;
         }
+        match ctrl_obj.find("thinking_schedule").ok().flatten() {
+            None | Some(Json::Null) => controls.thinking_schedule = ThinkingSchedule::Fixed,
+            Some(v) => {
+                let s = json_str(v).ok_or_else(|| {
+                    CliError::Validation(
+                        "session.json controls.thinking_schedule must be a string".to_owned(),
+                    )
+                })?;
+                controls.thinking_schedule = ThinkingSchedule::parse(s).ok_or_else(|| {
+                    CliError::Validation(format!(
+                        "invalid session.json controls.thinking_schedule '{s}'"
+                    ))
+                })?;
+            }
+        }
         if let Some(re) = ctrl_obj
             .find("reasoning_effort")
             .ok()
@@ -2078,10 +2200,18 @@ impl SessionState {
             .and_then(|v| v.array().ok())
         {
             for r in arr {
+                let error = get_req_str(r, "error")?;
+                let message_omitted = r
+                    .find("message_omitted")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.boolean().ok())
+                    .unwrap_or_else(|| error.starts_with("incomplete_stream:"));
                 rejections.push(RejectionReceipt {
                     turn: json_get_u32(r, "turn").unwrap_or(0),
                     clause_id: get_req_str(r, "clause_id")?,
-                    error: get_req_str(r, "error")?,
+                    error,
+                    message_omitted,
                 });
             }
         }
@@ -2138,6 +2268,19 @@ impl SessionState {
             }
         }
 
+        let source_document_path = match doc.find("source_document_path").ok().flatten() {
+            None | Some(Json::Null) => None,
+            Some(v) => Some(
+                json_str(v)
+                    .ok_or_else(|| {
+                        CliError::Validation(
+                            "session.json source_document_path must be a string".to_owned(),
+                        )
+                    })?
+                    .to_owned(),
+            ),
+        };
+
         Ok(Self {
             typed: super::typed::State::load(doc)?,
             extractor_schema: match super::typed::get(doc, "extractor_schema") {
@@ -2151,6 +2294,7 @@ impl SessionState {
             mode,
             language,
             document_format,
+            source_document_path,
             clauses,
             controls,
             corpus: None,
@@ -2313,6 +2457,57 @@ pub fn validate_stock_note(
     turn: u32,
     elapsed_s: f64,
 ) -> Result<SavedNote, String> {
+    validate_stock_note_inner(
+        raw_arguments,
+        expected_clause_id,
+        clause_sha256,
+        "",
+        &[],
+        language,
+        rubric,
+        turn,
+        elapsed_s,
+        true,
+    )
+}
+
+pub fn validate_stock_note_with_context(
+    raw_arguments: &str,
+    clause: &ClauseInput,
+    registry: &ClauseRegistry,
+    language: ReviewLanguage,
+    rubric: Option<&Rubric>,
+    turn: u32,
+    elapsed_s: f64,
+) -> Result<SavedNote, String> {
+    let quotes: Vec<&str> = registry.spans.iter().map(|s| s.quote.as_str()).collect();
+    validate_stock_note_inner(
+        raw_arguments,
+        &clause.id,
+        &clause.text_sha256,
+        &clause.text,
+        &quotes,
+        language,
+        rubric,
+        turn,
+        elapsed_s,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_stock_note_inner(
+    raw_arguments: &str,
+    expected_clause_id: &str,
+    clause_sha256: &str,
+    clause_text: &str,
+    evidence_quotes: &[&str],
+    language: ReviewLanguage,
+    rubric: Option<&Rubric>,
+    turn: u32,
+    elapsed_s: f64,
+    check_fresh_tags: bool,
+) -> Result<SavedNote, String> {
     let Some(clause_num) = parse_positive_clause_number(expected_clause_id) else {
         return Err(format!("Save the current clause {expected_clause_id}."));
     };
@@ -2344,6 +2539,9 @@ pub fn validate_stock_note(
         .ok_or_else(|| "Supply the note in body.".to_owned())?;
     if body.trim().is_empty() {
         return Err("Supply the note in body.".to_owned());
+    }
+    if check_fresh_tags {
+        check_residual_control_markers("note body", body, clause_text, evidence_quotes)?;
     }
     if language.for_clause(clause_num) == ClauseLanguage::Japanese && !contains_japanese(body) {
         return Err(format!(

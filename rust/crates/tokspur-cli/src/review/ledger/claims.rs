@@ -28,6 +28,8 @@ enum Claim {
     Approval,
     // Permission to act without consent is distinct from inability to approve.
     ConsentWaiver,
+    UniversalCause,
+    UniversalCircumstance,
 }
 
 impl Claim {
@@ -64,6 +66,7 @@ impl Claim {
                     .iter()
                     .any(|v| word.starts_with(v))
             }
+            Self::UniversalCause | Self::UniversalCircumstance => false,
         }
     }
 
@@ -74,6 +77,7 @@ impl Claim {
             Self::Decision => &["判断", "決定", "裁定", "確定"],
             Self::Choice => &["選定", "選択", "指定", "指名"],
             Self::Approval | Self::ConsentWaiver => &["承認", "承諾", "同意", "許可", "認可"],
+            Self::UniversalCause | Self::UniversalCircumstance => &[],
         }
     }
 
@@ -87,6 +91,12 @@ impl Claim {
             }
             Self::ConsentWaiver => {
                 "The cited evidence does not waive this party's consent. Check whose consent is waived."
+            }
+            Self::UniversalCause => {
+                "The evidence does not state that the obligation or liability applies regardless of cause or fault. Remove unstated universal cause qualifiers or describe the omission."
+            }
+            Self::UniversalCircumstance => {
+                "The evidence does not state universal or without-exception scope. Remove unstated universal qualifiers or describe the omission."
             }
             Self::Decision if referral => {
                 "The evidence describes referral or reporting. State the referral and its risk without assigning decision authority."
@@ -376,7 +386,14 @@ fn attribution(raw: &str, words: &[&str]) -> Option<Source> {
     {
         return Some(Source::Contract);
     }
-    let words = words.strip_prefix(&["the"]).unwrap_or(words);
+    let words = words
+        .strip_prefix(&["the"])
+        .or_else(|| words.strip_prefix(&["our"]))
+        .unwrap_or(words);
+    let ja_head = ["当社の", "弊社の", "自社の"]
+        .iter()
+        .find_map(|p| raw.strip_prefix(p))
+        .unwrap_or(raw);
     let policy = matches!(
         words,
         [
@@ -396,13 +413,13 @@ fn attribution(raw: &str, words: &[&str]) -> Option<Source> {
             ..
         ] | [
             "under",
-            "the",
+            "the" | "our",
             "policy" | "statute" | "standard" | "law",
             ..
         ] | [
             "according",
             "to",
-            "the",
+            "the" | "our",
             "policy" | "statute" | "standard" | "law",
             ..
         ]
@@ -421,7 +438,7 @@ fn attribution(raw: &str, words: &[&str]) -> Option<Source> {
     ]
     .iter()
     .any(|name| {
-        raw.strip_prefix(name).is_some_and(|rest| {
+        ja_head.strip_prefix(name).is_some_and(|rest| {
             ["は", "が", "では", "によれば", "によると", "上"]
                 .iter()
                 .any(|s| rest.starts_with(s))
@@ -458,12 +475,16 @@ fn segments(text: &str) -> String {
     // following assertion. Other commas separate assertions.
     for prefix in [
         "under the policy",
+        "under our policy",
         "under the statute",
         "under the standard",
+        "under our standard",
         "under the law",
         "according to the policy",
+        "according to our policy",
         "according to the statute",
         "according to the standard",
+        "according to our standard",
         "according to the law",
         "によれば",
         "によると",
@@ -788,6 +809,500 @@ fn subordinate(word: &str) -> bool {
     )
 }
 
+const EN_UNIVERSAL_CAUSE: &[&[&str]] = &[
+    &["regardless", "of", "cause"],
+    &["regardless", "of", "the", "cause"],
+    &["regardless", "of", "any", "cause"],
+    &["regardless", "of", "fault"],
+    &["irrespective", "of", "cause"],
+    &["irrespective", "of", "the", "cause"],
+    &["irrespective", "of", "any", "cause"],
+    &["irrespective", "of", "fault"],
+    &["irrespective", "of", "reason"],
+    &["irrespective", "of", "the", "reason"],
+    &["for", "any", "reason", "whatsoever"],
+    &["howsoever", "caused"],
+    &["whatever", "the", "cause"],
+];
+
+const EN_UNIVERSAL_CIRCUMSTANCE: &[&[&str]] = &[
+    &["under", "any", "circumstances"],
+    &["under", "all", "circumstances"],
+    &["in", "all", "circumstances"],
+    &["in", "any", "circumstances"],
+    &["without", "exception"],
+    &["without", "exceptions"],
+    &["with", "no", "exception"],
+    &["with", "no", "exceptions"],
+];
+
+const EN_BLANKET_LIABILITY: &[&[&str]] = &[&["all", "liability", "whatsoever"]];
+
+const JA_UNIVERSAL_CAUSE: &[&str] = &[
+    "原因の如何を問わず",
+    "原因のいかんを問わず",
+    "事由の如何を問わず",
+    "事由のいかんを問わず",
+    "理由の如何を問わず",
+    "理由のいかんを問わず",
+    "原因の如何にかかわらず",
+    "原因のいかんにかかわらず",
+    "事由の如何にかかわらず",
+    "事由のいかんにかかわらず",
+    "理由の如何にかかわらず",
+    "理由のいかんにかかわらず",
+    "いかなる理由",
+    "いかなる事由",
+    "いかなる原因",
+];
+
+const JA_UNIVERSAL_CIRCUMSTANCE: &[&str] = &[
+    "いかなる場合も",
+    "いかなる場合にも",
+    "いかなる場合であっても",
+    "いかなる場合においても",
+    "例外なく",
+];
+
+const JA_BLANKET_LIABILITY: &[&str] = &["一切の責任"];
+
+fn tokenize_english_words_with_offsets(lower: &str) -> Vec<(&str, usize)> {
+    let bytes = lower.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric()
+                || (bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic()))
+        {
+            i += 1;
+        }
+        tokens.push((&lower[start..i], start));
+    }
+    tokens
+}
+
+fn is_english_negation_or_omission_token(words: &[&str], idx: usize) -> bool {
+    let w = words[idx];
+    if w == "not" && words.get(idx + 1) == Some(&"only") {
+        return false;
+    }
+    if denial(w)
+        || matches!(
+            w,
+            "nor"
+                | "none"
+                | "nothing"
+                | "nowhere"
+                | "omit"
+                | "omits"
+                | "omitted"
+                | "omitting"
+                | "omission"
+                | "lack"
+                | "lacks"
+                | "lacking"
+                | "lacked"
+                | "absent"
+                | "absence"
+                | "missing"
+                | "silent"
+                | "silence"
+                | "unspecified"
+                | "undefined"
+                | "unstated"
+                | "unmentioned"
+                | "unclear"
+                | "whether"
+        )
+    {
+        return true;
+    }
+    matches!(w, "fail" | "fails" | "failed") && words.get(idx + 1) == Some(&"to")
+}
+
+fn is_intro_attribution_only(words: &[&str]) -> bool {
+    matches!(
+        words,
+        [] | [
+            "under",
+            "the" | "our" | "this",
+            "policy" | "statute" | "standard" | "law" | "contract" | "agreement" | "clause"
+        ] | [
+            "according",
+            "to",
+            "the" | "our" | "this",
+            "policy" | "statute" | "standard" | "law" | "contract" | "agreement" | "clause"
+        ]
+    )
+}
+
+fn english_universal_negated_or_omitted(
+    seg: &str,
+    tokens: &[(&str, usize)],
+    words: &[&str],
+    q_start: usize,
+    q_end: usize,
+) -> bool {
+    let mut clause_start = 0usize;
+    for idx in 0..q_start {
+        if (matches!(words[idx], "and" | "or" | "nor") && !joint_subject(words, idx))
+            || words[idx] == "so"
+        {
+            clause_start = idx + 1;
+        }
+    }
+    let sub_lead = matches!(
+        words.get(clause_start..q_start),
+        Some(
+            [
+                "if" | "when" | "unless" | "although" | "though" | "where",
+                ..
+            ] | ["even", "if" | "when" | "though", ..]
+        )
+    );
+    if sub_lead {
+        let start_byte = tokens[clause_start].1;
+        let q_byte = tokens[q_start].1;
+        if let Some(rel_comma) = seg[start_byte..q_byte].find(',') {
+            let comma_byte = start_byte + rel_comma;
+            let after_comma = (clause_start..q_start).find(|&k| tokens[k].1 > comma_byte);
+            if let Some(ac_idx) = after_comma
+                && q_start.saturating_sub(ac_idx) >= 2
+            {
+                clause_start = ac_idx;
+            }
+        }
+    }
+
+    let before = &words[clause_start..q_start];
+    if (0..before.len()).any(|k| is_english_negation_or_omission_token(before, k)) {
+        return true;
+    }
+
+    let clause_end = (q_end..words.len())
+        .find(|&idx| {
+            (matches!(words[idx], "and" | "or" | "nor") && !joint_subject(words, idx))
+                || matches!(
+                    words[idx],
+                    "but"
+                        | "so"
+                        | "because"
+                        | "which"
+                        | "meaning"
+                        | "leaving"
+                        | "making"
+                        | "creating"
+                        | "exposing"
+                        | "allowing"
+                        | "permitting"
+                        | "forcing"
+                        | "requiring"
+                )
+        })
+        .unwrap_or(words.len());
+    let tail = &words[q_end..clause_end];
+    let head_end = tail.len().min(7);
+    let tail_head = &tail[..head_end];
+    if tail_head.iter().any(|w| {
+        matches!(
+            *w,
+            "unspecified"
+                | "undefined"
+                | "unstated"
+                | "unmentioned"
+                | "unclear"
+                | "absent"
+                | "missing"
+                | "omitted"
+                | "excluded"
+                | "inapplicable"
+        )
+    }) || tail_head.windows(2).any(|pair| {
+        pair[0] == "not"
+            && matches!(
+                pair[1],
+                "stated"
+                    | "specified"
+                    | "defined"
+                    | "provided"
+                    | "mentioned"
+                    | "included"
+                    | "addressed"
+                    | "applicable"
+                    | "imposed"
+                    | "required"
+                    | "permitted"
+                    | "allowed"
+            )
+    }) || tail_head.windows(3).any(|tri| {
+        matches!(tri[0], "does" | "do")
+            && tri[1] == "not"
+            && matches!(tri[2], "apply" | "exist" | "appear")
+    }) {
+        return true;
+    }
+
+    if is_intro_attribution_only(before) {
+        let pred_end = tail
+            .iter()
+            .position(|w| {
+                matches!(
+                    *w,
+                    "if" | "when" | "unless" | "although" | "though" | "where" | "even"
+                )
+            })
+            .unwrap_or(tail.len());
+        let pred = &tail[..pred_end];
+        if (0..pred.len()).any(|k| is_english_negation_or_omission_token(pred, k)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn japanese_universal_negated_or_omitted(seg: &str, pat_end: usize) -> bool {
+    const JA_OMISSION_OR_NEGATION_MARKERS: &[&str] = &[
+        "記載はない",
+        "記載がない",
+        "記載はなく",
+        "記載がなく",
+        "記載はありません",
+        "記載がありません",
+        "記載されておらず",
+        "記載されていない",
+        "記載されていません",
+        "定めはない",
+        "定めがない",
+        "定めはなく",
+        "定めがなく",
+        "定めはありません",
+        "定めがありません",
+        "定められておらず",
+        "定められていない",
+        "定められていません",
+        "規定はない",
+        "規定がない",
+        "規定はなく",
+        "規定がなく",
+        "規定はありません",
+        "規定がありません",
+        "規定されておらず",
+        "規定されていない",
+        "規定されていません",
+        "明記はない",
+        "明記がない",
+        "明記はなく",
+        "明記がなく",
+        "明記されておらず",
+        "明記されていない",
+        "明記されていません",
+        "言及はない",
+        "言及がない",
+        "言及されておらず",
+        "言及されていない",
+        "触れていない",
+        "触れられていない",
+        "とはいえない",
+        "とは言えない",
+        "とは限らない",
+        "わけではない",
+        "わけではなく",
+        "わけではありません",
+        "ものではない",
+        "ものではなく",
+        "ものではありません",
+        "ではなく",
+        "おらず",
+        "不明",
+        "欠落",
+        "欠如",
+        "不存在",
+    ];
+    let after = seg[pat_end..].trim_start_matches(['、', ' ', '」', '』', '"', '”']);
+    let mut cut = after.len();
+    for boundary in [
+        "ため、",
+        "ので、",
+        "ことから",
+        "結果、",
+        "ものの、",
+        "けれども",
+    ] {
+        if let Some(idx) = after.find(boundary) {
+            cut = cut.min(idx);
+        }
+    }
+    for (pos, _) in after.match_indices("ため") {
+        if !after[pos + "ため".len()..].starts_with('ら') {
+            cut = cut.min(pos);
+            break;
+        }
+    }
+    for (pos, _) in after.match_indices("ので") {
+        if !after[pos + "ので".len()..].starts_with(['は', 'も']) {
+            cut = cut.min(pos);
+            break;
+        }
+    }
+    let predicate_tail = &after[..cut];
+    if JA_OMISSION_OR_NEGATION_MARKERS
+        .iter()
+        .any(|m| predicate_tail.contains(m))
+    {
+        return true;
+    }
+    for sub in predicate_tail.split('、') {
+        let trimmed = sub.trim().trim_end_matches(['。', '」', '』', '"', '”']);
+        if trimmed.is_empty()
+            || trimmed.ends_with("問わず")
+            || trimmed.ends_with("かかわらず")
+            || trimmed.ends_with("例外なく")
+        {
+            continue;
+        }
+        if [
+            "ない",
+            "ません",
+            "ませんでした",
+            "なかった",
+            "ず",
+            "ぬ",
+            "になく",
+            "がなく",
+            "はなく",
+            "ことなく",
+        ]
+        .iter()
+        .any(|neg| trimmed.ends_with(neg))
+        {
+            return true;
+        }
+        if [
+            "負担し",
+            "負い",
+            "適用され",
+            "課され",
+            "求められ",
+            "生じ",
+            "発生し",
+        ]
+        .iter()
+        .any(|aff| trimmed.ends_with(aff))
+        {
+            return false;
+        }
+    }
+    false
+}
+
+fn split_universal_contrast_units(segmented: &str) -> Vec<&str> {
+    let mut units = Vec::new();
+    for line in segmented.split(['.', ';', '\n', '。', '；']) {
+        let mut rest = line.trim();
+        while !rest.is_empty() {
+            let next_split = [", but ", " but ", "が、"]
+                .iter()
+                .filter_map(|sep| rest.find(sep).map(|idx| (idx, sep.len())))
+                .min_by_key(|(idx, _)| *idx);
+            if let Some((idx, sep_len)) = next_split {
+                let head = rest[..idx].trim();
+                if !head.is_empty() {
+                    units.push(head);
+                }
+                rest = rest[idx + sep_len..].trim();
+            } else {
+                units.push(rest);
+                break;
+            }
+        }
+    }
+    units
+}
+
+fn visit_universal_scope(
+    segmented: &str,
+    source: Option<Source>,
+    mut emit: impl FnMut(Source, Assertion),
+) {
+    let mk_assertion = |kind: Claim| Assertion {
+        kind,
+        scope: consent::Scope::default(),
+        party: None,
+        recheck_consent: true,
+        negated: false,
+        ambiguous: false,
+    };
+    for seg in split_universal_contrast_units(segmented) {
+        let tokens = tokenize_english_words_with_offsets(seg);
+        let words: Vec<&str> = tokens.iter().map(|(w, _)| *w).collect();
+        let origin = attribution(seg, &words)
+            .or(source)
+            .unwrap_or(Source::Contract);
+        if source.is_some_and(|s| s != origin) {
+            continue;
+        }
+
+        for (patterns, kind, also_supports_cause) in [
+            (EN_UNIVERSAL_CAUSE, Claim::UniversalCause, false),
+            (
+                EN_UNIVERSAL_CIRCUMSTANCE,
+                Claim::UniversalCircumstance,
+                false,
+            ),
+            (EN_BLANKET_LIABILITY, Claim::UniversalCircumstance, true),
+        ] {
+            for pat in patterns {
+                for start in 0..words.len() {
+                    if words[start..].starts_with(pat)
+                        && !english_universal_negated_or_omitted(
+                            seg,
+                            &tokens,
+                            &words,
+                            start,
+                            start + pat.len(),
+                        )
+                    {
+                        emit(origin, mk_assertion(kind));
+                        if also_supports_cause && source.is_some() {
+                            emit(origin, mk_assertion(Claim::UniversalCause));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (patterns, kind, also_supports_cause) in [
+            (JA_UNIVERSAL_CAUSE, Claim::UniversalCause, false),
+            (
+                JA_UNIVERSAL_CIRCUMSTANCE,
+                Claim::UniversalCircumstance,
+                false,
+            ),
+            (JA_BLANKET_LIABILITY, Claim::UniversalCircumstance, true),
+        ] {
+            for pat in patterns {
+                let mut offset = 0usize;
+                while let Some(rel) = seg[offset..].find(pat) {
+                    let end = offset + rel + pat.len();
+                    offset = end;
+                    if !japanese_universal_negated_or_omitted(seg, end) {
+                        emit(origin, mk_assertion(kind));
+                        if also_supports_cause && source.is_some() {
+                            emit(origin, mk_assertion(Claim::UniversalCause));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Findings and their citations go through exactly the same attribution and
 // predicate boundaries. Unmarked evidence belongs to its containing source.
 fn visit(
@@ -797,7 +1312,11 @@ fn visit(
     mut emit: impl FnMut(Source, Assertion),
 ) -> bool {
     let mut referral = false;
-    for part in segments(text)
+    let segmented = segments(text);
+    if guards.forbid_fault_attribution || guards.require_express_cap_for_unlimited {
+        visit_universal_scope(&segmented, source, &mut emit);
+    }
+    for part in segmented
         .split(['.', ';', ',', '\n', '。', '；', '、'])
         .map(str::trim)
         .filter(|s| !s.is_empty())

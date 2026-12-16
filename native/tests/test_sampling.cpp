@@ -1,5 +1,9 @@
 #include "tokspur/sampling.hpp"
 #include "tokspur/gguf.hpp"
+#include "tokspur/prepared_sampling.hpp"
+#include "tokspur/response.hpp"
+#include "tokspur/tokenizer.hpp"
+#include "tokspur/utf8_mask.hpp"
 
 #include <algorithm>
 #include <array>
@@ -450,6 +454,238 @@ int main() {
                           << (t_neon / t_sme2) << "x vs neon)";
             }
             std::cout << '\n';
+        }
+
+        // 8-state RFC 3629 UTF-8 continuation-state DFA and masked direct CPU sampling (#147).
+        {
+            using namespace tokspur;
+            // 1. Exhaustive 8 x 256 byte transition verification matching ResponseParser::accept_control_utf8.
+            for (uint32_t b = 0; b < 256; ++b) {
+                const uint8_t expected0 =
+                    (b >= 0x01 && b <= 0x7F) ? 0u :
+                    (b >= 0xC2 && b <= 0xDF) ? 1u :
+                    (b == 0xE0) ? 4u :
+                    ((b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF)) ? 2u :
+                    (b == 0xED) ? 5u :
+                    (b == 0xF0) ? 6u :
+                    (b >= 0xF1 && b <= 0xF3) ? 3u :
+                    (b == 0xF4) ? 7u : kUtf8InvalidState;
+                require(utf8_dfa_step(0u, uint8_t(b)) == expected0, "UTF-8 DFA state 0 mismatch");
+                require(utf8_dfa_step(1u, uint8_t(b)) == ((b >= 0x80 && b <= 0xBF) ? 0u : kUtf8InvalidState), "UTF-8 DFA state 1 mismatch");
+                require(utf8_dfa_step(2u, uint8_t(b)) == ((b >= 0x80 && b <= 0xBF) ? 1u : kUtf8InvalidState), "UTF-8 DFA state 2 mismatch");
+                require(utf8_dfa_step(3u, uint8_t(b)) == ((b >= 0x80 && b <= 0xBF) ? 2u : kUtf8InvalidState), "UTF-8 DFA state 3 mismatch");
+                require(utf8_dfa_step(4u, uint8_t(b)) == ((b >= 0xA0 && b <= 0xBF) ? 1u : kUtf8InvalidState), "UTF-8 DFA state 4 (0xE0 overlong) mismatch");
+                require(utf8_dfa_step(5u, uint8_t(b)) == ((b >= 0x80 && b <= 0x9F) ? 1u : kUtf8InvalidState), "UTF-8 DFA state 5 (0xED surrogate) mismatch");
+                require(utf8_dfa_step(6u, uint8_t(b)) == ((b >= 0x90 && b <= 0xBF) ? 2u : kUtf8InvalidState), "UTF-8 DFA state 6 (0xF0 overlong) mismatch");
+                require(utf8_dfa_step(7u, uint8_t(b)) == ((b >= 0x80 && b <= 0x8F) ? 2u : kUtf8InvalidState), "UTF-8 DFA state 7 (0xF4 ceiling) mismatch");
+            }
+            require(utf8_dfa_step(8u, 0x41u) == kUtf8InvalidState, "out-of-range UTF-8 state accepted");
+
+            // 2. Build a GGUF BPE vocabulary with all 256 byte singletons, multi-byte CJK/emoji pieces,
+            //    control tokens (types 3 and 4), and reserved [PAD...] entries.
+            std::vector<std::string> owned_spellings;
+            std::vector<uint64_t> token_types;
+            for (uint32_t b = 0; b < 256; ++b) {
+                const char raw_b = static_cast<char>(b);
+                owned_spellings.push_back(byte_level_encode(std::string_view(&raw_b, 1)));
+                token_types.push_back(1u);
+            }
+            const auto add_bpe = [&](std::string_view raw_bytes) -> uint32_t {
+                const auto id = uint32_t(owned_spellings.size());
+                owned_spellings.push_back(byte_level_encode(raw_bytes));
+                token_types.push_back(1u);
+                return id;
+            };
+            const auto add_special = [&](std::string_view literal, uint64_t kind) -> uint32_t {
+                const auto id = uint32_t(owned_spellings.size());
+                owned_spellings.emplace_back(literal);
+                token_types.push_back(kind);
+                return id;
+            };
+            const uint32_t id_nihon_lead2 = add_bpe("\xE6\x97");         // first 2 bytes of "日" (0 -> 1)
+            const uint32_t id_cross_cjk = add_bpe("\x97\xA5\xE8");       // tail of "日" + lead of "語" (2 -> 2)
+            const uint32_t id_go_tail2 = add_bpe("\xAA\x9E");            // last 2 bytes of "語" (2 -> 0)
+            const uint32_t id_emoji_lead2 = add_bpe("\xF0\x9F");         // first 2 bytes of "🚀" (0 -> 2)
+            const uint32_t id_emoji_tail2 = add_bpe("\x9A\x80");         // last 2 bytes of "🚀" (2 -> 0)
+            const uint32_t id_overlong_e0 = add_bpe("\xE0\x80\xAF");     // overlong '/' (invalid everywhere)
+            const uint32_t id_surrogate_ed = add_bpe("\xED\xA0\x80");    // U+D800 surrogate (invalid everywhere)
+            const uint32_t id_overlong_f0 = add_bpe("\xF0\x80\x80\x80"); // overlong 4-byte (invalid everywhere)
+            const uint32_t id_overflow_f4 = add_bpe("\xF4\x90\x80\x80"); // U+110000 > U+10FFFF (invalid everywhere)
+            const uint32_t id_max_scalar = add_bpe("\xF4\x8F\xBF\xBF");  // U+10FFFF (0 -> 0)
+            const uint32_t id_im_end = add_special("<|im_end|>", 3u);
+            const uint32_t id_tool_call = add_special("<tool_call>", 4u);
+            const uint32_t id_think_close = add_special("</think>", 4u);
+            const uint32_t pad_num = uint32_t(owned_spellings.size());
+            const uint32_t id_pad_matching = add_special("[PAD" + std::to_string(pad_num) + "]", 1u);
+            const uint32_t id_pad_unused = add_special("[PAD_RESERVED]", 5u);
+
+            std::vector<std::string_view> spelling_views;
+            spelling_views.reserve(owned_spellings.size());
+            for (const auto& s : owned_spellings) spelling_views.emplace_back(s);
+            const auto mask = Utf8TokenMask::from_gguf(spelling_views, token_types);
+            require(mask.enabled() && mask.vocabulary() == owned_spellings.size(), "Utf8TokenMask::from_gguf failed");
+
+            // 0x00 rejected in all states; ASCII 0x41 ('A') allowed only at s == 0.
+            for (uint8_t s = 0; s < kUtf8StateCount; ++s) {
+                require(!mask.allows(s, 0x00u), "NUL byte allowed by UTF-8 mask");
+                require(mask.allows(s, 0x41u) == (s == 0u), "ASCII byte state gating wrong");
+                require(!mask.allows(s, id_overlong_e0) && !mask.allows(s, id_surrogate_ed) &&
+                        !mask.allows(s, id_overlong_f0) && !mask.allows(s, id_overflow_f4),
+                        "overlong or surrogate multi-byte token allowed");
+                require(!mask.allows(s, id_pad_matching) && !mask.allows(s, id_pad_unused),
+                        "reserved [PAD] slot allowed by UTF-8 mask");
+                require(mask.allows(s, id_im_end) == (s == 0u) &&
+                        mask.allows(s, id_tool_call) == (s == 0u) &&
+                        mask.allows(s, id_think_close) == (s == 0u),
+                        "control token must be allowed only at clean boundary s == 0");
+            }
+            require(mask.next_state(0u, id_im_end) == 0u && mask.next_state(0u, id_max_scalar) == 0u,
+                    "clean boundary transition wrong");
+            require(mask.next_state(0u, id_nihon_lead2) == 1u && mask.next_state(1u, 0xA5u) == 0u,
+                    "split 3-byte Japanese '日' transition wrong");
+            require(mask.next_state(0u, 0xE6u) == 2u &&
+                    mask.next_state(2u, id_cross_cjk) == 2u &&
+                    mask.next_state(2u, id_go_tail2) == 0u,
+                    "cross-scalar Japanese '日語' multi-byte transition wrong");
+            require(mask.next_state(0u, id_emoji_lead2) == 2u && mask.next_state(2u, id_emoji_tail2) == 0u,
+                    "split 4-byte emoji '🚀' transition wrong");
+
+            // 3. Verify advance_committed repair parity against ResponseParser::accept_control_utf8 across all 8 states.
+            const std::array<std::string_view, 8> state_prefixes{{
+                "", "\xC2", "\xE1", "\xF1", "\xE0", "\xED", "\xF0", "\xF4"
+            }};
+            const std::array<std::pair<uint32_t, std::string_view>, 12> probes{{
+                {0x41u, "A"},
+                {0x00u, std::string_view("\x00", 1)},
+                {0x80u, "\x80"},
+                {0x90u, "\x90"},
+                {0xA5u, "\xA5"},
+                {0xE6u, "\xE6"},
+                {0xEDu, "\xED"},
+                {0xF0u, "\xF0"},
+                {0xF4u, "\xF4"},
+                {id_nihon_lead2, "\xE6\x97"},
+                {id_cross_cjk, "\x97\xA5\xE8"},
+                {id_emoji_lead2, "\xF0\x9F"},
+            }};
+            for (uint8_t s = 0; s < kUtf8StateCount; ++s) {
+                require(utf8_dfa_advance_bytes(0u, state_prefixes[s]) == s, "test state prefix mismatch");
+                for (const auto& [tok_id, raw_tok] : probes) {
+                    const uint8_t end_state = mask.advance_committed(s, tok_id);
+                    ResponseParser parser({}, false, {}, false, true);
+                    parser.enable_control_tokens();
+                    if (!state_prefixes[s].empty()) static_cast<void>(parser.feed(state_prefixes[s]));
+                    static_cast<void>(parser.feed(raw_tok));
+                    require(parser.has_incomplete_utf8() == (end_state != 0u),
+                            "advance_committed incomplete-UTF8 parity mismatch with ResponseParser");
+                }
+            }
+
+            // 4. Direct top_k=20 sampling where ranks 0..44 are invalid mid-UTF-8 continuations and rank 45 is valid (0xA5):
+            //    rank 45 is selected cleanly with no nonfinite-logit error, assembling valid Japanese UTF-8 with zero U+FFFD.
+            std::vector<float> mid_utf8_logits(owned_spellings.size(), -30.0f);
+            // Put 45 invalid candidates in state 1 (ASCII 0x21..0x49, lead bytes, control tokens, overlongs) at top ranks 0..44.
+            std::vector<uint32_t> top_invalid;
+            for (uint32_t b = 0x21u; b <= 0x49u; ++b) top_invalid.push_back(b); // 41 ASCII tokens
+            top_invalid.push_back(id_im_end);
+            top_invalid.push_back(id_tool_call);
+            top_invalid.push_back(0xE6u);
+            top_invalid.push_back(0x00u);
+            require(top_invalid.size() == 45u, "expected 45 invalid top-ranked tokens");
+            for (size_t rank = 0; rank < top_invalid.size(); ++rank) {
+                mid_utf8_logits[top_invalid[rank]] = 50.0f - float(rank) * 0.5f;
+            }
+            // Rank 45 is valid continuation byte 0xA5 (completing "\xE6\x97" -> "日").
+            mid_utf8_logits[0xA5u] = 20.0f;
+            const SamplingPolicy jp_policy{1.0, 20, 0.95, 0.0};
+            const Utf8MaskView state1_view{&mask, 1u};
+            const auto masked_dist = sampling_distribution(mid_utf8_logits, jp_policy, state1_view);
+            for (uint32_t id : masked_dist.support()) {
+                require(mask.allows(1u, id), "masked top_k=20 distribution admitted invalid UTF-8 continuation");
+            }
+            require(!masked_dist.support().empty() && masked_dist.support()[0] == 0xA5u,
+                    "rank-45 valid continuation was not promoted to rank 0 after UTF-8 filtering");
+            {
+                const SamplingPolicy single_valid_policy{1.0, 1, 1.0, 0.0};
+                SamplingRng rng(123);
+                const uint32_t chosen = sample(sampling_distribution(mid_utf8_logits, single_valid_policy, state1_view), rng);
+                require(chosen == 0xA5u, "rank-45 valid continuation not selected under top_k=1");
+                const std::string assembled = std::string("\xE6\x97", 2) + static_cast<char>(chosen);
+                require(assembled == "日" && replace_invalid_utf8(assembled).find("\xef\xbf\xbd") == std::string::npos,
+                        "assembled Japanese scalar contained U+FFFD");
+            }
+
+            // Greedy temperature == 0 must remain 100% untouched even when state1_view is passed.
+            {
+                const auto greedy_dist = sampling_distribution(mid_utf8_logits, {0.0, 20, 0.95, 0.0}, state1_view);
+                support(greedy_dist, {top_invalid[0]});
+            }
+
+            // SamplingRowScan fast path parity (both with valid candidates and with 0-valid-candidates fallback).
+            {
+                auto scan = SamplingRowScan::inspect(mid_utf8_logits, [] {});
+                const auto scanned_dist = sampling_distribution_after_scan(mid_utf8_logits, jp_policy, scan, state1_view);
+                require(std::ranges::equal(scanned_dist.support(), masked_dist.support()) &&
+                        std::ranges::equal(scanned_dist.support_probabilities(), masked_dist.support_probabilities()),
+                        "sampling_distribution_after_scan diverged under UTF-8 mask");
+
+                // Build a mask where NO token is valid in state 1 (only control tokens in vocab).
+                const std::array<std::string_view, 3> ctrl_only_raw{"<a/>", "<b/>", "<c/>"};
+                const std::array<uint32_t, 3> ctrl_only_types{3u, 4u, 3u};
+                const auto empty_s1_mask = Utf8TokenMask::from_raw_bytes(ctrl_only_raw, ctrl_only_types);
+                const std::array<float, 3> ctrl_logits{3.0f, 2.0f, 1.0f};
+                const auto unmasked_ctrl = sampling_distribution(ctrl_logits, {1.0, 2, 1.0, 0.0});
+                const auto fallback_ctrl = sampling_distribution(ctrl_logits, {1.0, 2, 1.0, 0.0}, {&empty_s1_mask, 1u});
+                require(std::ranges::equal(fallback_ctrl.support(), unmasked_ctrl.support()) &&
+                        std::ranges::equal(fallback_ctrl.support_probabilities(), unmasked_ctrl.support_probabilities()),
+                        "0-valid-tokens row failed to fall back cleanly to unmasked distribution");
+                auto fb_scan = SamplingRowScan::inspect(ctrl_logits, [] {});
+                const auto fb_scanned = sampling_distribution_after_scan(ctrl_logits, {1.0, 2, 1.0, 0.0}, fb_scan, {&empty_s1_mask, 1u});
+                require(std::ranges::equal(fb_scanned.support(), unmasked_ctrl.support()) &&
+                        std::ranges::equal(fb_scanned.support_probabilities(), unmasked_ctrl.support_probabilities()),
+                        "0-valid-tokens scanned row failed to fall back cleanly");
+            }
+
+            // Full-vocabulary top_k == 0 radix ranking (float) vs comparison sort (double) parity under UTF-8 mask,
+            // and nonfinite/subnormal rejection on masked-out entries.
+            {
+                constexpr size_t kWide = 4099;
+                std::vector<std::string_view> wide_raw(kWide);
+                std::vector<uint32_t> wide_types(kWide, 1u);
+                for (size_t i = 0; i < kWide; ++i) {
+                    if (i % 5 == 0) { wide_raw[i] = "<ctrl>"; wide_types[i] = 3u; }
+                    else if (i % 3 == 0) wide_raw[i] = "A";
+                    else if (i % 3 == 1) wide_raw[i] = "\x80";
+                    else wide_raw[i] = "\xA5\x9E";
+                }
+                const auto wide_mask = Utf8TokenMask::from_raw_bytes(wide_raw, wide_types);
+                std::vector<float> wide_f(kWide);
+                std::mt19937 wrng(0x55544638u);
+                for (size_t i = 0; i < kWide; ++i) {
+                    wide_f[i] = float(int(wrng() % 2049u) - 1024) * 0.015625f;
+                }
+                const std::vector<double> wide_d(wide_f.begin(), wide_f.end());
+                for (const uint8_t s : {uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(4), uint8_t(5)}) {
+                    for (const auto& pol : {SamplingPolicy{1.0, 0, 1.0, 0.0}, SamplingPolicy{0.8, 0, 0.92, 0.01}, SamplingPolicy{1.0, 20, 0.95, 0.0}}) {
+                        const auto df = sampling_distribution(wide_f, pol, {&wide_mask, s});
+                        const auto dd = sampling_distribution(wide_d, pol, {&wide_mask, s});
+                        require(std::ranges::equal(df.support(), dd.support()) &&
+                                std::ranges::equal(df.support_probabilities(), dd.support_probabilities()),
+                                "float radix / double sort diverged under UTF-8 mask");
+                        for (uint32_t id : df.support()) require(wide_mask.allows(s, id), "wide masked support contained invalid token");
+                    }
+                }
+                // Poisoning a masked-out token (index 0 is a control token, masked out at s == 1) with -inf/NaN/subnormal must STILL throw FormatError.
+                for (const float bad_val : {-std::numeric_limits<float>::infinity(),
+                                            std::numeric_limits<float>::infinity(),
+                                            std::numeric_limits<float>::quiet_NaN(),
+                                            std::numeric_limits<float>::denorm_min()}) {
+                    auto poisoned = wide_f;
+                    poisoned[0] = bad_val;
+                    rejected([&] { static_cast<void>(sampling_distribution(poisoned, {1.0, 20, 0.95, 0.0}, {&wide_mask, 1u})); });
+                    rejected([&] { static_cast<void>(sampling_distribution(poisoned, {1.0, 0, 0.95, 0.0}, {&wide_mask, 1u})); });
+                }
+            }
         }
 
         std::cout << "Owned sampling checks passed: " << checks << '\n';

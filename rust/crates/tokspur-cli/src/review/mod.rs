@@ -3,6 +3,7 @@
 
 pub mod corpus;
 pub mod deflate;
+pub mod docx_export;
 pub mod http;
 pub mod ingest;
 pub mod ledger;
@@ -24,7 +25,9 @@ use tokspur_sys::host::host_thermal_state;
 use tokspur_sys::stop_requested;
 
 use crate::error::CliError;
-use crate::layout::{ModelProfile, RuntimeLayout, ensure_no_symlink_components};
+use crate::layout::{
+    ModelProfile, RuntimeLayout, at_or_below_directory, ensure_no_symlink_components,
+};
 use crate::review::corpus::{Corpus, load_corpus_path};
 use crate::review::http::{ChatTurnOutcome, post_chat_completion};
 use crate::review::ingest::{DocumentFormat, ingest_document_file};
@@ -33,9 +36,9 @@ use crate::review::ledger::{
 };
 use crate::review::rubric::load_rubric_file;
 use crate::review::session::{
-    ClauseInput, LookupReceipt, PendingLookup, RejectionReceipt, RequestControls, ReviewMode,
-    SavedNote, SessionLock, SessionState, ensure_private_session_dir, json_f64, load_clauses_file,
-    validate_stock_note, write_private_atomic,
+    ClauseInput, LookupReceipt, PendingLookup, RequestControls, ReviewMode, SavedNote, SessionLock,
+    SessionState, ThinkingSchedule, ensure_private_session_dir, json_f64, load_clauses_file,
+    validate_stock_note_with_context, write_private_atomic,
 };
 use crate::state::{format_pretty_sorted_json, read_json_file};
 
@@ -50,6 +53,8 @@ pub struct ReviewOptions {
     pub session_dir: Option<PathBuf>,
     pub resume_dir: Option<PathBuf>,
     pub legacy_history_path: Option<PathBuf>,
+    pub export_docx_path: Option<PathBuf>,
+    pub docx_track_changes: bool,
     pub explicit_mode: Option<ReviewMode>,
     pub language: Option<ReviewLanguage>,
     pub port: Option<u16>,
@@ -59,6 +64,7 @@ pub struct ReviewOptions {
     pub top_p: Option<f64>,
     pub top_k: Option<u32>,
     pub thinking_budget: Option<u32>,
+    pub thinking_schedule: Option<ThinkingSchedule>,
     pub reasoning_effort: Option<String>,
     pub max_tokens: Option<u32>,
     pub max_rejections: u32,
@@ -78,6 +84,8 @@ impl Default for ReviewOptions {
             session_dir: None,
             resume_dir: None,
             legacy_history_path: None,
+            export_docx_path: None,
+            docx_track_changes: false,
             explicit_mode: None,
             language: None,
             port: None,
@@ -87,6 +95,7 @@ impl Default for ReviewOptions {
             top_p: None,
             top_k: None,
             thinking_budget: None,
+            thinking_schedule: None,
             reasoning_effort: None,
             max_tokens: None,
             max_rejections: 4,
@@ -129,6 +138,11 @@ impl fmt::Debug for ReviewOptions {
                 "legacy_history_path",
                 &self.legacy_history_path.as_ref().map(|_| "[redacted]"),
             )
+            .field(
+                "export_docx_path",
+                &self.export_docx_path.as_ref().map(|_| "[redacted]"),
+            )
+            .field("docx_track_changes", &self.docx_track_changes)
             .field("explicit_mode", &self.explicit_mode)
             .field("language", &self.language)
             .field("port", &self.port)
@@ -137,6 +151,7 @@ impl fmt::Debug for ReviewOptions {
                 &self.api_key_file.as_ref().map(|_| "[redacted]"),
             )
             .field("seed", &self.seed)
+            .field("thinking_schedule", &self.thinking_schedule)
             .field("max_rejections", &self.max_rejections)
             .field("no_stream", &self.no_stream)
             .field("warmup_count", &self.warmup_count)
@@ -167,6 +182,26 @@ pub fn run_review(
         return Err(CliError::Usage(
             "pass either --clauses <clauses.json> or --document <file>, not both".to_owned(),
         ));
+    }
+    if opts.docx_track_changes && opts.export_docx_path.is_none() {
+        return Err(CliError::Usage(
+            "--docx-track-changes requires --export-docx <file.docx>".to_owned(),
+        ));
+    }
+    if opts.export_docx_path.is_some() {
+        if opts.clauses_path.is_some() {
+            return Err(CliError::Usage(
+                "--export-docx requires a .docx source document (--document <file.docx>), not --clauses"
+                    .to_owned(),
+            ));
+        }
+        if let Some(ref doc_path) = opts.document_path
+            && !is_docx_path(doc_path)
+        {
+            return Err(CliError::Usage(
+                "--export-docx requires a .docx input document (--document <file.docx>)".to_owned(),
+            ));
+        }
     }
 
     let is_resume = opts.resume_dir.is_some();
@@ -244,6 +279,7 @@ pub fn run_review(
             let clauses_abs = resolve_clean_path(clauses_rel, "clauses file")?;
             let updated = load_clauses_file(&clauses_abs)?;
             loaded.document_format = DocumentFormat::ClausesJson;
+            loaded.source_document_path = None;
             inputs_changed |= loaded.clauses != updated;
             loaded.reconcile_clauses(updated)?;
         } else if let Some(doc_rel) = &opts.document_path {
@@ -253,6 +289,18 @@ pub fn run_review(
                 &ingested.to_extracted_clauses_json(),
             )?);
             loaded.document_format = ingested.format;
+            loaded.source_document_path = if ingested.format == DocumentFormat::Docx {
+                Some(
+                    doc_abs
+                        .to_str()
+                        .ok_or_else(|| {
+                            CliError::Validation("source .docx path must be valid UTF-8".to_owned())
+                        })?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
             inputs_changed |= loaded.clauses != ingested.clauses;
             loaded.reconcile_clauses(ingested.clauses)?;
         }
@@ -269,17 +317,32 @@ pub fn run_review(
                     .to_owned(),
             ));
         }
-        let (document_format, clauses) = if let Some(doc_rel) = &opts.document_path {
+        let (document_format, source_document_path, clauses) = if let Some(doc_rel) =
+            &opts.document_path
+        {
             let doc_abs = resolve_clean_path(doc_rel, "document file")?;
             let ingested = ingest_document_file(&doc_abs)?;
             extracted = Some(format_pretty_sorted_json(
                 &ingested.to_extracted_clauses_json(),
             )?);
-            (ingested.format, ingested.clauses)
+            let src_docx = if ingested.format == DocumentFormat::Docx {
+                Some(
+                    doc_abs
+                        .to_str()
+                        .ok_or_else(|| {
+                            CliError::Validation("source .docx path must be valid UTF-8".to_owned())
+                        })?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            (ingested.format, src_docx, ingested.clauses)
         } else if let Some(clauses_rel) = &opts.clauses_path {
             let clauses_abs = resolve_clean_path(clauses_rel, "clauses file")?;
             (
                 DocumentFormat::ClausesJson,
+                None,
                 load_clauses_file(&clauses_abs)?,
             )
         } else {
@@ -321,6 +384,7 @@ pub fn run_review(
                 opts.explicit_mode,
             )?;
             imported.document_format = document_format;
+            imported.source_document_path = source_document_path;
             if let Some(c) = corpus {
                 imported.corpus_sha256 = Some(c.corpus_sha256.clone());
                 imported.corpus = Some(c);
@@ -332,7 +396,7 @@ pub fn run_review(
             imported
         } else {
             let mode = opts.explicit_mode.unwrap_or(ReviewMode::Stock);
-            SessionState::new_with_options(
+            let mut created = SessionState::new_with_options(
                 mode,
                 language,
                 document_format,
@@ -340,7 +404,9 @@ pub fn run_review(
                 controls,
                 corpus,
                 rubric_pair,
-            )?
+            )?;
+            created.source_document_path = source_document_path;
+            created
         }
     };
     if !is_resume && session.mode == ReviewMode::EvidenceLedger {
@@ -359,6 +425,48 @@ pub fn run_review(
             "verification requires a new evidence-ledger session and a consistent mode".into(),
         ));
     }
+    let resolved_docx_export = if let Some(ref out_rel) = opts.export_docx_path {
+        let output_docx = resolve_clean_path(out_rel, "export docx output")?;
+        ensure_no_symlink_components(&output_docx, "export docx output")?;
+        if let RuntimeLayout::Staged(staged) = layout
+            && at_or_below_directory(&output_docx, &staged.package_dir)?
+        {
+            return Err(CliError::Validation(
+                "export docx output must be outside the immutable package directory".to_owned(),
+            ));
+        }
+        if session.document_format != DocumentFormat::Docx {
+            return Err(CliError::Usage(
+                "--export-docx requires a .docx review session (--document <file.docx>)".to_owned(),
+            ));
+        }
+        let source_docx = if let Some(ref doc_rel) = opts.document_path {
+            resolve_clean_path(doc_rel, "document file")?
+        } else if let Some(ref persisted) = session.source_document_path {
+            resolve_clean_path(Path::new(persisted), "source document file")?
+        } else {
+            return Err(CliError::Usage(
+                "session.json has no recorded source .docx path; pass --document <source.docx> alongside --export-docx"
+                    .to_owned(),
+            ));
+        };
+        ensure_no_symlink_components(&source_docx, "source document file")?;
+        if !is_docx_path(&source_docx) {
+            return Err(CliError::Usage(
+                "--export-docx requires a .docx source document (--document <file.docx>)"
+                    .to_owned(),
+            ));
+        }
+        if !source_docx.is_file() {
+            return Err(CliError::Validation(
+                "source .docx file not found; pass --document <source.docx>".to_owned(),
+            ));
+        }
+        Some((source_docx, output_docx))
+    } else {
+        None
+    };
+
     if session.mode == ReviewMode::EvidenceLedger {
         session.ensure_ledger_client_lookup(session.turns_completed.saturating_add(1))?;
     }
@@ -379,6 +487,14 @@ pub fn run_review(
             thermal_before,
             host_thermal_state().unwrap_or(thermal_before),
         )?;
+        if let Some((ref source_docx, ref output_docx)) = resolved_docx_export {
+            docx_export::export_reviewed_docx(&docx_export::DocxExportOptions {
+                source_docx,
+                session_dir: &session_dir,
+                output_docx,
+                track_changes: opts.docx_track_changes,
+            })?;
+        }
         writeln!(
             out,
             "Review complete ({} mode): {}/{} clauses saved in {:.2}s ({} turns).",
@@ -392,6 +508,14 @@ pub fn run_review(
             context: "stdout write failed".to_owned(),
             source,
         })?;
+        if let Some((_, ref output_docx)) = resolved_docx_export {
+            writeln!(out, "Exported reviewed .docx to {}.", output_docx.display()).map_err(
+                |source| CliError::Io {
+                    context: "stdout write failed".to_owned(),
+                    source,
+                },
+            )?;
+        }
         return Ok(0);
     }
 
@@ -451,7 +575,9 @@ pub fn run_review(
         .iter()
         .rev()
         .zip((1..=session.turns_completed).rev())
-        .take_while(|(r, turn)| r.turn == *turn && r.error.starts_with("incomplete_stream:"))
+        .take_while(|(r, turn)| {
+            r.turn == *turn && (r.message_omitted || r.error.starts_with("incomplete_stream:"))
+        })
         .count() as u32;
     let mut stop_reason = "turn_limit";
 
@@ -471,7 +597,8 @@ pub fn run_review(
             session.persist_checkpoint(&session_dir)?;
         }
 
-        let mut request_body = session.build_turn_request();
+        let mut request_body =
+            session.build_turn_request_with_context(consecutive_rejections, retry);
         if retry > 0 {
             verification::retry_request(&mut request_body, retry, session.controls.seed);
         }
@@ -501,11 +628,12 @@ pub fn run_review(
                         &partial_pretty,
                     )?;
                 }
-                session.rejections.push(RejectionReceipt {
-                    turn: next_turn,
-                    clause_id: current_clause.id.clone(),
-                    error: format!("incomplete_stream:{reason}"),
-                });
+                session.record_rejection(
+                    next_turn,
+                    current_clause.id.clone(),
+                    format!("incomplete_stream:{reason}"),
+                    true,
+                );
                 consecutive_rejections = consecutive_rejections.saturating_add(1);
                 session.persist_checkpoint(&session_dir)?;
                 if fatal || consecutive_rejections >= opts.max_rejections {
@@ -513,7 +641,7 @@ pub fn run_review(
                     break;
                 }
             }
-            ChatTurnOutcome::Completed(turn_res) => {
+            ChatTurnOutcome::Completed(mut turn_res) => {
                 session.prompt_tokens_total = session
                     .prompt_tokens_total
                     .saturating_add(turn_res.usage.prompt_tokens);
@@ -528,11 +656,12 @@ pub fn run_review(
                 write_private_atomic(&req_dir, &format!("{label}.response.json"), &resp_pretty)?;
 
                 if turn_res.tool_calls.is_empty() && turn_res.finish_reason == "length" {
-                    session.rejections.push(RejectionReceipt {
-                        turn: next_turn,
-                        clause_id: current_clause.id.clone(),
-                        error: "incomplete_stream:length_without_tool".into(),
-                    });
+                    session.record_rejection(
+                        next_turn,
+                        current_clause.id.clone(),
+                        "incomplete_stream:length_without_tool".into(),
+                        true,
+                    );
                     session.persist_checkpoint(&session_dir)?;
                     consecutive_rejections = consecutive_rejections.saturating_add(1);
                     retry = retry.saturating_add(1);
@@ -543,6 +672,32 @@ pub fn run_review(
                         break;
                     }
                     continue;
+                }
+                if turn_res.tool_calls.is_empty()
+                    && (turn_res.content.contains("<tool_call>")
+                        || turn_res.content.contains("</tool_call>"))
+                {
+                    session.record_rejection(
+                        next_turn,
+                        current_clause.id.clone(),
+                        "malformed_tool_call_tag".to_owned(),
+                        true,
+                    );
+                    consecutive_rejections = consecutive_rejections.saturating_add(1);
+                    retry = retry.saturating_add(1);
+                    session.cumulative_elapsed_s =
+                        base_elapsed + run_started.elapsed().as_secs_f64();
+                    session.persist_checkpoint(&session_dir)?;
+                    if consecutive_rejections >= opts.max_rejections
+                        || (session.controls.temperature == 0.0 && retry > 1)
+                    {
+                        stop_reason = "consecutive_rejections";
+                        break;
+                    }
+                    continue;
+                }
+                if turn_res.tool_calls.is_empty() {
+                    turn_res.content = strip_final_answer_wrappers(&turn_res.content);
                 }
                 // A cancelled or length-limited draft and its deliberate
                 // retry are not ordinary cache samples. Rebuild this from
@@ -556,6 +711,7 @@ pub fn run_review(
                         .any(|r| {
                             r.error.contains("repetition_cancelled")
                                 || r.error == "incomplete_stream:length_without_tool"
+                                || r.error == "malformed_tool_call_tag"
                         });
                 session
                     .typed
@@ -577,11 +733,12 @@ pub fn run_review(
                         (b"role".to_vec(), Json::from("user")),
                         (b"content".to_vec(), Json::from(nudge.as_str())),
                     ]));
-                    session.rejections.push(RejectionReceipt {
-                        turn: next_turn,
-                        clause_id: current_clause.id.clone(),
-                        error: "no_tool_call".to_owned(),
-                    });
+                    session.record_rejection(
+                        next_turn,
+                        current_clause.id.clone(),
+                        "no_tool_call".to_owned(),
+                        false,
+                    );
                     consecutive_rejections = consecutive_rejections.saturating_add(1);
                 } else if turn_res.tool_calls.len() > 1 {
                     let all_corpus_lookups = session.corpus.is_some()
@@ -611,11 +768,12 @@ pub fn run_review(
                                     session
                                         .messages
                                         .push(tool_reply_json(&call.id, &err_payload));
-                                    session.rejections.push(RejectionReceipt {
-                                        turn: next_turn,
-                                        clause_id: current_clause.id.clone(),
-                                        error: err_msg,
-                                    });
+                                    session.record_rejection(
+                                        next_turn,
+                                        current_clause.id.clone(),
+                                        err_msg,
+                                        false,
+                                    );
                                 }
                             }
                         }
@@ -636,11 +794,12 @@ pub fn run_review(
                                 .messages
                                 .push(tool_reply_json(&call.id, &err_payload));
                         }
-                        session.rejections.push(RejectionReceipt {
-                            turn: next_turn,
-                            clause_id: current_clause.id.clone(),
-                            error: err_msg.to_owned(),
-                        });
+                        session.record_rejection(
+                            next_turn,
+                            current_clause.id.clone(),
+                            err_msg.to_owned(),
+                            false,
+                        );
                         consecutive_rejections = consecutive_rejections.saturating_add(1);
                     }
                 } else {
@@ -664,11 +823,12 @@ pub fn run_review(
                             session
                                 .messages
                                 .push(tool_reply_json(&call.id, &err_payload));
-                            session.rejections.push(RejectionReceipt {
-                                turn: next_turn,
-                                clause_id: current_clause.id.clone(),
-                                error: err_msg,
-                            });
+                            session.record_rejection(
+                                next_turn,
+                                current_clause.id.clone(),
+                                err_msg,
+                                false,
+                            );
                             consecutive_rejections = consecutive_rejections.saturating_add(1);
                         }
                     }
@@ -717,6 +877,15 @@ pub fn run_review(
         )));
     }
 
+    if let Some((ref source_docx, ref output_docx)) = resolved_docx_export {
+        docx_export::export_reviewed_docx(&docx_export::DocxExportOptions {
+            source_docx,
+            session_dir: &session_dir,
+            output_docx,
+            track_changes: opts.docx_track_changes,
+        })?;
+    }
+
     writeln!(
         out,
         "Review complete ({} mode): {}/{} clauses saved in {:.2}s ({} turns, {} rejections).",
@@ -731,6 +900,14 @@ pub fn run_review(
         context: "stdout write failed".to_owned(),
         source,
     })?;
+    if let Some((_, ref output_docx)) = resolved_docx_export {
+        writeln!(out, "Exported reviewed .docx to {}.", output_docx.display()).map_err(
+            |source| CliError::Io {
+                context: "stdout write failed".to_owned(),
+                source,
+            },
+        )?;
+    }
     Ok(0)
 }
 
@@ -905,10 +1082,10 @@ fn handle_single_tool_call(
                     elapsed_s: elapsed_now,
                 }
             }
-            ReviewMode::Stock => validate_stock_note(
+            ReviewMode::Stock => validate_stock_note_with_context(
                 &call.arguments,
-                &current_clause.id,
-                &current_clause.text_sha256,
+                current_clause,
+                &pending.registry,
                 session.language,
                 session.rubric.as_ref(),
                 turn,
@@ -1142,6 +1319,9 @@ fn apply_optional_control_overrides(controls: &mut RequestControls, opts: &Revie
     if let Some(tb) = opts.thinking_budget {
         controls.thinking_budget = tb;
     }
+    if let Some(ts) = opts.thinking_schedule {
+        controls.thinking_schedule = ts;
+    }
     if let Some(re) = &opts.reasoning_effort {
         controls.reasoning_effort = re.clone();
     }
@@ -1151,6 +1331,31 @@ fn apply_optional_control_overrides(controls: &mut RequestControls, opts: &Revie
     if opts.no_stream {
         controls.stream = false;
     }
+}
+
+fn is_docx_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+}
+
+fn strip_final_answer_wrappers(content: &str) -> String {
+    if !content.contains("<final_answer>") && !content.contains("</final_answer>") {
+        return content.to_owned();
+    }
+    let mut cur = content.trim();
+    loop {
+        let next = cur
+            .strip_prefix("<final_answer>")
+            .or_else(|| cur.strip_prefix("</final_answer>"))
+            .or_else(|| cur.strip_suffix("</final_answer>"))
+            .or_else(|| cur.strip_suffix("<final_answer>"));
+        match next {
+            Some(stripped) => cur = stripped.trim(),
+            None => break,
+        }
+    }
+    cur.to_owned()
 }
 
 fn resolve_clean_path(input: &Path, label: &str) -> Result<PathBuf, CliError> {

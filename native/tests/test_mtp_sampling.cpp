@@ -218,6 +218,159 @@ int main() {
             try { static_cast<void>(draw_mtp_depth1_topk(bad_topk, {}, SamplingRng(1), 248320)); }
             catch (const FormatError&) { rejected_nonfinite = true; }
             check(rejected_nonfinite);
+
+            // UTF-8 continuation-state masking across GpuLogitTopKRow fast path (valid_in_top64 >= top_k),
+            // full-row fallback callback (valid_in_top64 < top_k with selected token outside top-64),
+            // MTP shortlist draws, and multi-token block-8 speculative verification mid-UTF-8 (#147).
+            {
+                constexpr uint32_t kVocab = 256;
+                std::vector<std::string_view> raw_tokens(kVocab, "A");
+                std::vector<uint32_t> token_types(kVocab, 1u);
+                // Tokens 0..69: ASCII 'A' (valid only at s == 0).
+                // Token 70: "<|im_end|>" control token (valid only at s == 0).
+                raw_tokens[70] = "<|im_end|>";
+                token_types[70] = 3u;
+                // Token 71: 3-byte Japanese lead "\xE6" ("日" byte 0: 0 -> 2).
+                raw_tokens[71] = "\xE6";
+                // Token 72: 4-byte emoji lead "\xF0\x9F" ("🚀" bytes 0..1: 0 -> 2).
+                raw_tokens[72] = "\xF0\x9F";
+                // Tokens 80..119: valid single continuation bytes "\x97" / "\xA5" (s -> s - 1 for s in 1..3).
+                for (uint32_t id = 80; id < 120; ++id) {
+                    raw_tokens[id] = (id & 1u) ? "\x97" : "\xA5";
+                }
+                const auto utf8_mask = Utf8TokenMask::from_raw_bytes(raw_tokens, token_types);
+                check(utf8_mask.enabled() && utf8_mask.vocabulary() == kVocab);
+
+                const SamplingPolicy pol20{1.0, 20, 0.95, 0.0};
+
+                // Case A: Fast path (valid_in_top64 >= 20): top 30 entries in top-64 are invalid at s == 1,
+                //         next 25 entries (ranks 30..54 in top-64) are valid continuations 80..104.
+                std::vector<float> fast_row0(kVocab, -40.0f), fast_row1(kVocab, -40.0f);
+                for (uint32_t r = 0; r < 30; ++r) fast_row0[r] = 30.0f - float(r) * 0.25f;
+                for (uint32_t j = 0; j < 25; ++j) fast_row0[80 + j] = 15.0f - float(j) * 0.25f;
+                // Row 1 (after completing UTF-8 scalar -> s == 0): ASCII 0..19 and control token 70 are valid!
+                for (uint32_t r = 0; r < 25; ++r) fast_row1[r] = 20.0f - float(r) * 0.25f;
+                fast_row1[70] = 21.0f;
+
+                const auto fast_topk0 = make_topk_row(fast_row0);
+                const auto fast_topk1 = make_topk_row(fast_row1);
+                uint32_t fallback_calls = 0;
+                struct TwoRowFallback {
+                    std::array<std::span<const float>, 2> rows;
+                    uint32_t* calls;
+                    static std::span<const float> read(void* raw, uint32_t idx) {
+                        auto& self = *static_cast<TwoRowFallback*>(raw);
+                        ++(*self.calls);
+                        return self.rows[idx];
+                    }
+                };
+                TwoRowFallback fast_fb{{{fast_row0, fast_row1}}, &fallback_calls};
+
+                for (uint64_t seed = 0; seed < 32; ++seed) {
+                    const SamplingRng rng0(seed);
+                    // Draft proposes an invalid ASCII token 0 (from unmasked draft) OR a masked draft draw.
+                    const auto masked_draft = draw_mtp_depth1_topk(fast_topk0, pol20, rng0, kVocab, {&utf8_mask, 1u});
+                    check(utf8_mask.allows(1u, masked_draft.token));
+                    const auto ref_draft = draw_mtp_depth1(fast_row0, pol20, rng0, kVocab, {&utf8_mask, 1u});
+                    check(masked_draft.token == ref_draft.token && masked_draft.random_after == ref_draft.random_after);
+
+                    const SampledPathUtf8Context ctx{&utf8_mask, 1u, TwoRowFallback::read, &fast_fb};
+                    const auto d_topk = decide_mtp_depth1_topk(100, 71, masked_draft, fast_topk0, fast_topk1, pol20, {}, ctx);
+                    const auto d_full = decide_mtp_depth1(100, 71, masked_draft, fast_row0, fast_row1, pol20, {}, ctx);
+                    check(fallback_calls == 0u);
+                    check(d_topk.accepted == 1u && d_topk.count == 2u);
+                    check(d_topk.accepted == d_full.accepted && d_topk.count == d_full.count && d_topk.random_after == d_full.random_after);
+                    for (uint32_t t = 0; t < d_topk.count; ++t) {
+                        check(d_topk.tokens[t].id == d_full.tokens[t].id &&
+                              d_topk.tokens[t].source_logit == d_full.tokens[t].source_logit);
+                    }
+                }
+
+                // Case B: Fallback path (valid_in_top64 < 20): 61 of the top-64 entries are invalid at s == 1
+                //         (only 3 valid tokens in top-64), while 25 valid continuations sit at ranks >= 64!
+                std::vector<float> slow_row0(kVocab, -50.0f);
+                for (uint32_t r = 0; r < 61; ++r) slow_row0[r] = 40.0f - float(r) * 0.25f;
+                slow_row0[80] = 24.5f;
+                slow_row0[81] = 24.25f;
+                slow_row0[82] = 24.0f;
+                // Valid continuations 83..107 have logits below the 64th overall logit (which is slow_row0[60] = 25.0 -> 24.0),
+                // specifically put invalid tokens 61..63 above them so 83..107 are strictly outside top-64!
+                slow_row0[61] = 23.75f;
+                slow_row0[62] = 23.5f;
+                slow_row0[63] = 23.25f;
+                // Even better: make ALL 64 top-k slots invalid so valid_in_top64 == 0, forcing selection from rank >= 64!
+                std::vector<float> zero_in_top64_row(kVocab, -50.0f);
+                for (uint32_t r = 0; r < 64; ++r) zero_in_top64_row[r] = 60.0f - float(r) * 0.25f;
+                for (uint32_t j = 0; j < 25; ++j) zero_in_top64_row[80 + j] = 10.0f - float(j) * 0.125f;
+
+                const auto zero_topk0 = make_topk_row(zero_in_top64_row);
+                check(!try_sampling_distribution_from_topk(zero_topk0, pol20, {&utf8_mask, 1u}).has_value());
+                // Shortlist draft draw falls back cleanly to unfiltered shortlist when 0 entries in top-64 are valid,
+                // and target verification then rejects the invalid draft (p(x) = 0), invokes read_fallback_row, and
+                // selects a valid continuation token in 80..104 with exact source_logit from zero_in_top64_row!
+                fallback_calls = 0;
+                TwoRowFallback slow_fb{{{zero_in_top64_row, fast_row1}}, &fallback_calls};
+                for (uint64_t seed = 0; seed < 32; ++seed) {
+                    const SamplingRng rng0(seed);
+                    const auto unmasked_shortlist_draft = draw_mtp_depth1_topk(zero_topk0, pol20, rng0, kVocab, {&utf8_mask, 1u});
+                    check(unmasked_shortlist_draft.token < 64u); // fallback draft from top-64
+                    const uint32_t before_fb = fallback_calls;
+                    const SampledPathUtf8Context ctx{&utf8_mask, 1u, TwoRowFallback::read, &slow_fb};
+                    const auto d_topk = decide_mtp_depth1_topk(100, 71, unmasked_shortlist_draft, zero_topk0, fast_topk1, pol20, {}, ctx);
+                    const auto d_full = decide_mtp_depth1(100, 71, unmasked_shortlist_draft, zero_in_top64_row, fast_row1, pol20, {}, ctx);
+                    check(fallback_calls == before_fb + 1u);
+                    check(d_topk.accepted == 0u && d_topk.count == 1u);
+                    check(d_topk.tokens[0].id >= 80u && d_topk.tokens[0].id < 105u && utf8_mask.allows(1u, d_topk.tokens[0].id));
+                    check(d_topk.tokens[0].id == d_full.tokens[0].id &&
+                          d_topk.tokens[0].source_logit == zero_in_top64_row[d_topk.tokens[0].id] &&
+                          d_topk.random_after == d_full.random_after);
+                }
+
+                // Case C: Multi-step DFlash2 block-4 speculative verification starting mid-3-byte Japanese scalar (s == 2 after 0xE6):
+                //   - Proposal 0: valid continuation 80 ("\x97", 2 -> 1), accepted!
+                //   - Proposal 1: invalid control token 70 ("<|im_end|>" at s == 1), REJECTED (p(70) == 0 at s == 1) and
+                //                 residual-sampled to valid continuation 81 ("\xA5", completing "日" -> s == 0)!
+                {
+                    std::vector<float> r0(kVocab, -40.0f), r1(kVocab, -40.0f), r2(kVocab, -40.0f);
+                    // At r0 (s == 2): invalid tokens 0..19 have higher raw logits, valid 80 is top valid token.
+                    for (uint32_t r = 0; r < 20; ++r) r0[r] = 30.0f - float(r);
+                    r0[80] = 9.0f;
+                    // At r1 (s == 1): control token 70 ("<|im_end|>") has HUGE raw logit 50.0, valid 81 ("\xA5") has logit 8.0.
+                    // Without UTF-8 masking, token 70 would truncate "日" into U+FFFD! With masking, p(70) == 0 and 81 wins!
+                    r1[70] = 50.0f;
+                    for (uint32_t r = 0; r < 10; ++r) r1[r] = 25.0f - float(r);
+                    r1[81] = 8.0f;
+                    r2[0] = 15.0f;
+
+                    const uint64_t unit_one = sampled_path_grid_size;
+                    const uint32_t p0_id = 80u, p1_id = 70u;
+                    const std::array<SampledProposalRow, 2> block_props{{
+                        {200u, 71u, p0_id, SampledSparseLaw::from_grid_units(kVocab, std::span(&p0_id, 1), std::span(&unit_one, 1))},
+                        {201u, p0_id, p1_id, SampledSparseLaw::from_grid_units(kVocab, std::span(&p1_id, 1), std::span(&unit_one, 1))},
+                    }};
+                    const std::array<SampledTargetTopKRow, 3> topk_targets{{
+                        {200u, make_topk_row(r0)},
+                        {201u, make_topk_row(r1)},
+                        {202u, make_topk_row(r2)},
+                    }};
+                    const std::array<SampledTargetRow, 3> full_targets{{
+                        {200u, r0},
+                        {201u, r1},
+                        {202u, r2},
+                    }};
+                    const SampledPathIdentity ident{1, 1, 1, 200u, kVocab, 71u};
+                    const SamplingPolicy top1_sampled{1.0, 1, 1.0, 0.0};
+                    const std::array<uint32_t, 1> stop_ids{70u};
+                    const SamplingRng rng_blk(777);
+                    const SampledPathUtf8Context blk_ctx{&utf8_mask, 2u, nullptr, nullptr};
+                    const auto blk_topk = decide_sampled_path_topk(ident, block_props, ident, topk_targets, top1_sampled, 3, stop_ids, rng_blk, 0, {}, blk_ctx);
+                    const auto blk_full = decide_sampled_path(ident, block_props, ident, full_targets, top1_sampled, 3, stop_ids, rng_blk, 0, {}, blk_ctx);
+                    check(blk_topk.accepted == 1u && blk_topk.count == 2u && !blk_topk.stopped);
+                    check(blk_topk.tokens[0].id == 80u && blk_topk.tokens[0].accepted_proposal);
+                    check(blk_topk.tokens[1].id == 81u && !blk_topk.tokens[1].accepted_proposal);
+                    check(blk_topk.tokens[1].id == blk_full.tokens[1].id && blk_topk.random_after == blk_full.random_after);
+                }
+            }
         }
         std::cout << "MTP sampling bridge checks passed: " << checks << '\n';
         return 0;
