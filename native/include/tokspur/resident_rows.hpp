@@ -20,6 +20,13 @@ struct ResidentRows {
         if (length <= (metal4 ? 4096u : 12288u)) return 0;
         return uint32_t((length - 1) / 2048 * 2048);
     }
+    // A short final question can begin on the previous page. Keep its
+    // predecessor as well, without splitting a chunk or moving the best
+    // checkpoint for a sibling that shares the whole page.
+    static uint32_t predecessor(size_t length, uint32_t boundary) {
+        if (boundary < 16384 || length <= boundary || length - boundary > 512) return 0;
+        return boundary - 2048;
+    }
     // A recurrent checkpoint cannot be cut retroactively. Once a sibling
     // reveals the exact fork, stop the next prefill there and seal it.
     // Leave at least one token to compute logits on the private branch.

@@ -1466,7 +1466,7 @@ kernel void prefill_exact_router_f32_batch(
     alignas(16) threadgroup float4 sx4[W_TOK * TILE_K4];
     threadgroup float (*sx)[TILE_K] = reinterpret_cast<threadgroup float (*)[TILE_K]>(sx4);
 
-    if (!a.tokens || a.tokens > 2048u || a.columns < 32u || a.columns > 65536u || (a.columns % 32u) != 0u ||
+    if (!a.tokens || a.tokens > 4096u || a.columns < 32u || a.columns > 65536u || (a.columns % 32u) != 0u ||
         a.outputs <= 64u || a.outputs > 4096u ||
         (a.input_stride_bytes % 4u) != 0u || (a.output_stride_bytes % 4u) != 0u ||
         a.input_stride_bytes < ulong(a.columns) * 4ul || a.output_stride_bytes < ulong(a.outputs) * 4ul) {
@@ -1573,7 +1573,7 @@ kernel void prefill_exact_shared_logit_f32_batch(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sw[2560];
-    if (!a.tokens || a.tokens > 2048u ||
+    if (!a.tokens || a.tokens > 4096u ||
         a.columns < 32u || a.columns > 2560u || (a.columns % 32u) != 0u ||
         a.outputs != 1u || !a.splits || a.splits > 64u ||
         (a.input_stride_bytes % 4u) != 0u || (a.output_stride_bytes % 4u) != 0u ||
@@ -1625,35 +1625,78 @@ kernel void nax_grouped_tasks_indirect(device const uint* counts [[buffer(0)]], 
     constant uint4& s [[buffer(2)]], device uint* indirect [[buffer(3)]], constant uint2& grid_x [[buffer(4)]],
     device atomic_uint* error [[buffer(7)]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup uint offsets[513];
+    threadgroup uint offsets64[513];
+    threadgroup uint offsets96[513];
     const uint bound = s.z * s.y / s.w + s.x;
+    const uint step64 = 2u * s.w;
+    const uint step96 = 3u * s.w;
+    const uint bound64 = min(s.z * s.y / step64 + s.x, 1984u);
+    const uint bound96 = min(s.z * s.y / step96 + s.x, 1984u);
+    device uint* tasks64 = indirect + 64u;
+    device uint* tasks96 = indirect + 4096u;
     if (!tid) {
-        uint total = 0, routes = 0;
+        uint total = 0, total64 = 0, total96 = 0, routes = 0;
         for (uint e = 0; e < s.x; ++e) {
             offsets[e] = total;
+            offsets64[e] = total64;
+            offsets96[e] = total96;
             if (counts[e] > s.z) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
-            total += (min(counts[e], s.z) + s.w - 1) / s.w;
+            const uint c = min(counts[e], s.z);
+            total += (c + s.w - 1u) / s.w;
+            total64 += (c + step64 - 1u) / step64;
+            total96 += (c + step96 - 1u) / step96;
             routes += counts[e];
         }
         offsets[s.x] = total;
+        offsets64[s.x] = total64;
+        offsets96[s.x] = total96;
         const uint live_tiles = min(total, bound);
+        const uint live_tiles64 = min(total64, bound64);
+        const uint live_tiles96 = min(total96, bound96);
         tasks[0] = live_tiles;
         tasks[1] = routes;
-        if (total > bound || routes != s.z * s.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
-        indirect[0]  = grid_x.x; indirect[1]  = live_tiles; indirect[2]  = 1; indirect[3]  = 0;
-        indirect[4]  = grid_x.y; indirect[5]  = live_tiles; indirect[6]  = 1; indirect[7]  = 0;
-        indirect[8]  = 4;        indirect[9]  = live_tiles; indirect[10] = 1; indirect[11] = 0;
-        indirect[12] = 16;       indirect[13] = live_tiles; indirect[14] = 1; indirect[15] = 0;
-        indirect[16] = 10;       indirect[17] = live_tiles; indirect[18] = 1; indirect[19] = 0;
-        indirect[20] = 20;       indirect[21] = live_tiles; indirect[22] = 1; indirect[23] = 0;
-        indirect[24] = 32;       indirect[25] = live_tiles; indirect[26] = 1; indirect[27] = 0;
+        tasks64[0] = live_tiles64;
+        tasks64[1] = routes;
+        tasks96[0] = live_tiles96;
+        tasks96[1] = routes;
+        if (total > bound || total64 > bound64 || total96 > bound96 || routes != s.z * s.y) {
+            atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        }
+        indirect[0]  = grid_x.x; indirect[1]  = live_tiles;   indirect[2]  = 1; indirect[3]  = 0;
+        indirect[4]  = grid_x.y; indirect[5]  = live_tiles;   indirect[6]  = 1; indirect[7]  = 0;
+        indirect[8]  = 4;        indirect[9]  = live_tiles;   indirect[10] = 1; indirect[11] = 0;
+        indirect[12] = 16;       indirect[13] = live_tiles;   indirect[14] = 1; indirect[15] = 0;
+        indirect[16] = 10;       indirect[17] = live_tiles;   indirect[18] = 1; indirect[19] = 0;
+        indirect[20] = 20;       indirect[21] = live_tiles;   indirect[22] = 1; indirect[23] = 0;
+        indirect[24] = 32;       indirect[25] = live_tiles;   indirect[26] = 1; indirect[27] = 0;
+        indirect[28] = grid_x.x; indirect[29] = live_tiles;   indirect[30] = 1; indirect[31] = 0;
+        indirect[32] = grid_x.y; indirect[33] = live_tiles64; indirect[34] = 1; indirect[35] = 0;
+        indirect[36] = grid_x.y; indirect[37] = live_tiles96; indirect[38] = 1; indirect[39] = 0;
+        indirect[40] = grid_x.x; indirect[41] = live_tiles64; indirect[42] = 1; indirect[43] = 0;
+        indirect[44] = grid_x.x; indirect[45] = live_tiles96; indirect[46] = 1; indirect[47] = 0;
     }
     for (uint i = tid; i < bound; i += 128) { tasks[2 + 2 * i] = UINT_MAX; tasks[3 + 2 * i] = UINT_MAX; }
+    for (uint i = tid; i < bound64; i += 128) { tasks64[2 + 2 * i] = UINT_MAX; tasks64[3 + 2 * i] = UINT_MAX; }
+    for (uint i = tid; i < bound96; i += 128) { tasks96[2 + 2 * i] = UINT_MAX; tasks96[3 + 2 * i] = UINT_MAX; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = tid; e < s.x; e += 128) {
-        const uint n = (min(counts[e], s.z) + s.w - 1) / s.w;
+        const uint c = min(counts[e], s.z);
+        const uint n = (c + s.w - 1u) / s.w;
         for (uint i = 0; i < n; ++i) if (offsets[e] + i < bound) {
             tasks[2 + 2 * (offsets[e] + i)] = e;
             tasks[3 + 2 * (offsets[e] + i)] = i * s.w;
+        }
+        const uint n64 = (c + step64 - 1u) / step64;
+        for (uint j = 0; j < n64; ++j) if (offsets64[e] + j < bound64) {
+            const uint base_t32 = offsets[e] + 2u * j;
+            tasks64[2 + 2 * (offsets64[e] + j)] = (base_t32 << 16u) | (e & 0xffffu);
+            tasks64[3 + 2 * (offsets64[e] + j)] = j * step64;
+        }
+        const uint n96 = (c + step96 - 1u) / step96;
+        for (uint j = 0; j < n96; ++j) if (offsets96[e] + j < bound96) {
+            const uint base_t32 = offsets[e] + 3u * j;
+            tasks96[2 + 2 * (offsets96[e] + j)] = (base_t32 << 16u) | (e & 0xffffu);
+            tasks96[3 + 2 * (offsets96[e] + j)] = j * step96;
         }
     }
 }

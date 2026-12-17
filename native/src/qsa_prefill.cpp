@@ -91,7 +91,7 @@ void encode_qsa_prefill_indexers(MetalGraph& g,const QsaWeights& w,const QsaPref
     }catch(...){abort(g);throw;}
 }
 void encode_qsa_branches(MetalGraph& g,const QsaPrefillScratch& s,const QsaCache& cache,
-    uint32_t base,uint32_t n,QsaShape shape,std::span<const QsaBranches> tiles) {
+    uint32_t base,uint32_t n,QsaShape shape,std::span<const QsaBranches> tiles,bool emit_gated_bf16_only) {
     const auto q = shape.query_heads * shape.head_width, iq = shape.index_heads * shape.index_width;
     const auto budget = shape.token_budget / 4;
     const auto ids = stripe(g, s.selected_ids, 0, n, budget);
@@ -114,14 +114,24 @@ void encode_qsa_branches(MetalGraph& g,const QsaPrefillScratch& s,const QsaCache
         first += rows;
     }
     need(first == n, "incomplete QSA selection tiles");
+    if (emit_gated_bf16_only && tiles.size() == 1 && !tiles.front().count &&
+        qsa_nax_r1_fuses_gate_bf16(base, n, shape, g.qsa_nax_indexer_scratch_bytes())) {
+        g.nax_qsa_attention(stripe(g, s.rotary_query, 0, n, q), cache.keys, cache.values, ids,
+            stripe(g, s.gated, 0, n, q), base, n, shape, budget, stripe(g, s.gate, 0, n, q), tiles);
+        return;
+    }
     const auto out = stripe(g, s.attention, 0, n, q);
     g.nax_qsa_attention(stripe(g, s.rotary_query, 0, n, q), cache.keys, cache.values, ids, out,
         base, n, shape, budget, {}, tiles);
-    g.multiply(out, stripe(g, s.gate, 0, n, q), stripe(g, s.gated, 0, n, q), true);
+    if (emit_gated_bf16_only) {
+        g.nax_multiply_sigmoid_bf16(out, stripe(g, s.gate, 0, n, q), {stripe(g, s.gated, 0, n, q), n, q, uint64_t(q) * 4ull});
+    } else {
+        g.multiply(out, stripe(g, s.gate, 0, n, q), stripe(g, s.gated, 0, n, q), true);
+    }
 }
 GpuRowsF32 encode_qsa_prefill_projected(MetalGraph& g,const QsaWeights& w,const QsaPrefillScratch& s,const QsaCache& cache,
     GpuView accepted,GpuView candidate,uint32_t base,uint32_t n,QsaShape shape,QsaPolicy policy,
-    const QsaBranches& branches,bool defer_attention) {
+    const QsaBranches& branches,bool defer_attention,bool emit_gated_bf16_only) {
     try {
         const bool allow_2k = g.prefill_dense_nax();
         const auto plan=qsa_prefill_plan(base,n,s.capacity,shape,allow_2k);validate_qsa_policy(policy);
@@ -188,7 +198,7 @@ GpuRowsF32 encode_qsa_prefill_projected(MetalGraph& g,const QsaWeights& w,const 
         if (!compact_prep) cache.publish(g,shape,base+shift,n);
         if (defer_attention) return {};
         if (g.nax_qsa_attention_supported(shape)) {
-            encode_qsa_branches(g,s,cache,base,n,shape,std::span(&branches,1));
+            encode_qsa_branches(g,s,cache,base,n,shape,std::span(&branches,1),emit_gated_bf16_only);
             return rows(s.gated,n,q);
         } else {
             for(uint32_t first=0;first<n;first+=32) {

@@ -2125,6 +2125,8 @@ impl OwnedWorker {
         if std::env::var_os("TOKSPUR_FORCE_METAL32").is_some_and(|v| v != "0" && v != "1") {
             return Err(WorkerError::Refused("TOKSPUR_FORCE_METAL32 must be 0 or 1").into());
         }
+        let flash_reference =
+            flash_reference_enabled(std::env::var_os("TOKSPUR_PERF_FLASH_REFERENCE").as_deref())?;
         let environment = worker_environment();
         let (control, control_child) = sysfd::socket_pair()
             .map_err(|e| pair_error(e, "cannot create worker control stream"))?;
@@ -2205,6 +2207,15 @@ impl OwnedWorker {
         require(
             self.ready_value.kind() == Kind::Object && event_is(&self.ready_value, "ready")?,
             "owned target did not emit a single ready event",
+        )?;
+        require(
+            self.ready_value
+                .find("flash_reference_gain")?
+                .map(|v| v.boolean())
+                .transpose()?
+                .unwrap_or(false)
+                == flash_reference,
+            "Flash-Next reference gain differs from the requested setting",
         )?;
         if !self.options.qwen4 && self.options.context_length > 262_144 {
             require(
@@ -3497,13 +3508,25 @@ impl OwnedWorker {
     }
 }
 
-const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 10] = [
+fn flash_reference_enabled(value: Option<&std::ffi::OsStr>) -> Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(v) if v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        _ => Err(WorkerError::Refused(
+            "TOKSPUR_PERF_FLASH_REFERENCE must be 0 or 1",
+        )),
+    }
+}
+
+const WORKER_PROFILE_ENV_ALLOWLIST: [&str; 11] = [
     "TOKSPUR_KV_MODE",
     "TOKSPUR_AGENT_BATCH",
     "TOKSPUR_QSA_RANGE",
     "TOKSPUR_PERF_KV",
     "TOKSPUR_PERF_BATCH",
     "TOKSPUR_PERF_QSA_RANGE",
+    "TOKSPUR_PERF_FLASH_REFERENCE",
     "TOKSPUR_FORCE_METAL32",
     "TOKSPUR_ALLOW_KNOWN_PROFILE",
     "TOKSPUR_DUMP_VERIFY_PROFILE",
@@ -3834,6 +3857,19 @@ mod tests {
     }
 
     #[test]
+    fn flash_reference_requires_an_explicit_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(matches!(flash_reference_enabled(None), Ok(false)));
+        let enabled = |v: &str| flash_reference_enabled(Some(OsStr::new(v)));
+        assert!(matches!(enabled("0"), Ok(false)));
+        assert!(matches!(enabled("1"), Ok(true)));
+        for invalid in ["", "01", "true", "2"] {
+            assert!(enabled(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn worker_environment_forwards_only_explicit_profile_vars() {
         use std::collections::BTreeMap;
         use std::ffi::OsString;
@@ -3859,6 +3895,7 @@ mod tests {
             "TOKSPUR_PERF_KV",
             "TOKSPUR_PERF_BATCH",
             "TOKSPUR_PERF_QSA_RANGE",
+            "TOKSPUR_PERF_FLASH_REFERENCE",
             "TOKSPUR_ALLOW_KNOWN_PROFILE",
             "TOKSPUR_DUMP_VERIFY_PROFILE",
             "TOKSPUR_DUMP_PLANAR_UNION_PROFILE",
@@ -3886,6 +3923,7 @@ mod tests {
                 b"TOKSPUR_PERF_KV=1".to_vec(),
                 b"TOKSPUR_PERF_BATCH=1".to_vec(),
                 b"TOKSPUR_PERF_QSA_RANGE=1".to_vec(),
+                b"TOKSPUR_PERF_FLASH_REFERENCE=1".to_vec(),
                 b"TOKSPUR_ALLOW_KNOWN_PROFILE=1".to_vec(),
                 b"TOKSPUR_DUMP_VERIFY_PROFILE=1".to_vec(),
                 b"TOKSPUR_DUMP_PLANAR_UNION_PROFILE=1".to_vec(),

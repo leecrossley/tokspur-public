@@ -21,9 +21,11 @@ struct GroupedMmPlan {
 // Pure geometry and byte bounds. No allocation, model access or Metal calls.
 GroupedMmPlan grouped_mm_plan(uint32_t encoding, PrefillWeightLayout layout,
     uint32_t columns, uint32_t rows, uint32_t experts, uint32_t selected, uint32_t tokens,
-    uint64_t input_stride_bytes, uint64_t output_stride_bytes, bool broadcast, bool allow_nax_2k = false);
+    uint64_t input_stride_bytes, uint64_t output_stride_bytes, bool broadcast, bool allow_nax_2k = false,
+    bool allow_nax_4k = false);
 GroupedMmPlan dense_mm_q8_plan(PrefillWeightLayout layout, uint32_t columns, uint32_t rows,
-    uint32_t tokens, uint64_t input_stride_bytes, uint64_t output_stride_bytes, bool allow_nax_2k = false);
+    uint32_t tokens, uint64_t input_stride_bytes, uint64_t output_stride_bytes, bool allow_nax_2k = false,
+    bool allow_nax_4k = false);
 const char* grouped_mm_kernel(uint32_t encoding, PrefillWeightLayout layout);
 const char* dense_mm_q8_kernel(PrefillWeightLayout layout);
 }

@@ -20,7 +20,13 @@ bool prefill_nax_2k(const MetalGraph& g) {
 #endif
 }
 void geometry(const MetalGraph& g,AttentionLayerShape s,uint32_t base,uint32_t rows){
-    validate_residual_shape(s.residual);need(rows && rows<=2048,"attention prefill row bound");
+    const uint32_t max_rows =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        (prefill_nax_2k(g) && g.prefill_nax_4k()) ? 4096u : 2048u;
+#else
+        2048u;
+#endif
+    validate_residual_shape(s.residual);need(rows && rows<=max_rows,"attention prefill row bound");
     const bool allow_2k = g.prefill_dense_nax();
     const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
     for(uint32_t off=0;off<rows;off+=slice_cap){const uint32_t c=std::min(slice_cap,rows-off);static_cast<void>(qsa_prefill_plan(base+off,c,c,s.attention,allow_2k));}
@@ -30,7 +36,13 @@ void geometry(const MetalGraph& g,AttentionLayerShape s,uint32_t base,uint32_t r
 #else
         false;
 #endif
-    static_cast<void>(moe_mm_many_bytes(s.moe,std::min(rows,grouped_nax?2048u:512u),grouped_nax));
+    const bool nax_4k =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        grouped_nax && g.prefill_nax_4k();
+#else
+        false;
+#endif
+    static_cast<void>(moe_mm_many_bytes(s.moe,std::min(rows,grouped_nax?(nax_4k?4096u:2048u):512u),grouped_nax,nax_4k));
     need(s.residual.channels==s.attention.channels && s.moe.channels==s.attention.channels,"attention prefill channel geometry");
 }
 std::array<PrefillWeightLayout,10> layouts(AttentionPrefillLayouts l){return {l.query_gate,l.key,l.value,l.output,
@@ -78,18 +90,33 @@ uint64_t attention_prefill_dispatches(const MetalGraph& g,const AttentionLayerWe
     const auto l=attention_prefill_layouts(g,w);
     const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
     const bool allow_2k = g.prefill_dense_nax(), nax_qsa = g.nax_qsa_attention_supported(shape.attention), fused_prep = g.qsa_prefill_fused_enabled();
+    const uint64_t nax_scratch = nax_qsa ? g.qsa_nax_indexer_scratch_bytes() : 41'943'040ull;
+    const uint32_t q_width = shape.attention.query_heads * shape.attention.head_width;
     const uint64_t extra_q8 = (g.dense_mm_q8_dispatches(shape.attention.channels) - 1) +
-        (g.dense_mm_q8_dispatches(shape.attention.query_heads * shape.attention.head_width) - 1);
+        (g.dense_mm_q8_dispatches(q_width) - 1);
     uint64_t qsa_total = 0;
     for (uint32_t offset = 0; offset < n; offset += slice_cap) {
         const uint32_t chunk = std::min(slice_cap, n - offset);
         const uint64_t qkv_saved = g.can_dense_mm_q8_multiseg({l.query_gate,l.key,l.value}, chunk) ? 2ull : 0ull;
-        qsa_total = checked_add(qsa_total, qsa_prefill_dispatches(base + offset, chunk, shape.attention, allow_2k, nax_qsa, fused_prep) + extra_q8 - qkv_saved);
+        const bool can_emit_bf16 = nax_qsa && g.can_emit_gdn_gated_bf16(q_width, chunk) &&
+            g.dense_mm_q8_dispatches(q_width) == 2u;
+        const uint64_t qsa_out_bf16_saved = can_emit_bf16
+            ? (1ull + (qsa_nax_r1_fuses_gate_bf16(base + offset, chunk, shape.attention, nax_scratch) ? 1ull : 0ull))
+            : 0ull;
+        qsa_total = checked_add(qsa_total, qsa_prefill_dispatches(base + offset, chunk, shape.attention, allow_2k, nax_qsa, fused_prep, nax_scratch) + extra_q8 - qkv_saved - qsa_out_bf16_saved);
     }
     const uint64_t hc_saved = can_fuse_prefill_hc_consumer(g, shape.residual, n) ? 1ull : 0ull;
-    return qsa_total+prefill_residual_dispatches(g,w.attention_read,shape.residual,n)+
+    const uint32_t first_chunk = std::min(slice_cap, n);
+    const uint64_t attn_in_bf16_saved = ((n <= slice_cap || (first_chunk % 32u == 0u)) &&
+        prefill_residual_emits_input_bf16(g, w.attention_read, shape.residual, n) &&
+        !g.can_dense_mm_q8_multiseg({l.query_gate,l.key,l.value}, first_chunk) &&
+        g.dense_mm_q8_dispatches(shape.attention.channels) == 2u) ? 1ull : 0ull;
+    const uint64_t ffn_in_bf16_saved = (prefill_residual_emits_input_bf16(g, w.ffn_read, shape.residual, n) &&
+        moe_mm_many_reuses_input_bf16(g, w.ffn, shape.moe, n)) ? 1ull : 0ull;
+    const uint64_t mix_hc_saved = can_fuse_moe_mixture_hc_write(g, shape.moe, shape.residual.branches, shape.residual.channels, n) ? 1ull : 0ull;
+    return qsa_total - attn_in_bf16_saved + prefill_residual_dispatches(g,w.attention_read,shape.residual,n)+
         prefill_residual_dispatches(g,w.ffn_read,shape.residual,n)+2ull*prefill_residual_write_dispatches(g,shape.residual,n)-hc_saved+
-        moe_mm_many_dispatches(g,w.ffn,shape.moe,n);
+        moe_mm_many_dispatches(g,w.ffn,shape.moe,n) - ffn_in_bf16_saved - mix_hc_saved;
 }
 namespace {
 // The ordinary QSA kernels read a contiguous cache. Reuse the physical rows
@@ -195,7 +222,7 @@ GpuRowsF32 encode_sequences(MetalGraph& g, const QsaWeights& w, const QsaPrefill
 void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const PrefillLayerScratch& layer,const QsaPrefillScratch& qsa,
     const MoeMmManyScratch& moe,const QsaCache& cache,GpuView accepted,GpuView candidate,GpuRowsF32 input,GpuRowsF32 output,
     uint32_t base,AttentionLayerShape shape,QsaPolicy policy,RouterMode mode,bool normalise,AttentionPrefillLayouts l,GpuView work_sum,
-    std::span<const AttentionSequence> sequences){
+    std::span<const AttentionSequence> sequences,bool attn_prenormed,const NextLayerHcPrenorm* next_prenorm){
     try{
         const auto n=input.rows;geometry(g,shape,sequences.empty()?base:0,n);validate_qsa_policy(policy);need(uint32_t(mode)<=1,"attention prefill router mode");
         const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
@@ -217,7 +244,8 @@ void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const
         const auto all_weights=weight_views(w);g.validate_disjoint(std::span(all_weights).first(27),cache.views());
         const std::array cache_protected{input.view,accepted};g.validate_disjoint(cache_protected,cache.views());
         const auto intermediate=rows(layer.intermediate_streams,n,width),attention_output=rows(layer.attention_output,n,c),ffn_output=rows(layer.ffn_output,n,c);
-        encode_prefill_residual(g,w.attention_read,layer.residual,input,shape.residual,policy.rms_epsilon);
+        if (attn_prenormed) encode_prefill_residual_prenormed(g,w.attention_read,layer.residual,shape.residual,n);
+        else encode_prefill_residual(g,w.attention_read,layer.residual,input,shape.residual,policy.rms_epsilon);
         const auto x_all=prefill_residual_input(layer.residual,shape.residual,n);
         for(uint32_t idx=0;idx<num_slices;++idx){
             const uint32_t offset=idx*slice_cap,chunk=std::min(slice_cap,n-offset),rem=num_slices-1-idx;
@@ -237,7 +265,7 @@ void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const
                 g.dense_mm_q8_multiseg3(l.query_gate,w.attention.query_gate.view,l.key,w.attention.key.view,l.value,w.attention.value.view,x,p.packed,p.key,p.value);
                 TOKSPUR_OPERATOR_CHECKPOINT(g,"dense_q8","qsa_qkv_multiseg3",{chunk,x.columns,p.packed.columns+p.key.columns+p.value.columns,8});
             } else {
-                g.dense_mm_q8(l.query_gate,w.attention.query_gate.view,x,p.packed);
+                g.dense_mm_q8(l.query_gate,w.attention.query_gate.view,x,p.packed,g.can_reuse_nax_dense_bf16(x));
                 TOKSPUR_OPERATOR_CHECKPOINT(g,"dense_q8","qsa_query_gate",{chunk,x.columns,p.packed.columns,8});
                 g.dense_mm_q8(l.key,w.attention.key.view,x,p.key,g.can_reuse_nax_dense_bf16(x));
                 TOKSPUR_OPERATOR_CHECKPOINT(g,"dense_q8","qsa_key",{chunk,x.columns,p.key.columns,8});
@@ -246,21 +274,47 @@ void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const
             }
             encode_qsa_prefill_indexers(g,w.attention,qsa,x,shape.attention);
             TOKSPUR_OPERATOR_CHECKPOINT(g,"qsa","bf16_indexers",{chunk,x.columns,shape.attention.index_heads,shape.attention.index_width});
+            const uint32_t q_width = shape.attention.query_heads * shape.attention.head_width;
+            const bool emit_qsa_gated_bf16 = sequences.empty() && g.nax_qsa_attention_supported(shape.attention) &&
+                g.can_emit_gdn_gated_bf16(q_width, chunk) && g.dense_mm_q8_dispatches(q_width) == 2u;
             const auto gated = !sequences.empty()
                 ? encode_sequences(g,w.attention,qsa,cache,base,chunk,shape.attention,policy,sequences)
-                : encode_qsa_prefill_projected(g,w.attention,qsa,cache,in_sum,out_sum,base+offset,chunk,shape.attention,policy);
+                : encode_qsa_prefill_projected(g,w.attention,qsa,cache,in_sum,out_sum,base+offset,chunk,shape.attention,policy,{},false,emit_qsa_gated_bf16);
             TOKSPUR_OPERATOR_CHECKPOINT(g,"qsa","core_including_norm_rotary_append_index_selection_attention_gate",{chunk,base+offset,shape.attention.query_heads,shape.attention.head_width});
 #if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
             if (!sequences.empty() && g.verify_nax_active())
                 encode_verify_nax_projection(g, w.attention.output, gated.view, attn_out_slice.view, gated.columns, c, chunk);
             else
 #endif
-                g.dense_mm_q8(l.output,w.attention.output.view,gated,attn_out_slice);
+                g.dense_mm_q8(l.output,w.attention.output.view,gated,attn_out_slice,g.can_reuse_nax_dense_bf16(gated));
             TOKSPUR_OPERATOR_CHECKPOINT(g,"dense_q8","qsa_output",{chunk,gated.columns,attn_out_slice.columns,8});
         }
         encode_prefill_residual_write_and_read(g,w.ffn_read,layer.residual,input,attention_output,intermediate,shape.residual,policy.rms_epsilon);
-        encode_moe_mm_many(g,w.ffn,moe,prefill_residual_input(layer.residual,shape.residual,n),ffn_output,shape.moe,mode,normalise,l.moe);
-        encode_prefill_residual_write(g,layer.residual,intermediate,ffn_output,output,shape.residual);
+        if (can_fuse_moe_mixture_hc_write(g, shape.moe, shape.residual.branches, shape.residual.channels, n) && moe.capacity >= n) {
+            need(intermediate.stride_bytes == uint64_t(width) * 4 && output.stride_bytes == uint64_t(width) * 4,
+                "batched HC write requires tight rows");
+            const auto res_views = layer.residual.rows.views();
+            g.validate_disjoint(res_views, std::array{output.view});
+            g.validate_disjoint(std::array{intermediate.view, layer.residual.rows.scales}, std::array{output.view});
+            MoeHcWriteFusion hc_fusion{
+                g.slice(intermediate.view, 0, uint64_t(n) * width * 4),
+                g.slice(layer.residual.rows.scales, 0, uint64_t(n) * shape.residual.branches * 4),
+                g.slice(output.view, 0, uint64_t(n) * width * 4),
+            };
+            if (next_prenorm != nullptr) {
+                hc_fusion.next_gains = next_prenorm->gains;
+                hc_fusion.next_inject_weights = next_prenorm->inject_weights;
+                hc_fusion.next_normalized = next_prenorm->normalized;
+                hc_fusion.next_inject_out = next_prenorm->inject_out;
+                hc_fusion.next_epsilon = next_prenorm->epsilon;
+                hc_fusion.next_bf16_only_norm = next_prenorm->bf16_only_norm;
+            }
+            encode_moe_mm_many(g,w.ffn,moe,prefill_residual_input(layer.residual,shape.residual,n),ffn_output,shape.moe,mode,normalise,l.moe,&hc_fusion);
+        } else {
+            need(next_prenorm == nullptr, "inter-layer HC prenorm requires fused MoE mixture HC write");
+            encode_moe_mm_many(g,w.ffn,moe,prefill_residual_input(layer.residual,shape.residual,n),ffn_output,shape.moe,mode,normalise,l.moe);
+            encode_prefill_residual_write(g,layer.residual,intermediate,ffn_output,output,shape.residual);
+        }
     }catch(...){abort(g);throw;}
 }
 } // namespace tokspur

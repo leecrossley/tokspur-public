@@ -327,6 +327,84 @@ void long_index_selection(MetalGraph& g, bool profile, bool flash = false, bool 
     }
 }
 
+// Exercise production-sized prefill stripes. Independent queries scatter
+// their blocks across the history instead of hitting one contiguous window.
+void sparse_profile(MetalGraph& g, uint32_t capacity, bool precision) {
+    Fixture f{g};
+    constexpr uint32_t rows = 2048, budget = 512, width = 24 * 256;
+    const uint32_t base = capacity - rows;
+    const QsaShape shape{2560, 24, 2, 256, 4, 128, 64, 4, 2048, capacity, capacity == 1048576};
+    // The timing fixture has a small fixed-point alphabet. Exercise rounding
+    // separately with fuller mantissas, different exponents and a row tail.
+    auto sample = [&]() {
+        const auto scale = int(f.random() % 12) - 10;
+        return std::ldexp(float(int(f.random() % 2000001) - 1000000) / 999983.f, scale);
+    };
+    auto queries = [&](uint32_t n) {
+        if (!precision) return f.data(n);
+        std::vector<float> values(n);
+        std::generate(values.begin(), values.end(), sample);
+        return values;
+    };
+    auto bf16 = [&](uint32_t n) {
+        std::vector<uint16_t> data(n);
+        for (auto& x : data) {
+            const float value = precision ? sample() : float(int(f.random()%255)-127)/256.f;
+            x = uint16_t(std::bit_cast<uint32_t>(value) >> 16);
+        }
+        const auto v = g.upload(std::as_bytes(std::span(data)), "seeded sparse keys", true);
+        f.owned.push_back(v);
+        return v;
+    };
+    auto measure = [&](const char* label, GpuView result, auto encode) {
+        for (int i = 0; i < 5; ++i) {
+            g.begin();
+            encode();
+            const auto ms = g.submit().gpu_ms;
+            if (i) std::cout << capacity << ',' << label << ',' << i << ',' << ms << '\n';
+        }
+        uint64_t hash = 14695981039346656037ull;
+        for (auto x : read<uint32_t>(g, result)) hash = (hash ^ x) * 1099511628211ull;
+        std::cout << capacity << ',' << label << ",hash," << hash << std::endl;
+    };
+    const auto iq = f.floats(queries(rows * 512)), pooled = bf16(capacity / 4 * 128);
+    if (precision) {
+        constexpr uint32_t tail = 33;
+        const auto scores = f.zero(uint64_t(tail) * capacity);
+        const std::array buffers{iq, pooled, scores};
+        measure("scores", scores, [&] {
+            g.qsa_prefill_dispatch(QsaPrefillOp::index_scores, buffers,
+                {tail, capacity - tail, 4, 128, capacity / 4, 512, budget});
+        });
+        for (auto x : read<float>(g, scores)) need(std::isfinite(x), "non-finite index score");
+    }
+    const auto ids = f.zero(rows * budget * 4);
+    measure("index", ids, [&] { g.nax_qsa_select_blocks(iq, pooled, ids, base, rows, shape, budget); });
+    const auto selected = read<uint32_t>(g, ids);
+    for (uint32_t r = 0; r < rows; ++r) {
+        auto start = selected.begin() + r * budget;
+        need(std::adjacent_find(start, start + budget, std::greater_equal<>()) == start + budget &&
+             start[budget - 1] < (base + r + 1) / 4, "invalid sparse selection");
+    }
+    const auto q = f.floats(queries(rows * width)), output = f.zero(rows * width * 4);
+    const auto keys = f.zero(uint64_t(capacity) * shape.kv_row_bytes()), values = f.zero(keys.bytes);
+    const auto k = bf16(rows * 512), v = bf16(rows * 512);
+    if (shape.compact_kv) {
+        const auto chunk = rows * shape.kv_row_bytes();
+        g.begin();
+        g.pack_qsa_kv(k, v, g.slice(keys, 0, chunk), g.slice(values, 0, chunk));
+        static_cast<void>(g.submit());
+    }
+    const auto kb = g.read(shape.compact_kv ? g.slice(keys, 0, rows * shape.kv_row_bytes()) : k);
+    const auto vb = g.read(shape.compact_kv ? g.slice(values, 0, rows * shape.kv_row_bytes()) : v);
+    for (uint64_t i = 0; i < keys.bytes; i += kb.size()) {
+        g.write(g.slice(keys, i, kb.size()), kb);
+        g.write(g.slice(values, i, vb.size()), vb);
+    }
+    measure("attention", output, [&] { g.nax_qsa_attention(q, keys, values, ids, output, base, rows, shape, budget); });
+    for (auto x : read<float>(g, output)) need(std::isfinite(x), "non-finite sparse attention output");
+}
+
 void compare_index_selection(const char* candidate_path, const char* baseline_path) {
     constexpr uint32_t heads = 4, width = 128, budget = 512, capacity = 32768;
     constexpr uint32_t slots = ((capacity + 511) / 512) * budget, query_stride = heads * width;
@@ -644,6 +722,56 @@ void compact_prefill_metal32_and_long(MetalGraph& g) {
     }
 }
 
+void reference_gain(MetalGraph& g) {
+    // Compare per-row gain with two independent batches using fixed weights.
+    // The mask straddles a 32-bit boundary and two partial index blocks.
+    Fixture f{g};
+    constexpr uint32_t n = 36, base = 1048576 - n, eps = std::bit_cast<uint32_t>(1e-6f);
+    const auto q = f.floats(f.data(n * 24 * 512)), k = f.floats(f.data(n * 512));
+    const auto v = f.floats(f.data(n * 512)), iq = f.floats(f.data(n * 4 * 128));
+    const auto ik = f.floats(f.data(n * 128)), accepted = f.zero(128 * 4), next = f.zero(128 * 4);
+    const auto freq = f.floats(rotary_frequencies(64, 1000000));
+    auto gains = f.data(256);
+    const auto original = f.floats(gains);
+    for (uint32_t j = 0; j < 64; ++j) gains[j] *= 1.390625f;
+    const auto shifted = f.floats(gains);
+    const auto gate = f.zero(n * 24 * 256 * 4);
+    const std::array outputs{f.zero(n * 24 * 256 * 4), f.zero(n * 800), f.zero(n * 800),
+                             f.zero(n * 4 * 128 * 4), f.zero((n / 4) * 128 * 2)};
+    auto run = [&](GpuView gain) {
+        g.begin();
+        const std::array qb{q,gain,freq,outputs[0],gate};
+        const std::array kb{k,v,gain,freq,outputs[1],outputs[2]};
+        const std::array iqb{iq,gain,freq,outputs[3]};
+        const std::array ikb{ik,accepted,gain,freq,outputs[4],next};
+        g.qsa_prefill_dispatch(QsaPrefillOp::prep_query,qb,{n,24,256,32,base,0,24*512,24*256,0,eps});
+        g.qsa_prefill_dispatch(QsaPrefillOp::prep_kv,kb,{n,2,256,32,base,512,512,512,0,eps,1});
+        g.qsa_prefill_dispatch(QsaPrefillOp::prep_index_query,iqb,{n,4,128,32,base,512,512,0,eps});
+        g.qsa_prefill_dispatch(QsaPrefillOp::prep_index_pool,ikb,{n,128,base,128,n/4,32,0,eps});
+        static_cast<void>(g.submit());
+        return std::array{g.read(outputs[0]),g.read(outputs[1]),g.read(outputs[2]),g.read(outputs[3]),g.read(outputs[4])};
+    };
+    const auto plain = run(original), scaled = run(shifted);
+    FlashReferenceRows window;
+    window.end = base + n;
+    for (uint32_t i = 1; i < 33; ++i) window.bits[i / 32] |= 1u << (i % 32);
+    g.configure_flash_reference(window);
+    const auto mixed = run(original);
+    g.configure_flash_reference({});
+    need(run(original) == plain, "reference gain leaked after reset");
+    for (size_t channel = 0; channel < outputs.size(); ++channel) {
+        const auto rows = channel == 4 ? n / 4 : n;
+        const auto bytes = plain[channel].size() / rows;
+        if (channel != 2) need(plain[channel] != scaled[channel], "inert reference gain control");
+        for (uint32_t row = 0; row < rows; ++row) {
+            const auto pos = channel == 4 ? row * 4 + 3 : row;
+            const auto& expected = pos >= 3 && pos < 35 ? scaled[channel] : plain[channel];
+            need(std::memcmp(mixed[channel].data() + bytes * row, expected.data() + bytes * row, bytes) == 0,
+                 "reference gain changed the wrong row");
+        }
+    }
+}
+
 void compact_kv(MetalGraph& g) {
     Fixture f{g};
     constexpr uint32_t rows = 257;
@@ -794,9 +922,9 @@ void branch_tiles(MetalGraph& g, bool compact) {
     }
 }
 
-void compact_selection(MetalGraph& g) {
+template<uint32_t rows> void compact_selection(MetalGraph& g) {
     Fixture f{g};
-    constexpr uint32_t rows = 8, cap = 1048576, budget = 512;
+    constexpr uint32_t cap = 1048576, budget = 512;
     QsaShape shape{2560,24,2,256,4,128,64,4,2048,cap};
     std::vector<uint16_t> data(cap / 4 * 128);
     // Repeated discrete keys create equal scores across all merge levels.
@@ -807,14 +935,20 @@ void compact_selection(MetalGraph& g) {
     std::fill_n(queries.begin(), 512, 0.f);
     const auto q = f.floats(queries);
     const auto old_ids = f.zero(rows * budget * 4), new_ids = f.zero(old_ids.bytes);
-    for (auto base : {2052u,4092u,8195u,32784u,131064u,524281u,cap-rows}) {
+    for (auto base : {2052u,4092u,8195u,32768u,32784u,65521u,131064u,131073u,524281u,cap-rows}) {
         g.begin();
         shape.compact_kv = false;
-        g.nax_qsa_select_blocks(q, keys, old_ids, base, rows, shape, budget);
+        // Force the original selection on eight-row slices even when
+        // both storage layouts use radix selection for a long prefill.
+        for (uint32_t r = 0; r < rows; r += 8) {
+            const auto n = std::min(8u, rows - r);
+            g.nax_qsa_select_blocks(g.slice(q, r*512*4, n*512*4), keys,
+                g.slice(old_ids, r*budget*4, n*budget*4), base + r, n, shape, budget);
+        }
         shape.compact_kv = true;
         g.nax_qsa_select_blocks(q, keys, new_ids, base, rows, shape, budget);
         static_cast<void>(g.submit());
-        need(g.read(old_ids) == g.read(new_ids), "fixed-width merge changed selected blocks");
+        need(g.read(old_ids) == g.read(new_ids), "long prefill changed selected blocks or tie order");
     }
 }
 
@@ -826,8 +960,78 @@ void invalid_ids(MetalGraph& g) {
         bool rejected=false;try{static_cast<void>(g.submit());}catch(const FormatError&){rejected=true;}need(rejected,"duplicate/permuted/future selected ids admitted");
     }
 }
+
+void query_tail_anchor_blocks(MetalGraph& g) {
+    if (!g.supports_metal4()) return;
+    Fixture f{g};
+    constexpr uint32_t cap = 16384, budget = 512;
+    const QsaShape shape{2560,24,2,256,4,128,64,4,2048,cap,true};
+    // More than 512 interior blocks have positive scores. Only a forced
+    // anchor can displace one with a zero-score head or tail block.
+    std::vector<uint16_t> key_data((cap / 4) * 128, finite_bf16(0.f));
+    for (uint32_t b = 100; b < 650; ++b) {
+        for (uint32_t d = 0; d < 128; ++d) key_data[b * 128 + d] = finite_bf16(1.f);
+    }
+    const auto keys = g.upload(std::as_bytes(std::span(key_data)), "anchor test keys", true);
+    f.owned.push_back(keys);
+    std::vector<float> q_vec(512 * 512, 1.f);
+    const auto query = f.floats(q_vec);
+    const auto output = f.zero(512 * budget * 4);
+    constexpr uint32_t base = 8192;
+    const auto select = [&](uint32_t n) {
+        const auto q = g.slice(query, 0, uint64_t(n) * 512 * 4);
+        const auto ids = g.slice(output, 0, uint64_t(n) * budget * 4);
+        g.begin();
+        g.nax_qsa_select_blocks(q, keys, ids, base, n, shape, budget);
+        static_cast<void>(g.submit());
+        return read<uint32_t>(g, ids);
+    };
+    const auto anchors = [&](std::span<const uint32_t> selected, uint32_t tails) {
+        for (uint32_t r = 0; r < selected.size() / budget; ++r) {
+            const auto row = selected.subspan(r * budget, budget);
+            const uint32_t end = (base + r + 1u) / 4u;
+            for (uint32_t i = 1; i < budget; ++i) need(row[i - 1] < row[i], "QSA IDs not strictly ascending");
+            need(row[0] == 0 && row[1] == 1, "missing QSA head anchors");
+            for (uint32_t i = 0; i < tails; ++i)
+                need(row[budget - tails + i] == end - tails + i, "missing or non-causal QSA tail anchor");
+            need(row[budget - tails - 1] < 650, "extra QSA tail anchor");
+        }
+    };
+    for (uint32_t n : {1u, 8u, 9u, 16u, 31u, 32u, 511u, 512u}) {
+        g.configure_qsa_anchor_blocks(0, 0);
+        const auto plain = select(n);
+        need(std::all_of(plain.begin(), plain.end(), [](uint32_t b) { return b >= 100 && b < 650; }),
+             "unanchored selection displaced a positive score");
+        g.configure_qsa_anchor_blocks(2, 16, 8);
+        if (n <= 8) anchors(select(n), 16);
+        else need(select(n) == plain, "compact anchors displaced a ranked prompt block");
+
+        g.configure_qsa_anchor_blocks(2, 28);
+        if (n == 8 || (n == 32 && qsa_nax_split_query_bf16(base, n, shape, g.qsa_nax_indexer_scratch_bytes(), 0)))
+            anchors(select(n), 28);
+        if (n == 512) need(select(n) == plain, "anchors changed an archive chunk");
+    }
+    for (auto [heads, tails, limit] : {std::array{UINT32_MAX, 1u, 8u}, std::array{2u, 16u, 0u},
+                                      std::array{2u, 16u, 512u}}) {
+        bool rejected = false;
+        try { g.configure_qsa_anchor_blocks(heads, tails, limit); } catch (const FormatError&) { rejected = true; }
+        need(rejected && g.qsa_anchor_blocks_packed() == ((2u << 16u) | 28u), "invalid anchor settings accepted");
+    }
+    g.configure_qsa_anchor_blocks(0, 0);
+}
 }
 int main(int argc,char** argv){try{
+    const bool precision = argc == 3 && std::string_view(argv[2]) == "--flash-precision";
+    if (precision || (argc == 3 && std::string_view(argv[2]) == "--flash-sparse")) {
+        MetalGraph g(argv[1], 3ull<<30);
+        need(g.supports_metal4(), "sparse profile requires NAX");
+        g.prepare_gdn_chunk();
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_dense_nax(true);
+        g.prepare_qsa_prefill();
+        for (auto n : {262144u, 524288u, 1048576u}) sparse_profile(g, n, precision);
+        return 0;
+    }
     if (argc == 4 && std::string_view(argv[2]) == "--index-selection-control") {
         compare_index_selection(argv[1], argv[3]);
         return 0;
@@ -841,9 +1045,19 @@ int main(int argc,char** argv){try{
         }
         g.prepare_qsa_prefill();
         compact_kv(g);
+        reference_gain(g);
         compact_prefill_metal32_and_long(g);
         if (g.supports_metal4()) {
-            compact_selection(g);
+            query_tail_anchor_blocks(g);
+            {
+                MetalGraph large(argv[1], 4ull << 30);
+                large.configure_prefill_dense_f32(true);
+                large.configure_prefill_dense_nax(true);
+                large.prepare_qsa_prefill();
+                query_tail_anchor_blocks(large);
+            }
+            compact_selection<8>(g);
+            compact_selection<33>(g);
             branch_tiles(g, false);
             branch_tiles(g, true);
             long_index_selection(g, true, true);
@@ -870,18 +1084,34 @@ int main(int argc,char** argv){try{
         long_attention(g, true);
         return 0;
     }
-    if (argc != 2) throw std::runtime_error("usage: test-qsa_prefill metallib [--long-index | --flash-long | --index-selection-control baseline.metallib]");
+    if (argc != 2) throw std::runtime_error("usage: test-qsa_prefill metallib [--long-index | --flash-long | --flash-sparse | --flash-precision | --index-selection-control baseline.metallib]");
     for (auto context : {262144u, 524288u, 1048576u}) {
         const auto stripe = qsa_nax_indexer_stripe(context-2048, 2048, 512);
         need(stripe >= 8 && stripe % 8 == 0 && (uint64_t(context)/4)*stripe*20 <= (40ull<<20),
              "long-context index scratch");
+        const auto ranked = qsa_nax_indexer_stripe(context-2048, 2048, 512, true);
+        need(ranked >= 24 && ranked % 8 == 0 && (uint64_t(context)/4)*ranked*6 <= (40ull<<20),
+             "radix selection scratch");
     }
     MetalGraph g(argv[1],512ull<<20);g.prepare_qsa_prefill();g.prepare_gdn_chunk();
     four_head_index_scores(g);
     indexers(g);
     if (g.supports_metal4()) {
+        {
+            // The 25 GiB worker reserves 2.5 GiB outside the graph. A large graph
+            // budget alone must not select the long Flash-Next workspace.
+            MetalGraph qwen(argv[1], (25ull << 30) - (5ull << 29));
+            qwen.configure_verify_nax(true, true);
+            qwen.configure_prefill_dense_f32(true);
+            qwen.configure_prefill_dense_nax(true);
+            need(qwen.qsa_nax_indexer_scratch_bytes() == (40ull << 20), "Qwen4 indexer plan");
+            qwen.prepare_qsa_prefill();
+            need(qwen.qsa_nax_indexer_scratch_bytes() == (40ull << 20), "Qwen4 indexer allocation");
+            indexers(qwen);
+        }
         g.configure_prefill_dense_f32(true);g.configure_prefill_dense_nax(true);g.prepare_qsa_prefill();indexers(g);
         compact_kv(g);
+        query_tail_anchor_blocks(g);
         long_index_selection(g, false);
         independent_branches(g,16);
         independent_branches(g,24);

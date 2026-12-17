@@ -36,6 +36,14 @@ static inline float sigmoid_f32(float x) {
     return x >= 0.0f ? 1.0f / (1.0f + exp(-x)) : exp(x) / (1.0f + exp(x));
 }
 
+static inline void store_down_elem_v3(device float* output, ulong stride_bytes, uint write_bf16, uint rid, uint col_out, float val) {
+    if (write_bf16) {
+        reinterpret_cast<device bfloat*>(reinterpret_cast<device uchar*>(output) + ulong(rid) * (stride_bytes >> 1u))[col_out] = bfloat(val);
+    } else {
+        reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(rid) * stride_bytes)[col_out] = val;
+    }
+}
+
 static inline uint route_index_v3(device const uint* ids, device const uint* map, uint expert, uint at,
                                   uint tokens, uint selected, device atomic_uint* error) {
     const uint rid = map[ulong(expert) * tokens + at];
@@ -233,23 +241,16 @@ static inline float dot8_u8_f32_v3(uchar4 q_lo, uchar4 q_hi, float4 x_lo, float4
 
 union PlanarNaxGateUpSmemV3 {
     alignas(16) half b_stage[2][32 * 32];
-#if TOKSPUR_PRIVATE_PLANAR_GU_STAGE64
-    alignas(16) half k64_stage[2][32 * 64];
-#endif
-    struct {
-        float gate_epi[16][33];
-        uint rids[32];
-    } epi;
+    alignas(16) float gate_reg[32 * 32];
 };
-#if !TOKSPUR_PRIVATE_PLANAR_GU_STAGE64
 static_assert(sizeof(PlanarNaxGateUpSmemV3) == 4096, "PlanarNaxGateUpSmemV3 4 KiB per 2-SG TG (8 TGs/core)");
-#endif
 
-union PlanarNaxSgSmemV3 {
-    alignas(16) half b_stage[32 * 32];
-    uint rids[32];
+union PlanarNaxDownSmemV3 {
+    alignas(16) half b_stage64[32 * 64];
+    alignas(16) half b_stage32[2][32 * 32];
+    alignas(16) float epi[32 * 32];
 };
-static_assert(sizeof(PlanarNaxSgSmemV3) == 2048, "PlanarNaxSgSmemV3 2 KiB per simdgroup (4 KiB per 2-SG TG = 8 TGs/core)");
+static_assert(sizeof(PlanarNaxDownSmemV3) == 4096, "PlanarNaxDownSmemV3 4 KiB per 2-SG TG (8 TGs/core)");
 
 __attribute__((noinline))
 static void run_col_grouped_moe_gate_up_swiglu_v3(
@@ -258,7 +259,7 @@ static void run_col_grouped_moe_gate_up_swiglu_v3(
     device const bfloat* task_input,
     device uchar* output_buf,
     constant PlanarNaxMoeArgs& a,
-    uint group_y,
+    ulong task_row_base,
     uint first_col,
     uint n,
     uint rid0,
@@ -359,15 +360,15 @@ static void run_col_grouped_moe_gate_up_swiglu_v3(
         }
 
         if (qlane == 0u && col_valid) {
-            if (a.write_bf16_gathered) {
+            if ((a.write_bf16_gathered & 1u) != 0u) {
                 device bfloat* gathered_h = reinterpret_cast<device bfloat*>(output_buf);
-                device bfloat* dst0 = gathered_h + (ulong(group_y) * 32ul + 0ul) * a.rows;
+                device bfloat* dst0 = gathered_h + (task_row_base + 0ul) * a.rows;
                 if (rid0 != UINT_MAX) {
                     dst0[col_out] = bfloat((g_sum0 * sigmoid_f32(g_sum0)) * u_sum0);
                 } else {
                     dst0[col_out] = bfloat(0);
                 }
-                device bfloat* dst1 = gathered_h + (ulong(group_y) * 32ul + 1ul) * a.rows;
+                device bfloat* dst1 = gathered_h + (task_row_base + 1ul) * a.rows;
                 if (n == 2u && rid1 != UINT_MAX) {
                     dst1[col_out] = bfloat((g_sum1 * sigmoid_f32(g_sum1)) * u_sum1);
                 } else {
@@ -375,7 +376,7 @@ static void run_col_grouped_moe_gate_up_swiglu_v3(
                 }
                 #pragma unroll
                 for (ushort r = 2; r < 8; ++r) {
-                    (gathered_h + (ulong(group_y) * 32ul + r) * a.rows)[col_out] = bfloat(0);
+                    (gathered_h + (task_row_base + r) * a.rows)[col_out] = bfloat(0);
                 }
             } else {
                 if (rid0 != UINT_MAX) {
@@ -391,49 +392,6 @@ static void run_col_grouped_moe_gate_up_swiglu_v3(
     }
 }
 
-#if TOKSPUR_PRIVATE_PLANAR_GU_STAGE64
-static inline void stage64_planar_gu_v3(device const uchar* exp_base, uint out_row, uint window64,
-    uint blocks_per_row, ulong qs_offset, ulong qh_offset, ulong sm_offset, ulong dm_offset,
-    bool live_col, threadgroup half* destination) {
-    if (!live_col) {
-        threadgroup half4* words = reinterpret_cast<threadgroup half4*>(destination);
-        #pragma unroll
-        for (ushort w = 0; w < 16; ++w) words[w] = half4(0);
-        return;
-    }
-    const uint sb = window64 >> 2u;
-    const ulong blk = ulong(out_row) * blocks_per_row + sb;
-    const uint pair = window64 & 3u;
-    const half2 dm = reinterpret_cast<device const half2*>(exp_base + dm_offset)[blk];
-    const float d = float(dm.x), dmin = float(dm.y);
-    device const uchar* sm = exp_base + sm_offset + blk * 16ul;
-    device const uint4* qs = reinterpret_cast<device const uint4*>(exp_base + qs_offset + blk * 128ul);
-    const uint4 qlo = qs[pair * 2u], qhi = qs[pair * 2u + 1u];
-    device const uint4* qh = reinterpret_cast<device const uint4*>(exp_base + qh_offset + blk * 32ul);
-    const uint4 hlo = planar_encoding == 13u ? qh[0] : uint4(0u);
-    const uint4 hhi = planar_encoding == 13u ? qh[1] : uint4(0u);
-    #pragma unroll
-    for (ushort part = 0; part < 2; ++part) {
-        const uint grp = pair * 2u + uint(part);
-        const uint shift = uint(part) * 4u;
-        const float dl = d * float(sm[grp]);
-        const float ml = dmin * float(sm[8u + grp]);
-        threadgroup half4* low = reinterpret_cast<threadgroup half4*>(destination + uint(part) * 32u);
-        threadgroup half4* high = low + 4u;
-        #pragma unroll
-        for (ushort w = 0; w < 4; ++w) {
-            uchar4 q0 = (as_type<uchar4>(qlo[w]) >> uchar4(shift)) & uchar4(15u);
-            uchar4 q1 = (as_type<uchar4>(qhi[w]) >> uchar4(shift)) & uchar4(15u);
-            if (planar_encoding == 13u) {
-                q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
-                q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
-            }
-            low[w] = half4(float4(q0) * dl - ml);
-            high[w] = half4(float4(q1) * dl - ml);
-        }
-    }
-}
-#endif
 
 template <ushort MTile>
 static inline void run_nax_grouped_moe_gate_up_swiglu_v3(
@@ -443,7 +401,7 @@ static inline void run_nax_grouped_moe_gate_up_swiglu_v3(
     device bfloat* task_input,
     device uchar* output_buf,
     constant PlanarNaxMoeArgs& a,
-    uint group_y,
+    ulong task_row_base,
     uint first_col,
     uint n,
     uint my_rid,
@@ -484,22 +442,126 @@ static inline void run_nax_grouped_moe_gate_up_swiglu_v3(
 
     const uint steps = a.columns / KS;
 #if TOKSPUR_PRIVATE_PLANAR_GU_STAGE64
-    if (planar_encoding == 12u || planar_encoding == 13u) {
+    if ((planar_encoding == 12u || planar_encoding == 13u) && a.columns >= 64u) {
         constexpr ushort WindowK = 64;
-        threadgroup half* stage = smem.k64_stage[sg];
-        tensor<threadgroup half, dextents<int, 2>, tensor_inline> window(
-            stage, dextents<int, 2>{WindowK, ColsPerSG}, array<int, 2>{1, WindowK});
-        auto first = window.slice<KS, ColsPerSG>(0, 0);
-        auto second = window.slice<KS, ColsPerSG>(KS, 0);
-        for (uint at = 0u; at < a.columns; at += WindowK) {
-            stage64_planar_gu_v3(exp_src, live0 ? out_row0 : 0u, at / WindowK, blocks_per_row,
-                a.qs_offset, a.qh_offset, a.sm_offset, a.dm_offset, live0, stage + uint(local_col) * WindowK);
+        threadgroup half* my_dst = smem.b_stage[sg] + uint(local_col) * KS;
+        threadgroup half4* low_dst = reinterpret_cast<threadgroup half4*>(my_dst);
+        threadgroup half4* high_dst = low_dst + 4u;
+
+        const uint row_idx = live0 ? out_row0 : 0u;
+        const uint total_w64 = a.columns / WindowK;
+        ulong blk = ulong(row_idx) * blocks_per_row;
+        float d = 0.0f, dmin = 0.0f;
+        uint4 sm_u4(0u), qlo(0u), qhi(0u), hlo(0u), hhi(0u);
+        half4x4 w_lo(0), w_hi(0);
+        if (live0) {
+            const half2 dm = reinterpret_cast<device const half2*>(exp_src + a.dm_offset)[blk];
+            d = float(dm.x); dmin = float(dm.y);
+            sm_u4 = *reinterpret_cast<device const uint4*>(exp_src + a.sm_offset + blk * 16ul);
+            device const uint4* qs = reinterpret_cast<device const uint4*>(exp_src + a.qs_offset + blk * 128ul);
+            qlo = qs[0]; qhi = qs[1];
+            if (planar_encoding == 13u) {
+                device const uint4* qh = reinterpret_cast<device const uint4*>(exp_src + a.qh_offset + blk * 32ul);
+                hlo = qh[0]; hhi = qh[1];
+            }
+            const float dl0 = d * float(sm_u4.x & 0xffu);
+            const float ml0 = dmin * float(sm_u4.z & 0xffu);
+            #pragma unroll
+            for (ushort w = 0; w < 4; ++w) {
+                uchar4 q0 = as_type<uchar4>(qlo[w]) & uchar4(15u);
+                uchar4 q1 = as_type<uchar4>(qhi[w]) & uchar4(15u);
+                if (planar_encoding == 13u) {
+                    q0 |= (as_type<uchar4>(hlo[w]) & uchar4(1u)) << uchar4(4u);
+                    q1 |= (as_type<uchar4>(hhi[w]) & uchar4(1u)) << uchar4(4u);
+                }
+                w_lo[w] = half4(float4(q0) * dl0 - ml0);
+                w_hi[w] = half4(float4(q1) * dl0 - ml0);
+            }
+        } else {
+            #pragma unroll
+            for (ushort w = 0; w < 4; ++w) { low_dst[w] = half4(0); high_dst[w] = half4(0); }
+        }
+
+        for (uint w64 = 0u; w64 < total_w64; ++w64) {
+            const uint pair = w64 & 3u;
+            const uint pair_shift = (pair & 1u) * 16u;
+            const uint sc01 = (((pair < 2u) ? sm_u4.x : sm_u4.y) >> pair_shift) & 0xffffu;
+            const uint mn01 = (((pair < 2u) ? sm_u4.z : sm_u4.w) >> pair_shift) & 0xffffu;
+            const uint at = w64 * WindowK;
+
+            if (live0) {
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) { low_dst[w] = w_lo[w]; high_dst[w] = w_hi[w]; }
+            }
             simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (live0) {
+                const uint grp1 = pair * 2u + 1u;
+                const float dl1 = d * float((sc01 >> 8u) & 0xffu);
+                const float ml1 = dmin * float((mn01 >> 8u) & 0xffu);
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) {
+                    uchar4 q0 = (as_type<uchar4>(qlo[w]) >> uchar4(4u)) & uchar4(15u);
+                    uchar4 q1 = (as_type<uchar4>(qhi[w]) >> uchar4(4u)) & uchar4(15u);
+                    if (planar_encoding == 13u) {
+                        q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(grp1)) & uchar4(1u)) << uchar4(4u);
+                        q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(grp1)) & uchar4(1u)) << uchar4(4u);
+                    }
+                    w_lo[w] = half4(float4(q0) * dl1 - ml1);
+                    w_hi[w] = half4(float4(q1) * dl1 - ml1);
+                }
+            }
             auto a_first = a_tensor.template slice<KS, MTile>(int(at), 0);
-            auto a_second = a_tensor.template slice<KS, MTile>(int(at + KS), 0);
-            operation.run(a_first, first, acc);
-            operation.run(a_second, second, acc);
+            operation.run(a_first, b0, acc);
             simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (live0) {
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) { low_dst[w] = w_lo[w]; high_dst[w] = w_hi[w]; }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (live0 && (w64 + 1u < total_w64)) {
+                const uint next_w64 = w64 + 1u;
+                const uint next_pair = next_w64 & 3u;
+                if (next_pair == 0u) {
+                    blk = ulong(row_idx) * blocks_per_row + (next_w64 >> 2u);
+                    const half2 dm = reinterpret_cast<device const half2*>(exp_src + a.dm_offset)[blk];
+                    d = float(dm.x); dmin = float(dm.y);
+                    sm_u4 = *reinterpret_cast<device const uint4*>(exp_src + a.sm_offset + blk * 16ul);
+                    if (planar_encoding == 13u) {
+                        device const uint4* qh = reinterpret_cast<device const uint4*>(exp_src + a.qh_offset + blk * 32ul);
+                        hlo = qh[0]; hhi = qh[1];
+                    }
+                }
+                device const uint4* qs = reinterpret_cast<device const uint4*>(exp_src + a.qs_offset + blk * 128ul);
+                qlo = qs[next_pair * 2u];
+                qhi = qs[next_pair * 2u + 1u];
+
+                const uint next_shift = (next_pair & 1u) * 16u;
+                const uint next_sc = (((next_pair < 2u) ? sm_u4.x : sm_u4.y) >> next_shift) & 0xffu;
+                const uint next_mn = (((next_pair < 2u) ? sm_u4.z : sm_u4.w) >> next_shift) & 0xffu;
+                const uint next_grp0 = next_pair * 2u;
+                const float dl0 = d * float(next_sc);
+                const float ml0 = dmin * float(next_mn);
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) {
+                    uchar4 q0 = as_type<uchar4>(qlo[w]) & uchar4(15u);
+                    uchar4 q1 = as_type<uchar4>(qhi[w]) & uchar4(15u);
+                    if (planar_encoding == 13u) {
+                        q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(next_grp0)) & uchar4(1u)) << uchar4(4u);
+                        q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(next_grp0)) & uchar4(1u)) << uchar4(4u);
+                    }
+                    w_lo[w] = half4(float4(q0) * dl0 - ml0);
+                    w_hi[w] = half4(float4(q1) * dl0 - ml0);
+                }
+            }
+
+            auto a_second = a_tensor.template slice<KS, MTile>(int(at + KS), 0);
+            operation.run(a_second, b0, acc);
+            if (w64 + 1u < total_w64) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     } else
 #endif
@@ -547,63 +609,49 @@ static inline void run_nax_grouped_moe_gate_up_swiglu_v3(
         }
     }
 
-    constexpr ushort Passes = (MTile <= 16) ? 1 : 2;
-    #pragma unroll
-    for (ushort pass = 0; pass < Passes; ++pass) {
-        const uint r_base = uint(pass) * 16u;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            if (pass == 0) smem.epi.rids[lane] = my_rid;
-            #pragma unroll
-            for (ushort i = 0; i < acc.get_capacity(); ++i) {
-                if (!acc.is_valid_element(i)) continue;
-                const auto idx = acc.get_multidimensional_index(i);
-                const uint r = uint(idx[1]);
-                if (r >= r_base && r < r_base + 16u) {
-                    smem.epi.gate_epi[r - r_base][uint(idx[0])] = float(acc[i]);
-                }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto idx = acc.get_multidimensional_index(i);
+            smem.gate_reg[uint(idx[1]) * 32u + uint(idx[0])] = float(acc[i]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 1u) {
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto idx = acc.get_multidimensional_index(i);
+            const uint pos = uint(idx[1]) * 32u + uint(idx[0]);
+            const float g = smem.gate_reg[pos];
+            const float u = float(acc[i]);
+            smem.gate_reg[pos] = (g * sigmoid_f32(g)) * u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint col_out = first_col + uint(lane);
+    const bool col_valid = col_out < a.rows;
+    if ((a.write_bf16_gathered & 1u) != 0u) {
+        device bfloat* gathered_h = reinterpret_cast<device bfloat*>(output_buf);
+        for (ushort r = sg; r < MTile; r += 2u) {
+            const uint rid = simd_shuffle(my_rid, r);
+            if (col_valid) {
+                device bfloat* dst_row = gathered_h + (task_row_base + uint(r)) * a.rows;
+                dst_row[col_out] = (uint(r) < n && rid != UINT_MAX)
+                    ? bfloat(smem.gate_reg[uint(r) * 32u + uint(lane)])
+                    : bfloat(0);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (sg == 1u) {
-            if (a.write_bf16_gathered) {
-                device bfloat* gathered_h = reinterpret_cast<device bfloat*>(output_buf);
-                #pragma unroll
-                for (ushort i = 0; i < acc.get_capacity(); ++i) {
-                    if (!acc.is_valid_element(i)) continue;
-                    const auto idx = acc.get_multidimensional_index(i);
-                    const uint col_idx = uint(idx[0]), r = uint(idx[1]);
-                    if (r < r_base || r >= r_base + 16u) continue;
-                    const uint col_out = first_col + col_idx;
-                    if (col_out < a.rows) {
-                        device bfloat* dst_row = gathered_h + (ulong(group_y) * 32ul + r) * a.rows;
-                        const uint rid = smem.epi.rids[r];
-                        if (r < n && rid != UINT_MAX) {
-                            const float g = smem.epi.gate_epi[r - r_base][col_idx];
-                            const float u = float(acc[i]);
-                            dst_row[col_out] = bfloat((g * sigmoid_f32(g)) * u);
-                        } else {
-                            dst_row[col_out] = bfloat(0);
-                        }
-                    }
-                }
-            } else {
-                #pragma unroll
-                for (ushort i = 0; i < acc.get_capacity(); ++i) {
-                    if (!acc.is_valid_element(i)) continue;
-                    const auto idx = acc.get_multidimensional_index(i);
-                    const uint col_idx = uint(idx[0]), r = uint(idx[1]);
-                    if (r < r_base || r >= r_base + 16u) continue;
-                    const uint col_out = first_col + col_idx;
-                    const uint rid = smem.epi.rids[r];
-                    if (r < n && rid != UINT_MAX && col_out < a.rows) {
-                        const float g = smem.epi.gate_epi[r - r_base][col_idx];
-                        const float u = float(acc[i]);
-                        device float* y = reinterpret_cast<device float*>(output_buf + ulong(rid) * a.output_stride_bytes);
-                        y[col_out] = (g * sigmoid_f32(g)) * u;
-                    }
-                }
+    } else {
+        const uint r_lim = min(uint(MTile), n);
+        for (uint r = uint(sg); r < r_lim; r += 2u) {
+            const uint rid = simd_shuffle(my_rid, ushort(r));
+            if (col_valid && rid != UINT_MAX) {
+                device float* y = reinterpret_cast<device float*>(output_buf + ulong(rid) * a.output_stride_bytes);
+                y[col_out] = smem.gate_reg[r * 32u + uint(lane)];
             }
         }
     }
@@ -674,10 +722,10 @@ static void run_col_grouped_moe_down_q51_v3(
         if (n == 2u) { sum1 += simd_shuffle_xor(sum1, 1u); sum1 += simd_shuffle_xor(sum1, 2u); }
         if (qlane == 0u && col_valid) {
             if (rid0 != UINT_MAX) {
-                reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(rid0) * a.output_stride_bytes)[col_out] = sum0;
+                store_down_elem_v3(output, a.output_stride_bytes, a.write_bf16_gathered, rid0, col_out, sum0);
             }
             if (n == 2u && rid1 != UINT_MAX) {
-                reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(rid1) * a.output_stride_bytes)[col_out] = sum1;
+                store_down_elem_v3(output, a.output_stride_bytes, a.write_bf16_gathered, rid1, col_out, sum1);
             }
         }
     }
@@ -766,18 +814,18 @@ static void run_col_grouped_moe_down_q4k_v3(
         if (n == 2u) { sum1 += simd_shuffle_xor(sum1, 1u); sum1 += simd_shuffle_xor(sum1, 2u); }
         if (qlane == 0u && col_valid) {
             if (rid0 != UINT_MAX) {
-                reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(rid0) * a.output_stride_bytes)[col_out] = sum0;
+                store_down_elem_v3(output, a.output_stride_bytes, a.write_bf16_gathered, rid0, col_out, sum0);
             }
             if (n == 2u && rid1 != UINT_MAX) {
-                reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(rid1) * a.output_stride_bytes)[col_out] = sum1;
+                store_down_elem_v3(output, a.output_stride_bytes, a.write_bf16_gathered, rid1, col_out, sum1);
             }
         }
     }
 }
 
 template <ushort MTile>
-static inline void run_nax_grouped_moe_down_v3(
-    threadgroup PlanarNaxSgSmemV3& smem_sg,
+static inline void run_nax_grouped_moe_down_k32_v3(
+    threadgroup half* b_stage,
     device const uchar* exp_base,
     device bfloat* task_input,
     device float* output,
@@ -811,7 +859,7 @@ static inline void run_nax_grouped_moe_down_v3(
     matmul2d<descriptor, execution_simdgroups<1>> operation;
 
     tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(
-        smem_sg.b_stage, dextents<int, 2>{KS, ColsPerSG}, array<int, 2>{1, KS});
+        b_stage, dextents<int, 2>{KS, ColsPerSG}, array<int, 2>{1, KS});
     auto b0 = bt0.slice<KS, ColsPerSG>(0, 0);
     auto a0 = a_tensor.template slice<KS, MTile>(0, 0);
     auto acc = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
@@ -831,12 +879,11 @@ static inline void run_nax_grouped_moe_down_v3(
             a.qs_offset, a.qh_offset, a.sm_offset, a.dm_offset, live1);
 #endif
 
-        threadgroup half* plane = smem_sg.b_stage;
-        threadgroup half4* dst0 = reinterpret_cast<threadgroup half4*>(plane + uint(local_col) * KS + uint(ai) * 16u);
+        threadgroup half4* dst0 = reinterpret_cast<threadgroup half4*>(b_stage + uint(local_col) * KS + uint(ai) * 16u);
 #if TOKSPUR_PRIVATE_PLANAR_COLUMN32
         threadgroup half4* dst1 = dst0 + 4u;
 #else
-        threadgroup half4* dst1 = reinterpret_cast<threadgroup half4*>(plane + uint(16u + local_col) * KS + uint(ai) * 16u);
+        threadgroup half4* dst1 = reinterpret_cast<threadgroup half4*>(b_stage + uint(16u + local_col) * KS + uint(ai) * 16u);
 #endif
         for (uint step = 0u; step < steps; ++step) {
             #pragma unroll
@@ -863,24 +910,537 @@ static inline void run_nax_grouped_moe_down_v3(
         }
     }
 
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    smem_sg.rids[lane] = my_rid;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
     #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) {
         if (!acc.is_valid_element(i)) continue;
         const auto idx = acc.get_multidimensional_index(i);
         const uint col_out = sg_first_col + uint(idx[0]);
         const uint r = uint(idx[1]);
-        const uint rid = smem_sg.rids[r];
+        const uint rid = simd_shuffle(my_rid, ushort(r));
         if (r < n && rid != UINT_MAX && col_out < a.rows) {
-            device float* y = reinterpret_cast<device float*>(
-                reinterpret_cast<device uchar*>(output) + ulong(rid) * a.output_stride_bytes);
-            y[col_out] = float(acc[i]);
+            store_down_elem_v3(output, a.output_stride_bytes, a.write_bf16_gathered, rid, col_out, float(acc[i]));
         }
     }
 }
+
+#if TOKSPUR_PRIVATE_PLANAR_COLUMN32
+template <typename AccT>
+static inline void write_moe_down_tile_coalesced_v3(
+    threadgroup PlanarNaxDownSmemV3& smem,
+    thread const AccT& acc,
+    device float* output,
+    constant PlanarNaxMoeArgs& a,
+    uint sub_first_col,
+    uint valid_rows,
+    uint my_rid,
+    ushort sg,
+    ushort lane
+) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        smem.epi[uint(idx[1]) * 32u + uint(idx[0])] = float(acc[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint col_out = sub_first_col + uint(lane);
+    const bool col_valid = col_out < a.rows;
+    const uint m_lim = min(valid_rows, 32u);
+    for (uint r = uint(sg); r < m_lim; r += 2u) {
+        const uint rid = simd_shuffle(my_rid, ushort(r));
+        if (col_valid && rid != UINT_MAX) {
+            store_down_elem_v3(output, a.output_stride_bytes, a.write_bf16_gathered, rid, col_out, smem.epi[r * 32u + uint(lane)]);
+        }
+    }
+}
+
+template <ushort MTile>
+static inline void run_nax_grouped_moe_down_k64_v3(
+    threadgroup PlanarNaxDownSmemV3& smem,
+    device const uchar* exp_base,
+    device bfloat* task_input,
+    device float* output,
+    constant PlanarNaxMoeArgs& a,
+    uint first_col,
+    uint n,
+    uint my_rid,
+    ushort sg,
+    ushort lane
+) {
+    constexpr ushort Cols = 32, KS = 64;
+    const uint block_cols = (planar_encoding == 12u || planar_encoding == 13u) ? 256u : 32u;
+    const uint blocks_per_row = a.columns / block_cols;
+    const uint steps64 = a.columns / KS;
+
+    auto a_tensor = tensor(task_input, dextents<int, 2>{int(a.columns), MTile}, array<int, 2>{1, int(a.columns)});
+    constexpr auto descriptor = matmul2d_descriptor(
+        MTile, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    static_assert(!descriptor.relaxed_precision, "BF16/FP16 inputs with exact FP32 accumulation");
+    matmul2d<descriptor, execution_simdgroups<2>> operation;
+
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(
+        smem.b_stage64, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    threadgroup half4* dst0 = reinterpret_cast<threadgroup half4*>(smem.b_stage64 + uint(lane) * KS + uint(sg) * 32u);
+    threadgroup half4* dst1 = dst0 + 4u;
+
+    for (ushort sub_col = 0u; sub_col < 2u; ++sub_col) {
+        const uint sub_first_col = first_col + uint(sub_col) * 32u;
+        if (sub_first_col >= a.rows) break;
+        if (sub_col == 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint out_row = sub_first_col + uint(lane);
+        const bool live = out_row < a.rows;
+        auto a0 = a_tensor.template slice<KS, MTile>(0, 0);
+        auto acc = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+        if (planar_encoding == 12u || planar_encoding == 13u) {
+            const uint row_idx = live ? out_row : 0u;
+            const uint nib_shift = uint(sg) * 4u;
+            const uint byte_shift = uint(sg) * 8u;
+            ulong blk = ulong(row_idx) * blocks_per_row;
+            float d = 0.0f, dmin = 0.0f;
+            uint4 sm_u4(0u), hlo(0u), hhi(0u);
+            half4x4 w0(0), w1(0);
+            if (live) {
+                const half2 dm = reinterpret_cast<device const half2*>(exp_base + a.dm_offset)[blk];
+                d = float(dm.x); dmin = float(dm.y);
+                sm_u4 = *reinterpret_cast<device const uint4*>(exp_base + a.sm_offset + blk * 16ul);
+                device const uint4* qs = reinterpret_cast<device const uint4*>(exp_base + a.qs_offset + blk * 128ul);
+                const uint4 qlo = qs[0], qhi = qs[1];
+                if (planar_encoding == 13u) {
+                    device const uint4* qh = reinterpret_cast<device const uint4*>(exp_base + a.qh_offset + blk * 32ul);
+                    hlo = qh[0]; hhi = qh[1];
+                }
+                const uint grp = uint(sg);
+                const float dl = d * float((sm_u4.x >> byte_shift) & 0xffu);
+                const float ml = dmin * float((sm_u4.z >> byte_shift) & 0xffu);
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) {
+                    uchar4 q0 = (as_type<uchar4>(qlo[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                    uchar4 q1 = (as_type<uchar4>(qhi[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                    if (planar_encoding == 13u) {
+                        q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                        q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                    }
+                    w0[w] = half4(float4(q0) * dl - ml);
+                    w1[w] = half4(float4(q1) * dl - ml);
+                }
+            } else {
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) { dst0[w] = half4(0); dst1[w] = half4(0); }
+            }
+
+            for (uint step = 0u; step < steps64; ++step) {
+                if (live) {
+                    #pragma unroll
+                    for (ushort w = 0; w < 4; ++w) { dst0[w] = w0[w]; dst1[w] = w1[w]; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (live && (step + 1u < steps64)) {
+                    const uint next_step = step + 1u;
+                    const uint next_pair = next_step & 3u;
+                    if (next_pair == 0u) {
+                        blk = ulong(row_idx) * blocks_per_row + (next_step >> 2u);
+                        const half2 dm = reinterpret_cast<device const half2*>(exp_base + a.dm_offset)[blk];
+                        d = float(dm.x); dmin = float(dm.y);
+                        sm_u4 = *reinterpret_cast<device const uint4*>(exp_base + a.sm_offset + blk * 16ul);
+                        if (planar_encoding == 13u) {
+                            device const uint4* qh = reinterpret_cast<device const uint4*>(exp_base + a.qh_offset + blk * 32ul);
+                            hlo = qh[0]; hhi = qh[1];
+                        }
+                    }
+                    device const uint4* qs = reinterpret_cast<device const uint4*>(exp_base + a.qs_offset + blk * 128ul);
+                    const uint4 qlo = qs[next_pair * 2u], qhi = qs[next_pair * 2u + 1u];
+                    const uint p_shift = (next_pair & 1u) * 16u + byte_shift;
+                    const float dl = d * float((((next_pair < 2u) ? sm_u4.x : sm_u4.y) >> p_shift) & 0xffu);
+                    const float ml = dmin * float((((next_pair < 2u) ? sm_u4.z : sm_u4.w) >> p_shift) & 0xffu);
+                    const uint grp = next_pair * 2u + uint(sg);
+                    #pragma unroll
+                    for (ushort w = 0; w < 4; ++w) {
+                        uchar4 q0 = (as_type<uchar4>(qlo[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                        uchar4 q1 = (as_type<uchar4>(qhi[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                        if (planar_encoding == 13u) {
+                            q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                            q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                        }
+                        w0[w] = half4(float4(q0) * dl - ml);
+                        w1[w] = half4(float4(q1) * dl - ml);
+                    }
+                }
+                auto a_slice = a_tensor.template slice<KS, MTile>(int(step * KS), 0);
+                operation.run(a_slice, b0, acc);
+                if (step + 1u < steps64) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        } else {
+            half4x4 w0, w1;
+            decode32_planar_v3(exp_base, live ? out_row : 0u, uint(sg), blocks_per_row,
+                a.qs_offset, a.qh_offset, a.sm_offset, a.dm_offset, live, w0, w1);
+            for (uint step = 0u; step < steps64; ++step) {
+                #pragma unroll
+                for (ushort i = 0; i < 4; ++i) { dst0[i] = w0[i]; dst1[i] = w1[i]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (step + 1u < steps64) {
+                    decode32_planar_v3(exp_base, live ? out_row : 0u, (step + 1u) * 2u + uint(sg), blocks_per_row,
+                        a.qs_offset, a.qh_offset, a.sm_offset, a.dm_offset, live, w0, w1);
+                }
+                auto a_slice = a_tensor.template slice<KS, MTile>(int(step * KS), 0);
+                operation.run(a_slice, b0, acc);
+                if (step + 1u < steps64) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+
+        write_moe_down_tile_coalesced_v3(smem, acc, output, a, sub_first_col, n, my_rid, sg, lane);
+    }
+}
+
+template <ushort MTile1>
+static inline void run_nax_grouped_moe_down_m64_k64_v3(
+    threadgroup PlanarNaxDownSmemV3& smem,
+    device const uchar* exp_base,
+    device bfloat* task_input,
+    device float* output,
+    constant PlanarNaxMoeArgs& a,
+    uint first_col,
+    uint n,
+    uint my_rid0,
+    uint my_rid1,
+    ushort sg,
+    ushort lane
+) {
+    constexpr ushort MTile0 = 32, Cols = 32, KS = 64;
+    const uint block_cols = (planar_encoding == 12u || planar_encoding == 13u) ? 256u : 32u;
+    const uint blocks_per_row = a.columns / block_cols;
+    const uint steps64 = a.columns / KS;
+    const uint n1 = n - 32u;
+
+    auto a_tensor0 = tensor(task_input, dextents<int, 2>{int(a.columns), MTile0}, array<int, 2>{1, int(a.columns)});
+    auto a_tensor1 = tensor(task_input + 32ul * a.columns, dextents<int, 2>{int(a.columns), MTile1}, array<int, 2>{1, int(a.columns)});
+    constexpr auto desc0 = matmul2d_descriptor(
+        MTile0, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc1 = matmul2d_descriptor(
+        MTile1, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    static_assert(!desc0.relaxed_precision && !desc1.relaxed_precision, "BF16/FP16 inputs with exact FP32 accumulation");
+    matmul2d<desc0, execution_simdgroups<2>> op0;
+    matmul2d<desc1, execution_simdgroups<2>> op1;
+
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(
+        smem.b_stage64, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    threadgroup half4* dst0 = reinterpret_cast<threadgroup half4*>(smem.b_stage64 + uint(lane) * KS + uint(sg) * 32u);
+    threadgroup half4* dst1 = dst0 + 4u;
+
+    for (ushort sub_col = 0u; sub_col < 2u; ++sub_col) {
+        const uint sub_first_col = first_col + uint(sub_col) * 32u;
+        if (sub_first_col >= a.rows) break;
+        if (sub_col == 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint out_row = sub_first_col + uint(lane);
+        const bool live = out_row < a.rows;
+        auto a0_init = a_tensor0.template slice<KS, MTile0>(0, 0);
+        auto a1_init = a_tensor1.template slice<KS, MTile1>(0, 0);
+        auto acc0 = op0.template get_destination_cooperative_tensor<decltype(a0_init), decltype(b0), float>();
+        auto acc1 = op1.template get_destination_cooperative_tensor<decltype(a1_init), decltype(b0), float>();
+        #pragma unroll
+        for (ushort i = 0; i < acc0.get_capacity(); ++i) acc0[i] = 0.0f;
+        #pragma unroll
+        for (ushort i = 0; i < acc1.get_capacity(); ++i) acc1[i] = 0.0f;
+
+        if (planar_encoding == 12u || planar_encoding == 13u) {
+            const uint row_idx = live ? out_row : 0u;
+            const uint nib_shift = uint(sg) * 4u;
+            const uint byte_shift = uint(sg) * 8u;
+            ulong blk = ulong(row_idx) * blocks_per_row;
+            float d = 0.0f, dmin = 0.0f;
+            uint4 sm_u4(0u), hlo(0u), hhi(0u);
+            half4x4 w0(0), w1(0);
+            if (live) {
+                const half2 dm = reinterpret_cast<device const half2*>(exp_base + a.dm_offset)[blk];
+                d = float(dm.x); dmin = float(dm.y);
+                sm_u4 = *reinterpret_cast<device const uint4*>(exp_base + a.sm_offset + blk * 16ul);
+                device const uint4* qs = reinterpret_cast<device const uint4*>(exp_base + a.qs_offset + blk * 128ul);
+                const uint4 qlo = qs[0], qhi = qs[1];
+                if (planar_encoding == 13u) {
+                    device const uint4* qh = reinterpret_cast<device const uint4*>(exp_base + a.qh_offset + blk * 32ul);
+                    hlo = qh[0]; hhi = qh[1];
+                }
+                const uint grp = uint(sg);
+                const float dl = d * float((sm_u4.x >> byte_shift) & 0xffu);
+                const float ml = dmin * float((sm_u4.z >> byte_shift) & 0xffu);
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) {
+                    uchar4 q0 = (as_type<uchar4>(qlo[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                    uchar4 q1 = (as_type<uchar4>(qhi[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                    if (planar_encoding == 13u) {
+                        q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                        q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                    }
+                    w0[w] = half4(float4(q0) * dl - ml);
+                    w1[w] = half4(float4(q1) * dl - ml);
+                }
+            } else {
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) { dst0[w] = half4(0); dst1[w] = half4(0); }
+            }
+
+            for (uint step = 0u; step < steps64; ++step) {
+                if (live) {
+                    #pragma unroll
+                    for (ushort w = 0; w < 4; ++w) { dst0[w] = w0[w]; dst1[w] = w1[w]; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (live && (step + 1u < steps64)) {
+                    const uint next_step = step + 1u;
+                    const uint next_pair = next_step & 3u;
+                    if (next_pair == 0u) {
+                        blk = ulong(row_idx) * blocks_per_row + (next_step >> 2u);
+                        const half2 dm = reinterpret_cast<device const half2*>(exp_base + a.dm_offset)[blk];
+                        d = float(dm.x); dmin = float(dm.y);
+                        sm_u4 = *reinterpret_cast<device const uint4*>(exp_base + a.sm_offset + blk * 16ul);
+                        if (planar_encoding == 13u) {
+                            device const uint4* qh = reinterpret_cast<device const uint4*>(exp_base + a.qh_offset + blk * 32ul);
+                            hlo = qh[0]; hhi = qh[1];
+                        }
+                    }
+                    device const uint4* qs = reinterpret_cast<device const uint4*>(exp_base + a.qs_offset + blk * 128ul);
+                    const uint4 qlo = qs[next_pair * 2u], qhi = qs[next_pair * 2u + 1u];
+                    const uint p_shift = (next_pair & 1u) * 16u + byte_shift;
+                    const float dl = d * float((((next_pair < 2u) ? sm_u4.x : sm_u4.y) >> p_shift) & 0xffu);
+                    const float ml = dmin * float((((next_pair < 2u) ? sm_u4.z : sm_u4.w) >> p_shift) & 0xffu);
+                    const uint grp = next_pair * 2u + uint(sg);
+                    #pragma unroll
+                    for (ushort w = 0; w < 4; ++w) {
+                        uchar4 q0 = (as_type<uchar4>(qlo[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                        uchar4 q1 = (as_type<uchar4>(qhi[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                        if (planar_encoding == 13u) {
+                            q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                            q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                        }
+                        w0[w] = half4(float4(q0) * dl - ml);
+                        w1[w] = half4(float4(q1) * dl - ml);
+                    }
+                }
+                auto a_slice0 = a_tensor0.template slice<KS, MTile0>(int(step * KS), 0);
+                auto a_slice1 = a_tensor1.template slice<KS, MTile1>(int(step * KS), 0);
+                op0.run(a_slice0, b0, acc0);
+                op1.run(a_slice1, b0, acc1);
+                if (step + 1u < steps64) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        } else {
+            half4x4 w0, w1;
+            decode32_planar_v3(exp_base, live ? out_row : 0u, uint(sg), blocks_per_row,
+                a.qs_offset, a.qh_offset, a.sm_offset, a.dm_offset, live, w0, w1);
+            for (uint step = 0u; step < steps64; ++step) {
+                #pragma unroll
+                for (ushort i = 0; i < 4; ++i) { dst0[i] = w0[i]; dst1[i] = w1[i]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (step + 1u < steps64) {
+                    decode32_planar_v3(exp_base, live ? out_row : 0u, (step + 1u) * 2u + uint(sg), blocks_per_row,
+                        a.qs_offset, a.qh_offset, a.sm_offset, a.dm_offset, live, w0, w1);
+                }
+                auto a_slice0 = a_tensor0.template slice<KS, MTile0>(int(step * KS), 0);
+                auto a_slice1 = a_tensor1.template slice<KS, MTile1>(int(step * KS), 0);
+                op0.run(a_slice0, b0, acc0);
+                op1.run(a_slice1, b0, acc1);
+                if (step + 1u < steps64) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+
+        write_moe_down_tile_coalesced_v3(smem, acc0, output, a, sub_first_col, 32u, my_rid0, sg, lane);
+        write_moe_down_tile_coalesced_v3(smem, acc1, output, a, sub_first_col, n1, my_rid1, sg, lane);
+    }
+}
+
+template <ushort MTile2>
+static inline void run_nax_grouped_moe_down_m96_k64_v3(
+    threadgroup PlanarNaxDownSmemV3& smem,
+    device const uchar* exp_base,
+    device bfloat* task_input,
+    device float* output,
+    constant PlanarNaxMoeArgs& a,
+    uint first_col,
+    uint n,
+    uint my_rid0,
+    uint my_rid1,
+    uint my_rid2,
+    ushort sg,
+    ushort lane
+) {
+    constexpr ushort MTile0 = 32, MTile1 = 32, Cols = 32, KS = 64;
+    const uint block_cols = (planar_encoding == 12u || planar_encoding == 13u) ? 256u : 32u;
+    const uint blocks_per_row = a.columns / block_cols;
+    const uint steps64 = a.columns / KS;
+    const uint n2 = n - 64u;
+
+    auto a_tensor0 = tensor(task_input, dextents<int, 2>{int(a.columns), MTile0}, array<int, 2>{1, int(a.columns)});
+    auto a_tensor1 = tensor(task_input + 32ul * a.columns, dextents<int, 2>{int(a.columns), MTile1}, array<int, 2>{1, int(a.columns)});
+    auto a_tensor2 = tensor(task_input + 64ul * a.columns, dextents<int, 2>{int(a.columns), MTile2}, array<int, 2>{1, int(a.columns)});
+    constexpr auto desc0 = matmul2d_descriptor(
+        MTile0, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc1 = matmul2d_descriptor(
+        MTile1, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc2 = matmul2d_descriptor(
+        MTile2, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    static_assert(!desc0.relaxed_precision && !desc1.relaxed_precision && !desc2.relaxed_precision,
+        "BF16/FP16 inputs with exact FP32 accumulation");
+    matmul2d<desc0, execution_simdgroups<2>> op0;
+    matmul2d<desc1, execution_simdgroups<2>> op1;
+    matmul2d<desc2, execution_simdgroups<2>> op2;
+
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(
+        smem.b_stage64, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    threadgroup half4* dst0 = reinterpret_cast<threadgroup half4*>(smem.b_stage64 + uint(lane) * KS + uint(sg) * 32u);
+    threadgroup half4* dst1 = dst0 + 4u;
+
+    for (ushort sub_col = 0u; sub_col < 2u; ++sub_col) {
+        const uint sub_first_col = first_col + uint(sub_col) * 32u;
+        if (sub_first_col >= a.rows) break;
+        if (sub_col == 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint out_row = sub_first_col + uint(lane);
+        const bool live = out_row < a.rows;
+        auto a0_init = a_tensor0.template slice<KS, MTile0>(0, 0);
+        auto a1_init = a_tensor1.template slice<KS, MTile1>(0, 0);
+        auto a2_init = a_tensor2.template slice<KS, MTile2>(0, 0);
+        auto acc0 = op0.template get_destination_cooperative_tensor<decltype(a0_init), decltype(b0), float>();
+        auto acc1 = op1.template get_destination_cooperative_tensor<decltype(a1_init), decltype(b0), float>();
+        auto acc2 = op2.template get_destination_cooperative_tensor<decltype(a2_init), decltype(b0), float>();
+        #pragma unroll
+        for (ushort i = 0; i < acc0.get_capacity(); ++i) acc0[i] = 0.0f;
+        #pragma unroll
+        for (ushort i = 0; i < acc1.get_capacity(); ++i) acc1[i] = 0.0f;
+        #pragma unroll
+        for (ushort i = 0; i < acc2.get_capacity(); ++i) acc2[i] = 0.0f;
+
+        if (planar_encoding == 12u || planar_encoding == 13u) {
+            const uint row_idx = live ? out_row : 0u;
+            const uint nib_shift = uint(sg) * 4u;
+            const uint byte_shift = uint(sg) * 8u;
+            ulong blk = ulong(row_idx) * blocks_per_row;
+            float d = 0.0f, dmin = 0.0f;
+            uint4 sm_u4(0u), hlo(0u), hhi(0u);
+            half4x4 w0(0), w1(0);
+            if (live) {
+                const half2 dm = reinterpret_cast<device const half2*>(exp_base + a.dm_offset)[blk];
+                d = float(dm.x); dmin = float(dm.y);
+                sm_u4 = *reinterpret_cast<device const uint4*>(exp_base + a.sm_offset + blk * 16ul);
+                device const uint4* qs = reinterpret_cast<device const uint4*>(exp_base + a.qs_offset + blk * 128ul);
+                const uint4 qlo = qs[0], qhi = qs[1];
+                if (planar_encoding == 13u) {
+                    device const uint4* qh = reinterpret_cast<device const uint4*>(exp_base + a.qh_offset + blk * 32ul);
+                    hlo = qh[0]; hhi = qh[1];
+                }
+                const uint grp = uint(sg);
+                const float dl = d * float((sm_u4.x >> byte_shift) & 0xffu);
+                const float ml = dmin * float((sm_u4.z >> byte_shift) & 0xffu);
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) {
+                    uchar4 q0 = (as_type<uchar4>(qlo[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                    uchar4 q1 = (as_type<uchar4>(qhi[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                    if (planar_encoding == 13u) {
+                        q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                        q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                    }
+                    w0[w] = half4(float4(q0) * dl - ml);
+                    w1[w] = half4(float4(q1) * dl - ml);
+                }
+            } else {
+                #pragma unroll
+                for (ushort w = 0; w < 4; ++w) { dst0[w] = half4(0); dst1[w] = half4(0); }
+            }
+
+            for (uint step = 0u; step < steps64; ++step) {
+                if (live) {
+                    #pragma unroll
+                    for (ushort w = 0; w < 4; ++w) { dst0[w] = w0[w]; dst1[w] = w1[w]; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (live && (step + 1u < steps64)) {
+                    const uint next_step = step + 1u;
+                    const uint next_pair = next_step & 3u;
+                    if (next_pair == 0u) {
+                        blk = ulong(row_idx) * blocks_per_row + (next_step >> 2u);
+                        const half2 dm = reinterpret_cast<device const half2*>(exp_base + a.dm_offset)[blk];
+                        d = float(dm.x); dmin = float(dm.y);
+                        sm_u4 = *reinterpret_cast<device const uint4*>(exp_base + a.sm_offset + blk * 16ul);
+                        if (planar_encoding == 13u) {
+                            device const uint4* qh = reinterpret_cast<device const uint4*>(exp_base + a.qh_offset + blk * 32ul);
+                            hlo = qh[0]; hhi = qh[1];
+                        }
+                    }
+                    device const uint4* qs = reinterpret_cast<device const uint4*>(exp_base + a.qs_offset + blk * 128ul);
+                    const uint4 qlo = qs[next_pair * 2u], qhi = qs[next_pair * 2u + 1u];
+                    const uint p_shift = (next_pair & 1u) * 16u + byte_shift;
+                    const float dl = d * float((((next_pair < 2u) ? sm_u4.x : sm_u4.y) >> p_shift) & 0xffu);
+                    const float ml = dmin * float((((next_pair < 2u) ? sm_u4.z : sm_u4.w) >> p_shift) & 0xffu);
+                    const uint grp = next_pair * 2u + uint(sg);
+                    #pragma unroll
+                    for (ushort w = 0; w < 4; ++w) {
+                        uchar4 q0 = (as_type<uchar4>(qlo[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                        uchar4 q1 = (as_type<uchar4>(qhi[w]) >> uchar4(nib_shift)) & uchar4(15u);
+                        if (planar_encoding == 13u) {
+                            q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                            q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(grp)) & uchar4(1u)) << uchar4(4u);
+                        }
+                        w0[w] = half4(float4(q0) * dl - ml);
+                        w1[w] = half4(float4(q1) * dl - ml);
+                    }
+                }
+                auto a_slice0 = a_tensor0.template slice<KS, MTile0>(int(step * KS), 0);
+                auto a_slice1 = a_tensor1.template slice<KS, MTile1>(int(step * KS), 0);
+                auto a_slice2 = a_tensor2.template slice<KS, MTile2>(int(step * KS), 0);
+                op0.run(a_slice0, b0, acc0);
+                op1.run(a_slice1, b0, acc1);
+                op2.run(a_slice2, b0, acc2);
+                if (step + 1u < steps64) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        } else {
+            half4x4 w0, w1;
+            decode32_planar_v3(exp_base, live ? out_row : 0u, uint(sg), blocks_per_row,
+                a.qs_offset, a.qh_offset, a.sm_offset, a.dm_offset, live, w0, w1);
+            for (uint step = 0u; step < steps64; ++step) {
+                #pragma unroll
+                for (ushort i = 0; i < 4; ++i) { dst0[i] = w0[i]; dst1[i] = w1[i]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (step + 1u < steps64) {
+                    decode32_planar_v3(exp_base, live ? out_row : 0u, (step + 1u) * 2u + uint(sg), blocks_per_row,
+                        a.qs_offset, a.qh_offset, a.sm_offset, a.dm_offset, live, w0, w1);
+                }
+                auto a_slice0 = a_tensor0.template slice<KS, MTile0>(int(step * KS), 0);
+                auto a_slice1 = a_tensor1.template slice<KS, MTile1>(int(step * KS), 0);
+                auto a_slice2 = a_tensor2.template slice<KS, MTile2>(int(step * KS), 0);
+                op0.run(a_slice0, b0, acc0);
+                op1.run(a_slice1, b0, acc1);
+                op2.run(a_slice2, b0, acc2);
+                if (step + 1u < steps64) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+
+        write_moe_down_tile_coalesced_v3(smem, acc0, output, a, sub_first_col, 32u, my_rid0, sg, lane);
+        write_moe_down_tile_coalesced_v3(smem, acc1, output, a, sub_first_col, 32u, my_rid1, sg, lane);
+        write_moe_down_tile_coalesced_v3(smem, acc2, output, a, sub_first_col, n2, my_rid2, sg, lane);
+    }
+}
+#endif
 
 } // namespace planar_v3_detail
 
@@ -900,7 +1460,7 @@ kernel void nax_moe_gather_bf16_v3(device const uchar* src [[buffer(0)]],
         if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
-    if (group.y >= tasks[0]) return;
+    if (group.y >= tasks[0] || (a.reserved0 != 0u && group.x * 128u >= (a.columns >> 3u))) return;
     const uint expert = tasks[2u + 2u * group.y];
     const uint start = tasks[3u + 2u * group.y];
     if (expert >= a.experts || start >= a.tokens || counts[expert] > a.tokens || start >= counts[expert]) {
@@ -915,7 +1475,7 @@ kernel void nax_moe_gather_bf16_v3(device const uchar* src [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const ushort padded_n = (n <= 8u) ? 8u : ((n <= 16u) ? 16u : 32u);
+    const ushort padded_n = ((a.write_bf16_gathered & 2u) != 0u || n > 16u) ? 32u : ((n <= 8u) ? 8u : 16u);
     if (a.reserved0 != 0u) {
         const uint octs = a.columns >> 3u;
         device const bfloat* x_bf16 = reinterpret_cast<device const bfloat*>(src);
@@ -957,6 +1517,7 @@ kernel void nax_moe_gather_bf16_v3(device const uchar* src [[buffer(0)]],
     }
 }
 
+
 kernel void nax_grouped_moe_gate_up_swiglu_v3(device const uchar* pair_lo [[buffer(0)]],
                                               device const uchar* pair_hi [[buffer(1)]],
                                               device bfloat* gathered_x [[buffer(2)]],
@@ -972,7 +1533,7 @@ kernel void nax_grouped_moe_gate_up_swiglu_v3(device const uchar* pair_lo [[buff
                                               ushort sg [[simdgroup_index_in_threadgroup]],
                                               ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup planar_v3_detail::PlanarNaxGateUpSmemV3 smem;
-    static_assert(sizeof(smem) <= 8192, "nax_grouped_moe_gate_up_swiglu_v3 8 KiB 4-TG/core occupancy budget");
+    static_assert(sizeof(smem) <= 4096, "nax_grouped_moe_gate_up_swiglu_v3 4 KiB 8-TG/core occupancy budget");
 
     const uint block_cols = (planar_encoding == 12u || planar_encoding == 13u) ? 256u : 32u;
     if (!a.tokens || !a.selected || !a.experts || a.experts % 2u != 0u ||
@@ -993,7 +1554,7 @@ kernel void nax_grouped_moe_gate_up_swiglu_v3(device const uchar* pair_lo [[buff
     }
 
     const uint n = min(32u, counts[expert] - start);
-    const uint my_rid = (uint(lane) < n)
+    const uint my_rid0 = (uint(lane) < n)
         ? planar_v3_detail::route_index_v3(ids, map, expert, start + uint(lane), a.tokens, a.selected, error)
         : UINT_MAX;
 
@@ -1002,22 +1563,23 @@ kernel void nax_grouped_moe_gate_up_swiglu_v3(device const uchar* pair_lo [[buff
     const uint local_e = (expert < half_experts) ? expert : (expert - half_experts);
     device const uchar* gate_exp = half_base + ulong(2u * local_e) * a.planar_expert_bytes;
     device const uchar* up_exp = gate_exp + a.planar_expert_bytes;
-    device bfloat* task_input = gathered_x + (ulong(group.y) * 32ul) * a.columns;
+    const ulong task_row_base = ulong(group.y) * 32ul;
+    device bfloat* task_input = gathered_x + task_row_base * a.columns;
 
     if ((planar_encoding == 12u || planar_encoding == 13u) && n <= 2u) {
-        const uint rid0 = simd_broadcast(my_rid, 0u);
-        const uint rid1 = (n == 2u) ? simd_broadcast(my_rid, 1u) : UINT_MAX;
+        const uint rid0 = simd_broadcast(my_rid0, 0u);
+        const uint rid1 = (n == 2u) ? simd_broadcast(my_rid0, 1u) : UINT_MAX;
         planar_v3_detail::run_col_grouped_moe_gate_up_swiglu_v3(
-            gate_exp, up_exp, task_input, output_buf, a, group.y, first_col, n, rid0, rid1, tid);
+            gate_exp, up_exp, task_input, output_buf, a, task_row_base, first_col, n, rid0, rid1, tid);
     } else if (n <= 8u) {
         planar_v3_detail::run_nax_grouped_moe_gate_up_swiglu_v3<8>(
-            smem, gate_exp, up_exp, task_input, output_buf, a, group.y, first_col, n, my_rid, sg, lane);
+            smem, gate_exp, up_exp, task_input, output_buf, a, task_row_base, first_col, n, my_rid0, sg, lane);
     } else if (n <= 16u) {
         planar_v3_detail::run_nax_grouped_moe_gate_up_swiglu_v3<16>(
-            smem, gate_exp, up_exp, task_input, output_buf, a, group.y, first_col, n, my_rid, sg, lane);
+            smem, gate_exp, up_exp, task_input, output_buf, a, task_row_base, first_col, n, my_rid0, sg, lane);
     } else {
         planar_v3_detail::run_nax_grouped_moe_gate_up_swiglu_v3<32>(
-            smem, gate_exp, up_exp, task_input, output_buf, a, group.y, first_col, n, my_rid, sg, lane);
+            smem, gate_exp, up_exp, task_input, output_buf, a, task_row_base, first_col, n, my_rid0, sg, lane);
     }
 }
 
@@ -1034,8 +1596,8 @@ kernel void nax_grouped_moe_down_v3(device const uchar* down_weights [[buffer(0)
                                     ushort tid [[thread_index_in_threadgroup]],
                                     ushort sg [[simdgroup_index_in_threadgroup]],
                                     ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup planar_v3_detail::PlanarNaxSgSmemV3 smem[2];
-    static_assert(sizeof(smem) <= 8192, "nax_grouped_moe_down_v3 8 KiB 4-TG/core occupancy budget");
+    threadgroup planar_v3_detail::PlanarNaxDownSmemV3 smem;
+    static_assert(sizeof(smem) <= 4096, "nax_grouped_moe_down_v3 4 KiB 8-TG/core occupancy budget");
 
     const uint block_cols = (planar_encoding == 12u || planar_encoding == 13u) ? 256u : 32u;
     if ((planar_encoding != 7u && planar_encoding != 8u && planar_encoding != 12u && planar_encoding != 13u) ||
@@ -1049,43 +1611,143 @@ kernel void nax_grouped_moe_down_v3(device const uchar* down_weights [[buffer(0)
     const uint first_col = group.x * 64u;
     if (group.y >= tasks[0] || first_col >= a.rows) return;
 
-    const uint expert = tasks[2u + 2u * group.y];
+    const uint packed_e = tasks[2u + 2u * group.y];
+    const uint expert = packed_e & 0xffffu;
+    const uint base_t32 = packed_e >> 16u;
     const uint start = tasks[3u + 2u * group.y];
-    if (expert >= a.experts || start >= a.tokens || counts[expert] > a.tokens || start >= counts[expert]) {
+    if (expert >= a.experts || base_t32 >= a.maximum_tasks ||
+        start >= a.tokens || counts[expert] > a.tokens || start >= counts[expert]) {
         if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
 
-    const uint n = min(32u, counts[expert] - start);
-    const uint my_rid = (uint(lane) < n)
+    const uint max_tile_rows = a.reserved0 ? 96u : 64u;
+    const uint n = min(max_tile_rows, counts[expert] - start);
+    if (base_t32 + (n - 1u) / 32u >= a.maximum_tasks) {
+        if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint my_rid0 = (uint(lane) < n)
         ? planar_v3_detail::route_index_v3(ids, map, expert, start + uint(lane), a.tokens, a.selected, error)
         : UINT_MAX;
 
     device const uchar* exp_base = down_weights + ulong(expert) * a.planar_expert_bytes;
-    device bfloat* task_input = gathered_h + (ulong(group.y) * 32ul) * a.columns;
+    device bfloat* task_input = gathered_h + (ulong(base_t32) * 32ul) * a.columns;
 
     if ((planar_encoding == 12u || planar_encoding == 13u) && n <= 2u) {
-        const uint rid0 = simd_broadcast(my_rid, 0u);
-        const uint rid1 = (n == 2u) ? simd_broadcast(my_rid, 1u) : UINT_MAX;
+        const uint rid0 = simd_broadcast(my_rid0, 0u);
+        const uint rid1 = (n == 2u) ? simd_broadcast(my_rid0, 1u) : UINT_MAX;
         planar_v3_detail::run_col_grouped_moe_down_q4k_v3(
             exp_base, task_input, output, a, first_col, n, rid0, rid1, tid);
     } else if (planar_encoding == 7u && n <= 2u) {
-        const uint rid0 = simd_broadcast(my_rid, 0u);
-        const uint rid1 = (n == 2u) ? simd_broadcast(my_rid, 1u) : UINT_MAX;
+        const uint rid0 = simd_broadcast(my_rid0, 0u);
+        const uint rid1 = (n == 2u) ? simd_broadcast(my_rid0, 1u) : UINT_MAX;
         planar_v3_detail::run_col_grouped_moe_down_q51_v3(
             exp_base, task_input, output, a, first_col, n, rid0, rid1, tid);
-    } else {
+    } else if (n <= 32u) {
+#if TOKSPUR_PRIVATE_PLANAR_COLUMN32
+        if ((a.columns & 63u) == 0u) {
+            if (n <= 8u) {
+                planar_v3_detail::run_nax_grouped_moe_down_k64_v3<8>(
+                    smem, exp_base, task_input, output, a, first_col, n, my_rid0, sg, lane);
+            } else if (n <= 16u) {
+                planar_v3_detail::run_nax_grouped_moe_down_k64_v3<16>(
+                    smem, exp_base, task_input, output, a, first_col, n, my_rid0, sg, lane);
+            } else {
+                planar_v3_detail::run_nax_grouped_moe_down_k64_v3<32>(
+                    smem, exp_base, task_input, output, a, first_col, n, my_rid0, sg, lane);
+            }
+            return;
+        }
+#endif
         const uint sg_first_col = first_col + uint(sg) * 32u;
         if (sg_first_col < a.rows) {
             if (n <= 8u) {
-                planar_v3_detail::run_nax_grouped_moe_down_v3<8>(
-                    smem[sg], exp_base, task_input, output, a, sg_first_col, n, my_rid, lane);
+                planar_v3_detail::run_nax_grouped_moe_down_k32_v3<8>(
+                    smem.b_stage32[sg], exp_base, task_input, output, a, sg_first_col, n, my_rid0, lane);
             } else if (n <= 16u) {
-                planar_v3_detail::run_nax_grouped_moe_down_v3<16>(
-                    smem[sg], exp_base, task_input, output, a, sg_first_col, n, my_rid, lane);
+                planar_v3_detail::run_nax_grouped_moe_down_k32_v3<16>(
+                    smem.b_stage32[sg], exp_base, task_input, output, a, sg_first_col, n, my_rid0, lane);
             } else {
-                planar_v3_detail::run_nax_grouped_moe_down_v3<32>(
-                    smem[sg], exp_base, task_input, output, a, sg_first_col, n, my_rid, lane);
+                planar_v3_detail::run_nax_grouped_moe_down_k32_v3<32>(
+                    smem.b_stage32[sg], exp_base, task_input, output, a, sg_first_col, n, my_rid0, lane);
+            }
+        }
+    } else if (n <= 64u) {
+        const uint n1 = n - 32u;
+        const uint my_rid1 = (32u + uint(lane) < n)
+            ? planar_v3_detail::route_index_v3(ids, map, expert, start + 32u + uint(lane), a.tokens, a.selected, error)
+            : UINT_MAX;
+#if TOKSPUR_PRIVATE_PLANAR_COLUMN32
+        if ((a.columns & 63u) == 0u) {
+            if (n1 <= 8u) {
+                planar_v3_detail::run_nax_grouped_moe_down_m64_k64_v3<8>(
+                    smem, exp_base, task_input, output, a, first_col, n, my_rid0, my_rid1, sg, lane);
+            } else if (n1 <= 16u) {
+                planar_v3_detail::run_nax_grouped_moe_down_m64_k64_v3<16>(
+                    smem, exp_base, task_input, output, a, first_col, n, my_rid0, my_rid1, sg, lane);
+            } else {
+                planar_v3_detail::run_nax_grouped_moe_down_m64_k64_v3<32>(
+                    smem, exp_base, task_input, output, a, first_col, n, my_rid0, my_rid1, sg, lane);
+            }
+            return;
+        }
+#endif
+        const uint sg_first_col = first_col + uint(sg) * 32u;
+        if (sg_first_col < a.rows) {
+            planar_v3_detail::run_nax_grouped_moe_down_k32_v3<32>(
+                smem.b_stage32[sg], exp_base, task_input, output, a, sg_first_col, 32u, my_rid0, lane);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (n1 <= 8u) {
+                planar_v3_detail::run_nax_grouped_moe_down_k32_v3<8>(
+                    smem.b_stage32[sg], exp_base, task_input + 32ul * a.columns, output, a, sg_first_col, n1, my_rid1, lane);
+            } else if (n1 <= 16u) {
+                planar_v3_detail::run_nax_grouped_moe_down_k32_v3<16>(
+                    smem.b_stage32[sg], exp_base, task_input + 32ul * a.columns, output, a, sg_first_col, n1, my_rid1, lane);
+            } else {
+                planar_v3_detail::run_nax_grouped_moe_down_k32_v3<32>(
+                    smem.b_stage32[sg], exp_base, task_input + 32ul * a.columns, output, a, sg_first_col, n1, my_rid1, lane);
+            }
+        }
+    } else {
+        const uint n2 = n - 64u;
+        const uint my_rid1 = planar_v3_detail::route_index_v3(
+            ids, map, expert, start + 32u + uint(lane), a.tokens, a.selected, error);
+        const uint my_rid2 = (64u + uint(lane) < n)
+            ? planar_v3_detail::route_index_v3(ids, map, expert, start + 64u + uint(lane), a.tokens, a.selected, error)
+            : UINT_MAX;
+#if TOKSPUR_PRIVATE_PLANAR_COLUMN32
+        if ((a.columns & 63u) == 0u) {
+            if (n2 <= 8u) {
+                planar_v3_detail::run_nax_grouped_moe_down_m96_k64_v3<8>(
+                    smem, exp_base, task_input, output, a, first_col, n, my_rid0, my_rid1, my_rid2, sg, lane);
+            } else if (n2 <= 16u) {
+                planar_v3_detail::run_nax_grouped_moe_down_m96_k64_v3<16>(
+                    smem, exp_base, task_input, output, a, first_col, n, my_rid0, my_rid1, my_rid2, sg, lane);
+            } else {
+                planar_v3_detail::run_nax_grouped_moe_down_m96_k64_v3<32>(
+                    smem, exp_base, task_input, output, a, first_col, n, my_rid0, my_rid1, my_rid2, sg, lane);
+            }
+            return;
+        }
+#endif
+        const uint sg_first_col = first_col + uint(sg) * 32u;
+        if (sg_first_col < a.rows) {
+            planar_v3_detail::run_nax_grouped_moe_down_k32_v3<32>(
+                smem.b_stage32[sg], exp_base, task_input, output, a, sg_first_col, 32u, my_rid0, lane);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            planar_v3_detail::run_nax_grouped_moe_down_k32_v3<32>(
+                smem.b_stage32[sg], exp_base, task_input + 32ul * a.columns, output, a, sg_first_col, 32u, my_rid1, lane);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (n2 <= 8u) {
+                planar_v3_detail::run_nax_grouped_moe_down_k32_v3<8>(
+                    smem.b_stage32[sg], exp_base, task_input + 64ul * a.columns, output, a, sg_first_col, n2, my_rid2, lane);
+            } else if (n2 <= 16u) {
+                planar_v3_detail::run_nax_grouped_moe_down_k32_v3<16>(
+                    smem.b_stage32[sg], exp_base, task_input + 64ul * a.columns, output, a, sg_first_col, n2, my_rid2, lane);
+            } else {
+                planar_v3_detail::run_nax_grouped_moe_down_k32_v3<32>(
+                    smem.b_stage32[sg], exp_base, task_input + 64ul * a.columns, output, a, sg_first_col, n2, my_rid2, lane);
             }
         }
     }

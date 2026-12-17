@@ -64,7 +64,10 @@ kernel void qsa_index_scores(device const float* query [[buffer(0)]], device con
         if (!isfinite(dot)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
         result += max(dot, 0.0f);
     }
-    if (lane == 0) qsa_store(output, b, result, error);
+    if (lane == 0) {
+        if (s.w != 0u && (b < (s.w >> 16u) || b + (s.w & 0xffffu) >= s.z)) result += 65536.0f;
+        qsa_store(output, b, result, error);
+    }
 }
 
 bool qsa_before(float a, uint ai, float b, uint bi) { return a > b || (a == b && ai < bi); }

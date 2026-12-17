@@ -23,5 +23,6 @@ struct AttentionSequence {
 void encode_attention_prefill(MetalGraph&,const AttentionLayerWeights&,const PrefillLayerScratch&,const QsaPrefillScratch&,
     const MoeMmManyScratch&,const QsaCache&,GpuView accepted_sum,GpuView candidate_sum,GpuRowsF32 streams,GpuRowsF32 output,
     uint32_t base,AttentionLayerShape,QsaPolicy,RouterMode,bool normalize_selected,AttentionPrefillLayouts,GpuView work_sum={},
-    std::span<const AttentionSequence> sequences = {});
+    std::span<const AttentionSequence> sequences = {},
+    bool attn_prenormed = false, const NextLayerHcPrenorm* next_prenorm = nullptr);
 } // namespace tokspur

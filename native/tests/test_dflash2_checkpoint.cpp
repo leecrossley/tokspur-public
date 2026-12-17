@@ -86,6 +86,35 @@ void intermediate_prefill_checkpoint(uint32_t total_rows, uint32_t chunk_rows, b
         check(total_rows - skipped == 10240u, "32K prefill context projection count differs");
 }
 
+void resident_prefill_checkpoint() {
+    constexpr uint32_t window = 2048;
+    constexpr uint32_t freeze = 16384, predecessor = freeze - window;
+    // The question extends 156 tokens past the shared document. With only
+    // the final prompt in view, both earlier windows would lose live rows.
+    for (const uint32_t chunk : {512u, 2048u, 4096u}) {
+        for (const uint32_t tail : {1u, 156u, 512u, 2047u}) {
+            const uint32_t end = freeze + tail;
+            std::array<uint32_t, window> ring{};
+            for (uint32_t base = 0; base < end;) {
+                const auto frontier = std::min(base + chunk, base < predecessor ? predecessor : (base < freeze ? freeze : end));
+                const auto left = dflash2_rows_until_capture(end - frontier, frontier, predecessor, 0, freeze);
+                const auto plan = dflash2_context_commit_plan(frontier - base, left, window);
+                for (uint32_t row = base + plan.keep_from; row < frontier; ++row) ring[row % window] = row;
+                if (frontier == predecessor || frontier == freeze || frontier == end) {
+                    for (uint32_t row = frontier - window; row < frontier; ++row)
+                        check(ring[row % window] == row, "incomplete resident DFlash2 checkpoint");
+                }
+                base = frontier;
+            }
+        }
+    }
+    check(dflash2_rows_until_capture(123, 8000, 0, 0, 0) == 123, "unshared packet changed");
+    check(dflash2_rows_until_capture(2000, 8000, 0, 8401, 9900) == 401, "exact fork lost");
+    check(dflash2_rows_until_capture(2000, 8401, 0, 8401, 9900) == 0, "exact fork incomplete");
+    check(dflash2_rows_until_capture(2000, 8700, 0, 8401, 9900) == 1200, "stale fork retained");
+    check(dflash2_rows_until_capture(50, 8700, 0, 8401, 9900) == 50, "packet end lost");
+}
+
 void checkpoint_identity() {
     check(dflash2_checkpoint_identity_required(true), "SSD checkpoint skipped its full weight identity");
     check(dflash2_checkpoint_identity_required(false) == !bounded_work, "uncached identity policy differs");
@@ -273,6 +302,7 @@ int main() {
             intermediate_prefill_checkpoint(total, chunk, false);
             intermediate_prefill_checkpoint(total, chunk, true);
         }
+        resident_prefill_checkpoint();
         intermediate_prefill_checkpoint(32768, 2048, false, 8192);
         intermediate_prefill_checkpoint(32768, 2048, true, 8192);
         // F18 retain_window preserves ring history (returns 0 remaining_after) up to 131072, while retaining=false passes through remaining_after past max_prefix_tokens.

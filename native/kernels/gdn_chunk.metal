@@ -92,14 +92,190 @@ kernel void gdn_chunk_gates(device const float* alpha[[buffer(0)]],device const 
     if(id>=p.rows*p.heads)return;const uint t=id/p.heads,h=id%p.heads;const float a=checked_gdn(grow(alpha,t,p.gate_stride)[h],e),b=checked_gdn(grow(beta_logits,t,p.gate_stride)[h],e),r=checked_gdn(rate[h],e),d=checked_gdn(bias[h],e),sum=a+d;
     if(r>0||!isfinite(sum)){bad_gdn(e);return;}put_gdn(grow(logg,t,p.gate_stride),h,r*softplus_gdn(sum),e);put_gdn(grow(beta,t,p.gate_stride),h,sigmoid_gdn(b),e);
 }
+struct GdnFusedStage4 {
+    float4 k[4][32];
+    float4 q[4][32];
+};
+static_assert(sizeof(GdnFusedStage4) == 4096, "GdnFusedStage4 exact 4 KiB 8-TG/core occupancy budget");
+
+inline ushort round_clean_bf16_gdn(float v, thread uint& bad) {
+    const uint bits = as_type<uint>(v);
+    if ((bits & 0x7f800000u) == 0x7f800000u) { bad |= 1u; return 0u; }
+    const ushort rounded = ushort((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+    if ((rounded & 0x7f80u) == 0x7f80u) { bad |= 1u; return 0u; }
+    return rounded;
+}
+
 // Four value columns per SIMD group (sixteen per threadgroup) within each head. Token order is serial inside this fused kernel. There is no per-token state tape.
-static inline void gdn_chunk_fused_body(device const float* accepted,device const float* q,device const float* k,device const float* v,device const float* logg,device const float* beta,device float* next,device float* y,GdnChunkParams p,device atomic_uint* e,uint g,ushort sg,ushort lane){
+static inline void gdn_chunk_fused_body(device const float* accepted,device const float* q,device const float* k,device const float* v,device const float* logg,device const float* beta,device float* next,device float* y,GdnChunkParams p,device atomic_uint* e,uint g,ushort sg,ushort lane,threadgroup GdnFusedStage4& stg){
     constexpr uint C=4u;
     if(!p.value_width)return;
     const uint tiles_per_head=(p.value_width+C-1u)/C;
     const uint sg_tile=g*4u+uint(sg);
+    const bool invalid_mode=(p.mode>1||((p.mode!=0)&&(!p.key_heads||(p.heads%p.key_heads)!=0)));
+    if(p.value_width==128u && p.rows>=8u && !invalid_mode){
+        if(g*4u>=p.heads*32u)return;
+        const uint h=sg_tile>>5u;
+        const uint col0=(sg_tile&31u)*C;
+        const uint qk_h=p.mode?(h%p.key_heads):h;
+        const uint qk_off=qk_h*128u+uint(lane)*4u;
+        const uint v_base=h*128u+col0;
+        const uint key_lane=uint(lane)&7u;
+        const uint val_lane=uint(lane)>>3u;
+        const uint k4_idx=key_lane*4u;
+        const uint my_col=col0+val_lane;
+
+        uint bad=0u;
+        float4 state4[4];
+        #pragma unroll
+        for(uint j=0;j<4;++j){
+            const ulong r0=ulong(h)*128ul+ulong(key_lane)*16ul+ulong(j)*4ul;
+            const float4 sv(
+                accepted[(r0+0ul)*128ul+my_col],
+                accepted[(r0+1ul)*128ul+my_col],
+                accepted[(r0+2ul)*128ul+my_col],
+                accepted[(r0+3ul)*128ul+my_col]);
+            bad|=nonfin_gdn(sv.x)|nonfin_gdn(sv.y)|nonfin_gdn(sv.z)|nonfin_gdn(sv.w);
+            state4[j]=sv;
+        }
+
+        const uint vec_rows=p.rows&~3u;
+        for(uint t0=0u;t0<vec_rows;t0+=4u){
+            const uint ts=t0+uint(sg);
+            float4 my_vc4(0.0f);
+            float2 my_ab(0.0f);
+            uint my_gbad=0u;
+            if(lane<4u){
+                const uint tl=t0+uint(lane);
+                my_vc4=float4(*reinterpret_cast<device const packed_float4*>(grow(v,tl,p.auxiliary_stride)+v_base));
+                const float exp_l=grow(logg,tl,p.gate_stride)[h];
+                const float b_l=grow(beta,tl,p.gate_stride)[h];
+                my_gbad=(nonfin_gdn(exp_l)||nonfin_gdn(b_l)||exp_l>0.0f||b_l<0.0f||b_l>1.0f)?1u:0u;
+                my_ab=my_gbad?float2(0.0f):float2(exp(exp_l),b_l);
+            }
+            const float4 k_load=float4(*reinterpret_cast<device const packed_float4*>(grow(k,ts,p.input_stride)+qk_off));
+            const float4 q_load=float4(*reinterpret_cast<device const packed_float4*>(grow(q,ts,p.input_stride)+qk_off));
+            bad|=nonfin_gdn(k_load.x)|nonfin_gdn(k_load.y)|nonfin_gdn(k_load.z)|nonfin_gdn(k_load.w)|
+                 nonfin_gdn(q_load.x)|nonfin_gdn(q_load.y)|nonfin_gdn(q_load.z)|nonfin_gdn(q_load.w);
+            stg.k[sg][lane]=k_load;
+            stg.q[sg][lane]=q_load;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(disable)
+            for(ushort s=0u;s<4u;++s){
+                if(simd_broadcast(my_gbad,s)){
+                    if(!lane)bad_gdn(e);
+                    return;
+                }
+                const float2 ab=simd_broadcast(my_ab,s);
+                const float a=ab.x,b=ab.y;
+                const float4 vc4=simd_broadcast(my_vc4,s);
+                bad|=nonfin_gdn(vc4.x)|nonfin_gdn(vc4.y)|nonfin_gdn(vc4.z)|nonfin_gdn(vc4.w);
+                const float vc=(val_lane<2u)?(val_lane==0u?vc4.x:vc4.y):(val_lane==2u?vc4.z:vc4.w);
+
+                const float4 kv0=stg.k[s][k4_idx+0u];
+                const float4 kv1=stg.k[s][k4_idx+1u];
+                const float4 kv2=stg.k[s][k4_idx+2u];
+                const float4 kv3=stg.k[s][k4_idx+3u];
+
+                state4[0]*=a;
+                state4[1]*=a;
+                state4[2]*=a;
+                state4[3]*=a;
+                float pred=(dot(state4[0],kv0)+dot(state4[1],kv1))+(dot(state4[2],kv2)+dot(state4[3],kv3));
+                pred+=simd_shuffle_xor(pred,1u);
+                pred+=simd_shuffle_xor(pred,2u);
+                pred+=simd_shuffle_xor(pred,4u);
+
+                const float delta=(vc-pred)*b;
+                state4[0]+=kv0*delta;
+                state4[1]+=kv1*delta;
+                state4[2]+=kv2*delta;
+                state4[3]+=kv3*delta;
+
+                const float4 qv0=stg.q[s][k4_idx+0u];
+                const float4 qv1=stg.q[s][k4_idx+1u];
+                const float4 qv2=stg.q[s][k4_idx+2u];
+                const float4 qv3=stg.q[s][k4_idx+3u];
+                float out=(dot(state4[0],qv0)+dot(state4[1],qv1))+(dot(state4[2],qv2)+dot(state4[3],qv3));
+                out+=simd_shuffle_xor(out,1u);
+                out+=simd_shuffle_xor(out,2u);
+                out+=simd_shuffle_xor(out,4u);
+
+                const float oy=simd_shuffle(out,8u);
+                const float oz=simd_shuffle(out,16u);
+                const float ow=simd_shuffle(out,24u);
+                if(!lane){
+                    const float4 out4(out,oy,oz,ow);
+                    bad|=nonfin_gdn(out4.x)|nonfin_gdn(out4.y)|nonfin_gdn(out4.z)|nonfin_gdn(out4.w);
+                    *reinterpret_cast<device packed_float4*>(grow(y,t0+s,p.output_stride)+v_base)=packed_float4(out4);
+                }
+            }
+            if(t0+4u<vec_rows){
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for(uint t=vec_rows;t<p.rows;++t){
+            const float exp_cur=grow(logg,t,p.gate_stride)[h],b=grow(beta,t,p.gate_stride)[h];
+            if(nonfin_gdn(exp_cur)||nonfin_gdn(b)||exp_cur>0.0f||b<0.0f||b>1.0f){bad_gdn(e);return;}
+            const float a=exp(exp_cur);
+            const float4 vc4=float4(*reinterpret_cast<device const packed_float4*>(grow(v,t,p.auxiliary_stride)+v_base));
+            bad|=nonfin_gdn(vc4.x)|nonfin_gdn(vc4.y)|nonfin_gdn(vc4.z)|nonfin_gdn(vc4.w);
+            const float vc=(val_lane<2u)?(val_lane==0u?vc4.x:vc4.y):(val_lane==2u?vc4.z:vc4.w);
+            device const float* k_row=grow(k,t,p.input_stride)+qk_h*128u+k4_idx*4u;
+            device const float* q_row=grow(q,t,p.input_stride)+qk_h*128u+k4_idx*4u;
+            const float4 kv0=float4(*reinterpret_cast<device const packed_float4*>(k_row+0u));
+            const float4 kv1=float4(*reinterpret_cast<device const packed_float4*>(k_row+4u));
+            const float4 kv2=float4(*reinterpret_cast<device const packed_float4*>(k_row+8u));
+            const float4 kv3=float4(*reinterpret_cast<device const packed_float4*>(k_row+12u));
+            const float4 qv0=float4(*reinterpret_cast<device const packed_float4*>(q_row+0u));
+            const float4 qv1=float4(*reinterpret_cast<device const packed_float4*>(q_row+4u));
+            const float4 qv2=float4(*reinterpret_cast<device const packed_float4*>(q_row+8u));
+            const float4 qv3=float4(*reinterpret_cast<device const packed_float4*>(q_row+12u));
+            bad|=nonfin_gdn(kv0.x)|nonfin_gdn(kv0.y)|nonfin_gdn(kv0.z)|nonfin_gdn(kv0.w)|
+                 nonfin_gdn(kv1.x)|nonfin_gdn(kv1.y)|nonfin_gdn(kv1.z)|nonfin_gdn(kv1.w)|
+                 nonfin_gdn(kv2.x)|nonfin_gdn(kv2.y)|nonfin_gdn(kv2.z)|nonfin_gdn(kv2.w)|
+                 nonfin_gdn(kv3.x)|nonfin_gdn(kv3.y)|nonfin_gdn(kv3.z)|nonfin_gdn(kv3.w)|
+                 nonfin_gdn(qv0.x)|nonfin_gdn(qv0.y)|nonfin_gdn(qv0.z)|nonfin_gdn(qv0.w)|
+                 nonfin_gdn(qv1.x)|nonfin_gdn(qv1.y)|nonfin_gdn(qv1.z)|nonfin_gdn(qv1.w)|
+                 nonfin_gdn(qv2.x)|nonfin_gdn(qv2.y)|nonfin_gdn(qv2.z)|nonfin_gdn(qv2.w)|
+                 nonfin_gdn(qv3.x)|nonfin_gdn(qv3.y)|nonfin_gdn(qv3.z)|nonfin_gdn(qv3.w);
+            state4[0]*=a;state4[1]*=a;state4[2]*=a;state4[3]*=a;
+            float pred=(dot(state4[0],kv0)+dot(state4[1],kv1))+(dot(state4[2],kv2)+dot(state4[3],kv3));
+            pred+=simd_shuffle_xor(pred,1u);pred+=simd_shuffle_xor(pred,2u);pred+=simd_shuffle_xor(pred,4u);
+            const float delta=(vc-pred)*b;
+            state4[0]+=kv0*delta;state4[1]+=kv1*delta;state4[2]+=kv2*delta;state4[3]+=kv3*delta;
+            bad|=nonfin_gdn(state4[0].x)|nonfin_gdn(state4[0].y)|nonfin_gdn(state4[0].z)|nonfin_gdn(state4[0].w)|
+                 nonfin_gdn(state4[1].x)|nonfin_gdn(state4[1].y)|nonfin_gdn(state4[1].z)|nonfin_gdn(state4[1].w)|
+                 nonfin_gdn(state4[2].x)|nonfin_gdn(state4[2].y)|nonfin_gdn(state4[2].z)|nonfin_gdn(state4[2].w)|
+                 nonfin_gdn(state4[3].x)|nonfin_gdn(state4[3].y)|nonfin_gdn(state4[3].z)|nonfin_gdn(state4[3].w);
+            float out=(dot(state4[0],qv0)+dot(state4[1],qv1))+(dot(state4[2],qv2)+dot(state4[3],qv3));
+            out+=simd_shuffle_xor(out,1u);out+=simd_shuffle_xor(out,2u);out+=simd_shuffle_xor(out,4u);
+            const float oy=simd_shuffle(out,8u),oz=simd_shuffle(out,16u),ow=simd_shuffle(out,24u);
+            if(!lane){
+                const float4 out4(out,oy,oz,ow);
+                bad|=nonfin_gdn(out4.x)|nonfin_gdn(out4.y)|nonfin_gdn(out4.z)|nonfin_gdn(out4.w);
+                *reinterpret_cast<device packed_float4*>(grow(y,t,p.output_stride)+v_base)=packed_float4(out4);
+            }
+        }
+        #pragma unroll
+        for(uint j=0;j<4;++j){
+            const ulong r0=ulong(h)*128ul+ulong(key_lane)*16ul+ulong(j)*4ul;
+            const float4 sv=state4[j];
+            bad|=nonfin_gdn(sv.x)|nonfin_gdn(sv.y)|nonfin_gdn(sv.z)|nonfin_gdn(sv.w);
+            next[(r0+0ul)*128ul+my_col]=sv.x;
+            next[(r0+1ul)*128ul+my_col]=sv.y;
+            next[(r0+2ul)*128ul+my_col]=sv.z;
+            next[(r0+3ul)*128ul+my_col]=sv.w;
+        }
+        if(simd_or(bad)){
+            if(!lane)bad_gdn(e);
+        }
+        return;
+    }
+
     if(sg_tile>=p.heads*tiles_per_head)return;
-    if(p.mode>1||((p.mode!=0)&&(!p.key_heads||(p.heads%p.key_heads)!=0))){bad_gdn(e);return;}
+    if(invalid_mode){bad_gdn(e);return;}
 
     const uint h=sg_tile/tiles_per_head;
     const uint col0=(sg_tile%tiles_per_head)*C;
@@ -238,8 +414,187 @@ static inline void gdn_chunk_fused_body(device const float* accepted,device cons
         if(!lane)bad_gdn(e);
     }
 }
+kernel void gdn_chunk_fused_c8(device const float* accepted[[buffer(0)]],device const float* q[[buffer(1)]],device const float* k[[buffer(2)]],device const float* v[[buffer(3)]],device const float* logg[[buffer(4)]],device const float* beta[[buffer(5)]],device float* next[[buffer(6)]],device float* y[[buffer(8)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    threadgroup GdnFusedStage4 stg;
+    if(p.value_width!=128u || p.rows<8u){
+        gdn_chunk_fused_body(accepted,q,k,v,logg,beta,next,y,p,e,g,sg,lane,stg);
+        return;
+    }
+    const uint sg_tile=g*4u+uint(sg);
+    if(sg_tile>=p.heads*16u)return;
+    const uint h=sg_tile>>4u;
+    const uint col0=(sg_tile&15u)*8u;
+    const uint qk_h=p.mode?(h%p.key_heads):h;
+    const uint qk_off=qk_h*128u+uint(lane)*4u;
+    const uint v_base=h*128u+col0;
+    const uint key_lane=uint(lane)&3u;
+    const uint val_lane=uint(lane)>>2u;
+    const uint k4_idx=key_lane*8u;
+    const uint my_col=col0+val_lane;
+
+    uint bad=0u;
+    float4 state4[8];
+    #pragma unroll
+    for(uint j=0;j<8;++j){
+        const ulong r0=ulong(h)*128ul+ulong(key_lane)*32ul+ulong(j)*4ul;
+        const float4 sv(
+            accepted[(r0+0ul)*128ul+my_col],
+            accepted[(r0+1ul)*128ul+my_col],
+            accepted[(r0+2ul)*128ul+my_col],
+            accepted[(r0+3ul)*128ul+my_col]);
+        bad|=nonfin_gdn(sv.x)|nonfin_gdn(sv.y)|nonfin_gdn(sv.z)|nonfin_gdn(sv.w);
+        state4[j]=sv;
+    }
+
+    const uint vec_rows=p.rows&~3u;
+    for(uint t0=0u;t0<vec_rows;t0+=4u){
+        float2 my_ab(0.0f);
+        uint my_gbad=0u;
+        if(lane<4u){
+            const uint tl=t0+uint(lane);
+            const float exp_l=grow(logg,tl,p.gate_stride)[h];
+            const float b_l=grow(beta,tl,p.gate_stride)[h];
+            my_gbad=(nonfin_gdn(exp_l)||nonfin_gdn(b_l)||exp_l>0.0f||b_l<0.0f||b_l>1.0f)?1u:0u;
+            my_ab=my_gbad?float2(0.0f):float2(exp(exp_l),b_l);
+        }
+        if(simd_or(my_gbad)){
+            if(!lane)bad_gdn(e);
+            return;
+        }
+        const uint ts=t0+uint(sg);
+        const float my_vc=grow(v,t0+key_lane,p.auxiliary_stride)[v_base+val_lane];
+        bad|=nonfin_gdn(my_vc);
+        const float4 k_load=float4(*reinterpret_cast<device const packed_float4*>(grow(k,ts,p.input_stride)+qk_off));
+        const float4 q_load=float4(*reinterpret_cast<device const packed_float4*>(grow(q,ts,p.input_stride)+qk_off));
+        bad|=nonfin_gdn(k_load.x)|nonfin_gdn(k_load.y)|nonfin_gdn(k_load.z)|nonfin_gdn(k_load.w)|
+             nonfin_gdn(q_load.x)|nonfin_gdn(q_load.y)|nonfin_gdn(q_load.z)|nonfin_gdn(q_load.w);
+        stg.k[sg][lane]=k_load;
+        stg.q[sg][lane]=q_load;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(disable)
+        for(ushort s=0u;s<4u;++s){
+            const float2 ab=simd_broadcast(my_ab,s);
+            const float a=ab.x,b=ab.y;
+            const float vc=simd_shuffle(my_vc,ushort((val_lane<<2u)|uint(s)));
+
+            float pred=0.0f;
+            {
+                const float4 kv0=stg.k[s][k4_idx+0u];
+                const float4 kv1=stg.k[s][k4_idx+1u];
+                const float4 kv2=stg.k[s][k4_idx+2u];
+                const float4 kv3=stg.k[s][k4_idx+3u];
+                state4[0]*=a;state4[1]*=a;state4[2]*=a;state4[3]*=a;
+                pred=(dot(state4[0],kv0)+dot(state4[1],kv1))+(dot(state4[2],kv2)+dot(state4[3],kv3));
+            }
+            {
+                const float4 kv4=stg.k[s][k4_idx+4u];
+                const float4 kv5=stg.k[s][k4_idx+5u];
+                const float4 kv6=stg.k[s][k4_idx+6u];
+                const float4 kv7=stg.k[s][k4_idx+7u];
+                state4[4]*=a;state4[5]*=a;state4[6]*=a;state4[7]*=a;
+                pred+=(dot(state4[4],kv4)+dot(state4[5],kv5))+(dot(state4[6],kv6)+dot(state4[7],kv7));
+            }
+            pred+=simd_shuffle_xor(pred,1u);
+            pred+=simd_shuffle_xor(pred,2u);
+
+            const float delta=(vc-pred)*b;
+            float out=0.0f;
+            {
+                const float4 kv0=stg.k[s][k4_idx+0u];
+                const float4 kv1=stg.k[s][k4_idx+1u];
+                const float4 kv2=stg.k[s][k4_idx+2u];
+                const float4 kv3=stg.k[s][k4_idx+3u];
+                state4[0]+=kv0*delta;state4[1]+=kv1*delta;state4[2]+=kv2*delta;state4[3]+=kv3*delta;
+                const float4 qv0=stg.q[s][k4_idx+0u];
+                const float4 qv1=stg.q[s][k4_idx+1u];
+                const float4 qv2=stg.q[s][k4_idx+2u];
+                const float4 qv3=stg.q[s][k4_idx+3u];
+                out=(dot(state4[0],qv0)+dot(state4[1],qv1))+(dot(state4[2],qv2)+dot(state4[3],qv3));
+            }
+            {
+                const float4 kv4=stg.k[s][k4_idx+4u];
+                const float4 kv5=stg.k[s][k4_idx+5u];
+                const float4 kv6=stg.k[s][k4_idx+6u];
+                const float4 kv7=stg.k[s][k4_idx+7u];
+                state4[4]+=kv4*delta;state4[5]+=kv5*delta;state4[6]+=kv6*delta;state4[7]+=kv7*delta;
+                const float4 qv4=stg.q[s][k4_idx+4u];
+                const float4 qv5=stg.q[s][k4_idx+5u];
+                const float4 qv6=stg.q[s][k4_idx+6u];
+                const float4 qv7=stg.q[s][k4_idx+7u];
+                out+=(dot(state4[4],qv4)+dot(state4[5],qv5))+(dot(state4[6],qv6)+dot(state4[7],qv7));
+            }
+            out+=simd_shuffle_xor(out,1u);
+            out+=simd_shuffle_xor(out,2u);
+
+            if(key_lane==0u){
+                bad|=nonfin_gdn(out);
+                grow(y,t0+s,p.output_stride)[v_base+val_lane]=out;
+            }
+        }
+        if(t0+4u<vec_rows){
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for(uint t=vec_rows;t<p.rows;++t){
+        const float exp_cur=grow(logg,t,p.gate_stride)[h],b=grow(beta,t,p.gate_stride)[h];
+        if(nonfin_gdn(exp_cur)||nonfin_gdn(b)||exp_cur>0.0f||b<0.0f||b>1.0f){bad_gdn(e);return;}
+        const float a=exp(exp_cur);
+        const float4 vc_lo=float4(*reinterpret_cast<device const packed_float4*>(grow(v,t,p.auxiliary_stride)+v_base));
+        const float4 vc_hi=float4(*reinterpret_cast<device const packed_float4*>(grow(v,t,p.auxiliary_stride)+v_base+4u));
+        bad|=nonfin_gdn(vc_lo.x)|nonfin_gdn(vc_lo.y)|nonfin_gdn(vc_lo.z)|nonfin_gdn(vc_lo.w)|
+             nonfin_gdn(vc_hi.x)|nonfin_gdn(vc_hi.y)|nonfin_gdn(vc_hi.z)|nonfin_gdn(vc_hi.w);
+        const float4 my_vh=(val_lane<4u)?vc_lo:vc_hi;
+        const uint sub_v=val_lane&3u;
+        const float vc=(sub_v<2u)?(sub_v==0u?my_vh.x:my_vh.y):(sub_v==2u?my_vh.z:my_vh.w);
+        device const float* k_row=grow(k,t,p.input_stride)+qk_h*128u+k4_idx*4u;
+        device const float* q_row=grow(q,t,p.input_stride)+qk_h*128u+k4_idx*4u;
+        float pred=0.0f;
+        #pragma unroll
+        for(uint j=0;j<8;++j){
+            const float4 kvj=float4(*reinterpret_cast<device const packed_float4*>(k_row+j*4u));
+            bad|=nonfin_gdn(kvj.x)|nonfin_gdn(kvj.y)|nonfin_gdn(kvj.z)|nonfin_gdn(kvj.w);
+            state4[j]*=a;
+            pred+=dot(state4[j],kvj);
+        }
+        pred+=simd_shuffle_xor(pred,1u);
+        pred+=simd_shuffle_xor(pred,2u);
+        const float delta=(vc-pred)*b;
+        float out=0.0f;
+        #pragma unroll
+        for(uint j=0;j<8;++j){
+            const float4 kvj=float4(*reinterpret_cast<device const packed_float4*>(k_row+j*4u));
+            const float4 qvj=float4(*reinterpret_cast<device const packed_float4*>(q_row+j*4u));
+            bad|=nonfin_gdn(qvj.x)|nonfin_gdn(qvj.y)|nonfin_gdn(qvj.z)|nonfin_gdn(qvj.w);
+            state4[j]+=kvj*delta;
+            bad|=nonfin_gdn(state4[j].x)|nonfin_gdn(state4[j].y)|nonfin_gdn(state4[j].z)|nonfin_gdn(state4[j].w);
+            out+=dot(state4[j],qvj);
+        }
+        out+=simd_shuffle_xor(out,1u);
+        out+=simd_shuffle_xor(out,2u);
+        if(key_lane==0u){
+            bad|=nonfin_gdn(out);
+            grow(y,t,p.output_stride)[v_base+val_lane]=out;
+        }
+    }
+    #pragma unroll
+    for(uint j=0;j<8;++j){
+        const ulong r0=ulong(h)*128ul+ulong(key_lane)*32ul+ulong(j)*4ul;
+        const float4 sv=state4[j];
+        bad|=nonfin_gdn(sv.x)|nonfin_gdn(sv.y)|nonfin_gdn(sv.z)|nonfin_gdn(sv.w);
+        next[(r0+0ul)*128ul+my_col]=sv.x;
+        next[(r0+1ul)*128ul+my_col]=sv.y;
+        next[(r0+2ul)*128ul+my_col]=sv.z;
+        next[(r0+3ul)*128ul+my_col]=sv.w;
+    }
+    if(simd_or(bad)){
+        if(!lane)bad_gdn(e);
+    }
+}
+
 kernel void gdn_chunk_fused(device const float* accepted[[buffer(0)]],device const float* q[[buffer(1)]],device const float* k[[buffer(2)]],device const float* v[[buffer(3)]],device const float* logg[[buffer(4)]],device const float* beta[[buffer(5)]],device float* next[[buffer(6)]],device float* y[[buffer(8)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
-    gdn_chunk_fused_body(accepted,q,k,v,logg,beta,next,y,p,e,g,sg,lane);
+    threadgroup GdnFusedStage4 stg;
+    gdn_chunk_fused_body(accepted,q,k,v,logg,beta,next,y,p,e,g,sg,lane,stg);
 }
 
 kernel void gdn_chunk_fused_agents(
@@ -263,6 +618,7 @@ kernel void gdn_chunk_fused_agents(
     uint2 group [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     // A grid row owns one history. The shared projections stay in request order.
+    threadgroup GdnFusedStage4 stg;
     device const float* inputs[] = {in0,in1,in2,in3,in4,in5,in6,in7};
     device float* outputs[] = {out0,out1,out2,out3,out4,out5,out6,out7};
     const uint2 span = spans[group.y];
@@ -276,7 +632,7 @@ kernel void gdn_chunk_fused_agents(
         grow(logg, span.x, p.gate_stride),
         grow(beta, span.x, p.gate_stride),
         outputs[group.y],
-        grow(y, span.x, p.output_stride), part, e, group.x, sg, lane);
+        grow(y, span.x, p.output_stride), part, e, group.x, sg, lane, stg);
 }
 
 inline float gdn_conv4_silu_channel(device const float* history,device const float* x,device const float* w,device float* next,uint rows,uint raw_cols,ulong in_stride,uint t,uint c,device atomic_uint* e){
@@ -457,6 +813,128 @@ kernel void gdn_chunk_conv_silu_prepare(device const float* history[[buffer(0)]]
     gdn_chunk_conv_silu_prepare_body(history,x,w,next,q,k,v,p,e,g,sg,lane);
 }
 
+inline void gdn_conv4_silu_r4(device const float* history,device const float* x,device const float* w,device float* next,uint rows,uint raw_cols,ulong in_stride,uint t0,uint c,thread float (&out)[4],thread uint& bad){
+    float a[7];
+    if(!t0){
+        #pragma unroll
+        for(uint m=0u;m<3u;++m){
+            const float am=history[ulong(m)*raw_cols+c];
+            bad|=nonfin_gdn(am);
+            a[m]=am;
+        }
+        #pragma unroll
+        for(uint m=3u;m<7u;++m){
+            const float am=grow(x,m-3u,in_stride)[c];
+            bad|=nonfin_gdn(am);
+            a[m]=am;
+        }
+        #pragma unroll
+        for(uint j=0u;j<3u;++j){
+            const float nj=grow(x,(rows-3u)+j,in_stride)[c];
+            bad|=nonfin_gdn(nj);
+            next[ulong(j)*raw_cols+c]=nj;
+        }
+    }else{
+        const uint x0=t0-3u;
+        #pragma unroll
+        for(uint m=0u;m<7u;++m){
+            const float am=grow(x,x0+m,in_stride)[c];
+            bad|=nonfin_gdn(am);
+            a[m]=am;
+        }
+    }
+    const float4 wv=float4(*reinterpret_cast<device const packed_float4*>(w+4ul*c));
+    bad|=nonfin_gdn(wv.x)|nonfin_gdn(wv.y)|nonfin_gdn(wv.z)|nonfin_gdn(wv.w);
+    #pragma unroll
+    for(uint r=0u;r<4u;++r){
+        float res=a[r+3u]*wv.w;
+        res+=a[r+0u]*wv.x;
+        res+=a[r+1u]*wv.y;
+        res+=a[r+2u]*wv.z;
+        if(nonfin_gdn(res)){
+            bad|=1u;
+            out[r]=res;
+        }else{
+            const float s=res*sigmoid_gdn(res);
+            bad|=nonfin_gdn(s);
+            out[r]=s;
+        }
+    }
+}
+
+kernel void gdn_chunk_conv_silu_prepare_r4(device const float* history[[buffer(0)]],device const float* x[[buffer(1)]],device const float* w[[buffer(2)]],device float* next[[buffer(3)]],device float* q[[buffer(4)]],device float* k[[buffer(5)]],device float* v[[buffer(6)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    const uint row_blocks=p.rows>>2u;
+    const uint id=g*4u+uint(sg);
+    if(id>=row_blocks*p.key_heads)return;
+    if(!p.key_heads||(p.heads%p.key_heads)!=0u||p.mode!=1u||(p.rows&3u)!=0u||p.rows<4u){bad_gdn(e);return;}
+    const uint t0=(id/p.key_heads)*4u,kh=id%p.key_heads,ratio=p.heads/p.key_heads,block=p.key_heads*128u,base=kh*128u;
+    const uint raw_cols=2u*block+p.heads*p.value_width;
+    uint bad=0u;
+    float cv[4][4];
+    float s4[4]={0.0f,0.0f,0.0f,0.0f};
+    #pragma unroll
+    for(uint i=0u;i<4u;++i){
+        const uint j=uint(lane)+i*32u;
+        gdn_conv4_silu_r4(history,x,w,next,p.rows,raw_cols,p.input_stride,t0,base+j,cv[i],bad);
+        #pragma unroll
+        for(uint r=0u;r<4u;++r)s4[r]+=cv[i][r]*cv[i][r];
+    }
+    #pragma unroll
+    for(uint r=0u;r<4u;++r){
+        const float qs=simd_sum(s4[r]);
+        const float qd=p.l2_mode?max(qs,p.l2_epsilon):qs+p.l2_epsilon;
+        if(nonfin_gdn(qs)||nonfin_gdn(qd)){bad|=1u;}else{
+            const float qi=rsqrt(qd);
+            device float* q_row=grow(q,t0+r,p.output_stride)+base;
+            #pragma unroll
+            for(uint i=0u;i<4u;++i){
+                const uint j=uint(lane)+i*32u;
+                const float qo=(cv[i][r]*qi)*p.query_scale;
+                bad|=nonfin_gdn(qo);
+                q_row[j]=qo;
+            }
+        }
+    }
+    s4[0]=0.0f;s4[1]=0.0f;s4[2]=0.0f;s4[3]=0.0f;
+    #pragma unroll
+    for(uint i=0u;i<4u;++i){
+        const uint j=uint(lane)+i*32u;
+        gdn_conv4_silu_r4(history,x,w,next,p.rows,raw_cols,p.input_stride,t0,block+base+j,cv[i],bad);
+        #pragma unroll
+        for(uint r=0u;r<4u;++r)s4[r]+=cv[i][r]*cv[i][r];
+    }
+    #pragma unroll
+    for(uint r=0u;r<4u;++r){
+        const float ks=simd_sum(s4[r]);
+        const float kd=p.l2_mode?max(ks,p.l2_epsilon):ks+p.l2_epsilon;
+        if(nonfin_gdn(ks)||nonfin_gdn(kd)){bad|=1u;}else{
+            const float ki=rsqrt(kd);
+            device float* k_row=grow(k,t0+r,p.output_stride)+base;
+            #pragma unroll
+            for(uint i=0u;i<4u;++i){
+                const uint j=uint(lane)+i*32u;
+                const float ko=cv[i][r]*ki;
+                bad|=nonfin_gdn(ko);
+                k_row[j]=ko;
+            }
+        }
+    }
+    for(uint hr=0u;hr<ratio;++hr){
+        const uint h=hr*p.key_heads+kh;
+        const uint v_off=h*p.value_width;
+        for(uint j=uint(lane);j<p.value_width;j+=32u){
+            float vv[4];
+            gdn_conv4_silu_r4(history,x,w,next,p.rows,raw_cols,p.input_stride,t0,2u*block+v_off+j,vv,bad);
+            #pragma unroll
+            for(uint r=0u;r<4u;++r){
+                bad|=nonfin_gdn(vv[r]);
+                grow(v,t0+r,p.auxiliary_stride)[v_off+j]=vv[r];
+            }
+        }
+    }
+    if(simd_or(bad)&&!lane)bad_gdn(e);
+}
+
 kernel void gdn_chunk_conv_silu_prepare_agents(
     device const float* x [[buffer(0)]],
     device const float* w [[buffer(1)]],
@@ -621,6 +1099,7 @@ kernel void gdn_chunk_rms_rows_fast(device const float* x[[buffer(0)]],device co
     device const float* xr=grow(x,t,p.input_stride)+base,*gr=gains+(p.mode?base:0);
     device float* yr=grow(y,t,p.output_stride)+base;
     if(p.value_width==2560u){
+        threadgroup float stage[60][32];
         float rv[20];
         uint bad=0u;
         #pragma unroll
@@ -628,26 +1107,33 @@ kernel void gdn_chunk_rms_rows_fast(device const float* x[[buffer(0)]],device co
             const float v=xr[k*128u+uint(tid)];
             bad|=nonfin_gdn(v);
             rv[k]=v;
+            if(sg>0u)stage[k*3u+(uint(sg)-1u)][lane]=v;
         }
         const uint sbad=simd_or(bad);
         if(!lane)sg_bad[sg]=sbad;
-        float sum=0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if(sg==0u){
-            #pragma unroll 8
-            for(uint m=0u;m<80u;++m){
-                const float vm=(m&3u)==0u?rv[m>>2u]:xr[m*32u+uint(lane)];
-                sum+=vm*vm;
+            float sum=0.0f;
+            #pragma unroll 4
+            for(uint k=0u;k<20u;++k){
+                const float v0=rv[k];
+                const float v1=stage[k*3u+0u][lane];
+                const float v2=stage[k*3u+1u][lane];
+                const float v3=stage[k*3u+2u][lane];
+                sum+=v0*v0;
+                sum+=v1*v1;
+                sum+=v2*v2;
+                sum+=v3*v3;
             }
             sum=simd_sum(sum);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if(sg==0u&&!lane){
-            const uint all_bad=sg_bad[0]|sg_bad[1]|sg_bad[2]|sg_bad[3];
-            const float denom=sum/2560.0f+p.rms_epsilon;
-            const uint abort_flag=(all_bad||nonfin_gdn(sum)||nonfin_gdn(denom))?1u:0u;
-            shared_abort=abort_flag;
-            shared_inv=abort_flag?0.0f:rsqrt(denom);
-            if(abort_flag)bad_gdn(e);
+            if(!lane){
+                const uint all_bad=sg_bad[0]|sg_bad[1]|sg_bad[2]|sg_bad[3];
+                const float denom=sum/2560.0f+p.rms_epsilon;
+                const uint abort_flag=(all_bad||nonfin_gdn(sum)||nonfin_gdn(denom))?1u:0u;
+                shared_abort=abort_flag;
+                shared_inv=abort_flag?0.0f:rsqrt(denom);
+                if(abort_flag)bad_gdn(e);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if(shared_abort)return;
@@ -771,4 +1257,112 @@ kernel void gdn_chunk_emit64(device const float* state[[buffer(0)]],device const
     for(uint i=0;i<p.count;++i){float x=0;for(uint a=0;a<128;++a)x+=checked_gdn(state[(ulong(h)*128+a)*p.value_width+c],e)*checked_gdn(grow(q,p.offset+i,p.input_stride)[h*128+a],e);x*=exp(checked_gdn(prefix[h*64+i],e));for(uint j=0;j<=i;++j)x+=attention[(h*64+i)*64+j]*residual[ulong(j)*width+id];put_gdn(grow(y,p.offset+i,p.output_stride),id,x,e);}
     const float last=checked_gdn(prefix[h*64+p.count-1],e);
     for(uint a=0;a<128;++a){float x=exp(last)*checked_gdn(state[(ulong(h)*128+a)*p.value_width+c],e);for(uint j=0;j<p.count;++j)x+=(exp(checked_gdn(last-prefix[h*64+j],e))*checked_gdn(grow(k,p.offset+j,p.input_stride)[h*128+a],e))*residual[ulong(j)*width+id];put_gdn(next,(ulong(h)*128+a)*p.value_width+c,x,e);}
+}
+
+kernel void gdn_chunk_rms_gate_bf16_nax(device const float* x[[buffer(0)]],device const float* gains[[buffer(1)]],device const float* z[[buffer(2)]],device float* y[[buffer(3)]],device ushort* y_bf16[[buffer(4)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    threadgroup ushort4 s_yb4[4][32];
+    const uint padded_rows=((p.rows+31u)/32u)*32u;
+    const uint id=g*4u+uint(sg);
+    if(id>=padded_rows*p.heads)return;
+    const uint t=id/p.heads,base=(id%p.heads)*128u;
+    device ushort* yb=y_bf16+ulong(t)*ulong(p.heads*128u)+base;
+    if(t>=p.rows){
+        reinterpret_cast<device ushort4*>(yb)[lane]=ushort4(0u);
+        return;
+    }
+    device const float* xr=grow(x,t,p.input_stride)+base,*zr=grow(z,t,p.auxiliary_stride)+base;
+    device float* yr=grow(y,t,p.output_stride)+base;
+    const float av[4]={xr[lane],xr[lane+32u],xr[lane+64u],xr[lane+96u]};
+    uint bad=nonfin_gdn(av[0])|nonfin_gdn(av[1])|nonfin_gdn(av[2])|nonfin_gdn(av[3]);
+    float sum=0.0f;
+    #pragma unroll
+    for(uint k=0u;k<4u;++k)sum+=av[k]*av[k];
+    sum=simd_sum(sum);const float denominator=sum/128.0f+p.rms_epsilon;
+    if(simd_or(bad)||nonfin_gdn(sum)||nonfin_gdn(denominator)){bad_gdn(e);return;}
+    const float inv=rsqrt(denominator);
+    threadgroup ushort* s_yb=reinterpret_cast<threadgroup ushort*>(s_yb4[sg]);
+    #pragma unroll
+    for(uint k=0u;k<4u;++k){
+        const uint j=uint(lane)+k*32u;
+        const float gain=gains[j],gate=zr[j];
+        bad|=nonfin_gdn(gain)|nonfin_gdn(gate);
+        const float out=((av[k]*inv)*gain)*sigmoid_gdn(gate);
+        bad|=nonfin_gdn(out);
+        if(!p.mode)yr[j]=out;
+        s_yb[j]=round_clean_bf16_gdn(out,bad);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    reinterpret_cast<device ushort4*>(yb)[lane]=s_yb4[sg][lane];
+    if(bad)bad_gdn(e);
+}
+
+kernel void gdn_chunk_rms_rows_fast_bf16(device const float* x[[buffer(0)]],device const float* gains[[buffer(1)]],device float* y[[buffer(2)]],device ushort* y_bf16[[buffer(3)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort tid[[thread_index_in_threadgroup]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    threadgroup float shared_inv;
+    threadgroup uint shared_abort;
+    threadgroup uint sg_bad[4];
+    if(!tid){shared_inv=0.0f;shared_abort=0u;}
+    const uint groups=p.columns/p.value_width;
+    const uint padded_rows=((p.rows+31u)/32u)*32u;
+    if(g>=padded_rows*groups)return;
+    if(g>=p.rows*groups){
+        device ushort* yb=y_bf16+ulong(g)*2560ul;
+        #pragma unroll
+        for(uint k=0u;k<20u;++k)yb[k*128u+uint(tid)]=0u;
+        return;
+    }
+    const uint t=g/groups,base=(g%groups)*p.value_width;
+    device const float* xr=grow(x,t,p.input_stride)+base,*gr=gains+(p.mode?base:0);
+    device float* yr=grow(y,t,p.output_stride)+base;
+    device ushort* yb=y_bf16+ulong(t)*p.columns+base;
+    threadgroup float stage[60][32];
+    float rv[20];
+    uint bad=0u;
+    #pragma unroll
+    for(uint k=0u;k<20u;++k){
+        const float v=xr[k*128u+uint(tid)];
+        bad|=nonfin_gdn(v);
+        rv[k]=v;
+        if(sg>0u)stage[k*3u+(uint(sg)-1u)][lane]=v;
+    }
+    const uint sbad=simd_or(bad);
+    if(!lane)sg_bad[sg]=sbad;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg==0u){
+        float sum=0.0f;
+        #pragma unroll 4
+        for(uint k=0u;k<20u;++k){
+            const float v0=rv[k];
+            const float v1=stage[k*3u+0u][lane];
+            const float v2=stage[k*3u+1u][lane];
+            const float v3=stage[k*3u+2u][lane];
+            sum+=v0*v0;
+            sum+=v1*v1;
+            sum+=v2*v2;
+            sum+=v3*v3;
+        }
+        sum=simd_sum(sum);
+        if(!lane){
+            const uint all_bad=sg_bad[0]|sg_bad[1]|sg_bad[2]|sg_bad[3];
+            const float denom=sum/2560.0f+p.rms_epsilon;
+            const uint abort_flag=(all_bad||nonfin_gdn(sum)||nonfin_gdn(denom))?1u:0u;
+            shared_abort=abort_flag;
+            shared_inv=abort_flag?0.0f:rsqrt(denom);
+            if(abort_flag)bad_gdn(e);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(shared_abort)return;
+    const float inv=shared_inv;
+    uint wbad=0u;
+    #pragma unroll
+    for(uint k=0u;k<20u;++k){
+        const uint idx=k*128u+uint(tid);
+        const float gn=gr[idx];
+        wbad|=nonfin_gdn(gn);
+        const float out=(rv[k]*inv)*gn;
+        wbad|=nonfin_gdn(out);
+        yr[idx]=out;
+        yb[idx]=round_clean_bf16_gdn(out,wbad);
+    }
+    if(simd_or(wbad)&&!lane)bad_gdn(e);
 }

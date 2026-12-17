@@ -42,9 +42,17 @@ public:
     [[nodiscard]] std::string dump(size_t byte_limit = 64 * 1024 * 1024) const;
 
 private:
+    // Up to nine decimal digits always fit in uint32_t. Retain their
+    // spelling for number_lexeme() and round trips through dump().
+    struct SmallInteger {
+        uint32_t value;
+        char digits[9];
+        unsigned char length;
+    };
+    explicit Json(SmallInteger n) : data_(n) {}
     struct Number { std::string lexeme; };
     explicit Json(Number value) : data_(std::move(value)) {}
-    std::variant<std::nullptr_t, bool, Number, std::string, Array, Object> data_;
+    std::variant<std::nullptr_t, bool, Number, std::string, Array, Object, SmallInteger> data_;
     friend class JsonParser;
 };
 

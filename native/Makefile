@@ -4,6 +4,13 @@ CPPFLAGS = -Iinclude
 CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Werror
 M5_HEADLINE_SCREEN ?= 0
 VERIFY_NARROW_ROWS ?= 0
+# Vectorised QSA indexer/attention tile loads enabled by default on -perf.
+QSA_VECTOR ?= 1
+ifeq ($(QSA_VECTOR),1)
+override METALFLAGS += -DTOKSPUR_PRIVATE_QSA_VECTOR=1
+else ifneq ($(QSA_VECTOR),0)
+$(error QSA_VECTOR must be 0 or 1)
+endif
 GDN_COOPERATIVE4 ?= 0
 ifeq ($(GDN_COOPERATIVE4),1)
 override CXXFLAGS += -DTOKSPUR_PRIVATE_GDN_COOPERATIVE4=1

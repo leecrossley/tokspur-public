@@ -22,7 +22,7 @@ inline void hc_down_q8_window_core(
     ushort tid,
     threadgroup float4* shared_x4
 ) {
-    if (p.columns != 10240 || p.rows != 320 || !p.tokens || p.tokens > 2048 || p.reserved > 1 ||
+    if (p.columns != 10240 || p.rows != 320 || !p.tokens || p.tokens > 4096 || p.reserved > 1 ||
         p.input_stride_bytes < 40960 || p.output_stride_bytes < 1280 || p.input_stride_bytes % 4 || p.output_stride_bytes % 4) {
         if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;

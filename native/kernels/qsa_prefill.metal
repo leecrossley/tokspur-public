@@ -118,8 +118,372 @@ kernel void qsa_prefill_index_scores(device const float* query [[buffer(0)]], de
             result += max(dot, 0.0f);
         }
     }
-    if (lane == 0) qpf_write(output, ulong(row) * p.v[4] + block, result, error);
+    if (lane == 0) {
+        const uint pin = p.v[14];
+        if (pin != 0u && (block < (pin >> 16u) || block + (pin & 0xffffu) >= blocks)) result += 65536.0f;
+        qpf_write(output, ulong(row) * p.v[4] + block, result, error);
+    }
 }
+// Stable top-512 reduction. Eight adjacent ranges enter, one range leaves.
+// Ties keep the lower block ID. Every level preserves input order, including
+// the final result consumed by the attention tile builder.
+kernel void qsa_prefill_rank4096(device const float* scores [[buffer(0)]],
+    device const uint* ids [[buffer(1)]], device float* out_scores [[buffer(2)]],
+    device uint* out_ids [[buffer(3)]], constant QsaPrefillParams& p [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint blocks = (p.v[1] + group.y + 1) / 4;
+    if (blocks <= 512u) return;
+    const uint span = p.v[4], begin = group.x * 4096u;
+    const uint count = (blocks / span) * 512u + min(blocks % span, 512u);
+    if (begin >= count) return;
+    const uint n = min(count - begin, 4096u);
+    const uint base = group.y * p.v[2] + begin;
+    const uint start = 32u * uint(tid);
+    const uint valid = start < n ? min(32u, n - start) : 0u;
+    const uint limit = min(n, 512u);
+    uint keys[32];
+    uint bad = 0;
+    if (valid == 32u && ((base + start) & 3u) == 0u) {
+        device const packed_float4* s4 = reinterpret_cast<device const packed_float4*>(scores + base + start);
+        #pragma clang loop unroll(full)
+        for (uint q = 0; q < 8; ++q) {
+            const float4 v4 = float4(s4[q]);
+            bad |= uint(!isfinite(v4.x) || v4.x < 0.0f);
+            bad |= uint(!isfinite(v4.y) || v4.y < 0.0f);
+            bad |= uint(!isfinite(v4.z) || v4.z < 0.0f);
+            bad |= uint(!isfinite(v4.w) || v4.w < 0.0f);
+            const uint4 u4 = as_type<uint4>(v4) & uint4(0x7fffffffu);
+            keys[q * 4u + 0u] = u4.x;
+            keys[q * 4u + 1u] = u4.y;
+            keys[q * 4u + 2u] = u4.z;
+            keys[q * 4u + 3u] = u4.w;
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 32; ++i) {
+            float value = i < valid ? scores[base + start + i] : 0.0f;
+            bad |= uint(!isfinite(value) || value < 0.0f);
+            keys[i] = as_type<uint>(value) & 0x7fffffffu;
+        }
+    }
+    if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+
+    // Nonnegative float bits are ordered numerically. Skip zero scores and shared
+    // leading bits via one barrier reduction, then refine differing bytes in 1 KiB SRAM.
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sums[8];
+    threadgroup uint sums_or[4];
+    threadgroup uint sums_and[4];
+    threadgroup uint4 chosen;
+    threadgroup uint exact_key;
+    uint prefix = 0, mask = 0, rank = limit;
+    if (n > 512) {
+        uint my_nz = 0u, my_or = 0u, my_and = 0xffffffffu;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 32; ++i) {
+            const uint k = keys[i];
+            if (i < valid && k != 0u) {
+                ++my_nz;
+                my_or |= k;
+                my_and &= k;
+            }
+        }
+        const uint sg_nz = simd_sum(my_nz);
+        const uint sg_or = simd_or(my_or);
+        const uint sg_and = simd_and(my_and);
+        if (lane == 0u) {
+            sums[sg] = sg_nz;
+            sums_or[sg] = sg_or;
+            sums_and[sg] = sg_and;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint total_nz = sums[0] + sums[1] + sums[2] + sums[3];
+        if (total_nz < limit) {
+            prefix = 0u;
+            rank = limit - total_nz;
+        } else {
+            const uint all_or = sums_or[0] | sums_or[1] | sums_or[2] | sums_or[3];
+            const uint all_and = sums_and[0] & sums_and[1] & sums_and[2] & sums_and[3];
+            const uint diff = all_or ^ all_and;
+            if (diff == 0u) {
+                prefix = all_or;
+            } else {
+                const int msb = 31 - int(clz(diff));
+                int shift = max(0, msb - 7);
+                mask = (shift + 8 < 31) ? (0x7fffffffu & (~0u << uint(shift + 8))) : 0u;
+                prefix = all_or & mask;
+                for (;;) {
+                    const uint ushift = uint(shift);
+                    atomic_store_explicit(hist + tid, 0u, memory_order_relaxed);
+                    atomic_store_explicit(hist + tid + 128, 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint prev_bin = 256u, run_cnt = 0u;
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 32; ++i) {
+                        const uint key = keys[i];
+                        if (i < valid && key != 0u && (key & mask) == prefix) {
+                            const uint bin = (key >> ushift) & 255u;
+                            if (bin == prev_bin) {
+                                ++run_cnt;
+                            } else {
+                                if (run_cnt) atomic_fetch_add_explicit(hist + prev_bin, run_cnt, memory_order_relaxed);
+                                prev_bin = bin;
+                                run_cnt = 1u;
+                            }
+                        }
+                    }
+                    if (run_cnt) atomic_fetch_add_explicit(hist + prev_bin, run_cnt, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const uint hi = 255u - 2u * tid;
+                    const uint a = atomic_load_explicit(hist + hi, memory_order_relaxed);
+                    const uint b = atomic_load_explicit(hist + hi - 1, memory_order_relaxed);
+                    uint offset = simd_prefix_exclusive_sum(a + b);
+                    if (lane == 31) sums[sg] = offset + a + b;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint j = 0; j < sg; ++j) offset += sums[j];
+                    if (rank > offset && rank <= offset + a + b) {
+                        const bool first = rank <= offset + a;
+                        chosen = uint4(first ? hi : hi - 1, rank - offset - (first ? 0u : a), first ? a : b, 0u);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    prefix = (prefix & ~(255u << ushift)) | (chosen.x << ushift);
+                    mask |= 255u << ushift;
+                    rank = chosen.y;
+                    if (chosen.z == 1u && shift > 0) {
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0; i < 32; ++i) {
+                            if (i < valid && keys[i] != 0u && (keys[i] & mask) == prefix) exact_key = keys[i];
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        prefix = exact_key;
+                        break;
+                    }
+                    if (shift == 0) break;
+                    shift = max(0, shift - 8);
+                }
+            }
+        }
+    }
+    // Scan equal keys in increasing ID order, then compact the survivors
+    // in the same order. Neither pass depends on atomic scheduling.
+    uint equal = 0, greater = 0;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; ++i) {
+        equal |= uint(i < valid && keys[i] == prefix) << i;
+        greater |= uint(i < valid && keys[i] > prefix) << i;
+    }
+    uint ties = popcount(equal);
+    uint earlier = simd_prefix_exclusive_sum(ties);
+    if (lane == 31) sums[sg] = earlier + ties;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < sg; ++j) earlier += sums[j];
+    uint take = rank > earlier ? min(ties, rank - earlier) : 0u;
+    if (take != ties) {
+        uint kept = 0;
+        for (uint i = 0; i < take; ++i) { kept |= equal & -equal; equal &= equal - 1; }
+        equal = kept;
+    }
+    uint winners = greater | equal;
+    const uint total = popcount(winners);
+    uint dest = simd_prefix_exclusive_sum(total);
+    if (lane == 31) sums[4 + sg] = dest + total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < sg; ++j) dest += sums[4 + j];
+    if (dest + total > limit || (tid == 127 && dest + total != limit)) {
+        atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint output = group.y * p.v[3] + group.x * 512u;
+    while (winners) {
+        const uint local_i = ctz(winners);
+        const uint i = start + local_i;
+        out_scores[output + dest] = as_type<float>(keys[local_i]);
+        out_ids[output + dest] = span == 512 ? begin + i : ids[base + i];
+        ++dest;
+        winners &= winners - 1;
+    }
+}
+
+kernel void qsa_prefill_rank4096_bf16(device const ushort* scores [[buffer(0)]],
+    device const uint* ids [[buffer(1)]], device ushort* out_scores [[buffer(2)]],
+    device uint* out_ids [[buffer(3)]], constant QsaPrefillParams& p [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint blocks = (p.v[1] + group.y + 1) / 4;
+    if (blocks <= 512u) return;
+    const uint span = p.v[4], begin = group.x * 4096u;
+    const uint count = (blocks / span) * 512u + min(blocks % span, 512u);
+    if (begin >= count) return;
+    const uint n = min(count - begin, 4096u);
+    const uint base = group.y * p.v[2] + begin;
+    const uint start = 32u * uint(tid);
+    const uint valid = start < n ? min(32u, n - start) : 0u;
+    const uint limit = min(n, 512u);
+    ushort keys[32];
+    uint bad = 0;
+    if (valid == 32u && ((base + start) & 7u) == 0u) {
+        device const uint4* s8 = reinterpret_cast<device const uint4*>(scores + base + start);
+        #pragma clang loop unroll(full)
+        for (uint q = 0; q < 4; ++q) {
+            const uint4 raw = s8[q];
+            const ushort4 lo = as_type<ushort4>(raw.xy);
+            const ushort4 hi = as_type<ushort4>(raw.zw);
+            const bool4 nf0 = (lo == ushort4(0xffffu));
+            const bool4 nf1 = (hi == ushort4(0xffffu));
+            bad |= uint(any(nf0) || any(nf1));
+            const ushort4 k0 = select(lo, ushort4(0u), nf0);
+            const ushort4 k1 = select(hi, ushort4(0u), nf1);
+            keys[q * 8u + 0u] = k0.x; keys[q * 8u + 1u] = k0.y; keys[q * 8u + 2u] = k0.z; keys[q * 8u + 3u] = k0.w;
+            keys[q * 8u + 4u] = k1.x; keys[q * 8u + 5u] = k1.y; keys[q * 8u + 6u] = k1.z; keys[q * 8u + 7u] = k1.w;
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 32; ++i) {
+            const ushort raw = i < valid ? scores[base + start + i] : ushort(0);
+            bad |= uint(raw == ushort(0xffffu));
+            keys[i] = (raw == ushort(0xffffu)) ? ushort(0) : raw;
+        }
+    }
+    if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sums[8];
+    threadgroup uint sums_or[4];
+    threadgroup uint sums_and[4];
+    threadgroup uint4 chosen;
+    threadgroup uint exact_key;
+    uint prefix = 0, mask = 0, rank = limit;
+    if (n > 512) {
+        uint my_nz = 0u, my_or = 0u, my_and = 0xffffu;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 32; ++i) {
+            const uint k = uint(keys[i]);
+            if (i < valid && k != 0u) {
+                ++my_nz;
+                my_or |= k;
+                my_and &= k;
+            }
+        }
+        const uint sg_nz = simd_sum(my_nz);
+        const uint sg_or = simd_or(my_or);
+        const uint sg_and = simd_and(my_and);
+        if (lane == 0u) {
+            sums[sg] = sg_nz;
+            sums_or[sg] = sg_or;
+            sums_and[sg] = sg_and;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint total_nz = sums[0] + sums[1] + sums[2] + sums[3];
+        if (total_nz < limit) {
+            prefix = 0u;
+            rank = limit - total_nz;
+        } else {
+            const uint all_or = sums_or[0] | sums_or[1] | sums_or[2] | sums_or[3];
+            const uint all_and = sums_and[0] & sums_and[1] & sums_and[2] & sums_and[3];
+            const uint diff = all_or ^ all_and;
+            if (diff == 0u) {
+                prefix = all_or;
+            } else {
+                const int msb = 31 - int(clz(diff));
+                int shift = max(0, msb - 7);
+                mask = (shift + 8 < 16) ? (0xffffu & (~0u << uint(shift + 8))) : 0u;
+                prefix = all_or & mask;
+                for (;;) {
+                    const uint ushift = uint(shift);
+                    atomic_store_explicit(hist + tid, 0u, memory_order_relaxed);
+                    atomic_store_explicit(hist + tid + 128, 0u, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint prev_bin = 256u, run_cnt = 0u;
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 32; ++i) {
+                        const uint key = uint(keys[i]);
+                        if (i < valid && key != 0u && (key & mask) == prefix) {
+                            const uint bin = (key >> ushift) & 255u;
+                            if (bin == prev_bin) {
+                                ++run_cnt;
+                            } else {
+                                if (run_cnt) atomic_fetch_add_explicit(hist + prev_bin, run_cnt, memory_order_relaxed);
+                                prev_bin = bin;
+                                run_cnt = 1u;
+                            }
+                        }
+                    }
+                    if (run_cnt) atomic_fetch_add_explicit(hist + prev_bin, run_cnt, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const uint hi = 255u - 2u * tid;
+                    const uint a = atomic_load_explicit(hist + hi, memory_order_relaxed);
+                    const uint b = atomic_load_explicit(hist + hi - 1, memory_order_relaxed);
+                    uint offset = simd_prefix_exclusive_sum(a + b);
+                    if (lane == 31) sums[sg] = offset + a + b;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint j = 0; j < sg; ++j) offset += sums[j];
+                    if (rank > offset && rank <= offset + a + b) {
+                        const bool first = rank <= offset + a;
+                        chosen = uint4(first ? hi : hi - 1, rank - offset - (first ? 0u : a), first ? a : b, 0u);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    prefix = (prefix & ~(255u << ushift)) | (chosen.x << ushift);
+                    mask |= 255u << ushift;
+                    rank = chosen.y;
+                    if (chosen.z == 1u && shift > 0) {
+                        #pragma clang loop unroll(full)
+                        for (uint i = 0; i < 32; ++i) {
+                            const uint key = uint(keys[i]);
+                            if (i < valid && key != 0u && (key & mask) == prefix) exact_key = key;
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        prefix = exact_key;
+                        break;
+                    }
+                    if (shift == 0) break;
+                    shift = max(0, shift - 8);
+                }
+            }
+        }
+    }
+    uint equal = 0, greater = 0;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32; ++i) {
+        const uint k = uint(keys[i]);
+        equal |= uint(i < valid && k == prefix) << i;
+        greater |= uint(i < valid && k > prefix) << i;
+    }
+    uint ties = popcount(equal);
+    uint earlier = simd_prefix_exclusive_sum(ties);
+    if (lane == 31) sums[sg] = earlier + ties;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < sg; ++j) earlier += sums[j];
+    uint take = rank > earlier ? min(ties, rank - earlier) : 0u;
+    if (take != ties) {
+        uint kept = 0;
+        for (uint i = 0; i < take; ++i) { kept |= equal & -equal; equal &= equal - 1; }
+        equal = kept;
+    }
+    uint winners = greater | equal;
+    const uint total = popcount(winners);
+    uint dest = simd_prefix_exclusive_sum(total);
+    if (lane == 31) sums[4 + sg] = dest + total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < sg; ++j) dest += sums[4 + j];
+    if (dest + total > limit || (tid == 127 && dest + total != limit)) {
+        atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint output = group.y * p.v[3] + group.x * 512u;
+    const bool write_scores = (p.v[5] == 0u);
+    while (winners) {
+        const uint local_i = ctz(winners);
+        const uint i = start + local_i;
+        if (write_scores) out_scores[output + dest] = keys[local_i];
+        out_ids[output + dest] = span == 512 ? begin + i : ids[base + i];
+        ++dest;
+        winners &= winners - 1;
+    }
+}
+
 kernel void qsa_prefill_select_sort(device const float* input [[buffer(0)]],device float* scores [[buffer(1)]],
     device uint* ids [[buffer(2)]],constant QsaPrefillParams& p [[buffer(6)]],device atomic_uint* error [[buffer(7)]],
     uint2 group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]],
@@ -286,6 +650,14 @@ kernel void qsa_prefill_attention_reduce(device const float* partials [[buffer(0
     }
     for(uint c=0,d=lane;d<p.v[3];++c,d+=32)qpf_write(output,ulong(group.y)*p.v[7]+group.x*p.v[3]+d,sum[c]/denominator,error);
 }
+// Compile the lookup out of the ordinary preparation pipelines.
+constant uint qpf_reference_mode [[function_constant(0)]];
+inline float qpf_reference_gain(float g, uint d, uint pos, constant QsaPrefillParams& p) {
+    if (!qpf_reference_mode) return g;
+    const uint back = p.v[15] - 1u - pos;
+    if (back >= 128u || d >= 64u) return g;
+    return (p.v[11u + (back >> 5u)] & (1u << (back & 31u))) ? g * 1.390625f : g;
+}
 kernel void qsa_prefill_prep_query(device const float* packed [[buffer(0)]],device const float* gains [[buffer(1)]],
     device const float* freq [[buffer(2)]],device float* rotary_query [[buffer(3)]],device float* gate [[buffer(4)]],
     constant QsaPrefillParams& p [[buffer(6)]],device atomic_uint* error [[buffer(7)]],
@@ -302,7 +674,7 @@ kernel void qsa_prefill_prep_query(device const float* packed [[buffer(0)]],devi
     if(!isfinite(sum)||!isfinite(denom)){atomic_fetch_or_explicit(error,1u,memory_order_relaxed);return;}
     const float inv=rsqrt(denom);
     for(uint d=lane;d<D;d+=32){const uint c=h*D+d,q=p.v[5]?c:h*2*D+d;
-        const float g=gains[d];if(!isfinite(g))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
+        const float g=qpf_reference_gain(gains[d],d,p.v[4]+row,p);if(!isfinite(g))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
         const float nv=(packed[ulong(row)*p.v[6]+q]*inv)*g;
         if(!isfinite(nv))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
         norm_sh[sg][d]=nv;}
@@ -370,7 +742,7 @@ kernel void qsa_prefill_prep_kv_compact(device const float* keys [[buffer(0)]], 
         const float denom = sum / 256.0f + as_type<float>(p.v[9]);
         if (!isfinite(sum) || !isfinite(denom)) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
         const float inv = rsqrt(denom);
-        for (uint d = lane; d < 256; d += 32) norm[sg][d] = (k[d] * inv) * gains[d];
+        for (uint d = lane; d < 256; d += 32) norm[sg][d] = (k[d] * inv) * qpf_reference_gain(gains[d],d,p.v[4]+row,p);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint d = lane; d < p.v[3]; d += 32) {
             if (!isfinite(freq[d]) || freq[d] <= 0) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
@@ -402,7 +774,7 @@ kernel void qsa_prefill_prep_index_query(device const float* input [[buffer(0)]]
     sum=simd_sum(sum);const float denom=sum/float(D)+as_type<float>(p.v[8]);
     if(!isfinite(sum)||!isfinite(denom)){atomic_fetch_or_explicit(error,1u,memory_order_relaxed);return;}
     const float inv=rsqrt(denom);
-    for(uint d=lane;d<D;d+=32){const float g=gains[d];if(!isfinite(g))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
+    for(uint d=lane;d<D;d+=32){const float g=qpf_reference_gain(gains[d],d,p.v[4]+row,p);if(!isfinite(g))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
         const float nv=(input[ulong(row)*p.v[5]+h*D+d]*inv)*g;
         if(!isfinite(nv))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
         norm_sh[sg][d]=nv;}
@@ -438,7 +810,7 @@ kernel void qsa_prefill_prep_index_pool(device const float* raw [[buffer(0)]],de
     sum_sq=simd_sum(sum_sq);const float denom=sum_sq/float(D)+as_type<float>(p.v[7]);
     if(!isfinite(sum_sq)||!isfinite(denom)){atomic_fetch_or_explicit(error,1u,memory_order_relaxed);return;}
     const float inv=rsqrt(denom);
-    for(uint d=lane;d<D;d+=32){const float g=gains[d];if(!isfinite(g))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
+    for(uint d=lane;d<D;d+=32){const float g=qpf_reference_gain(gains[d],d,end-1u,p);if(!isfinite(g))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
         const float nv=(norm_sh[sg][d]*inv)*g;if(!isfinite(nv))atomic_fetch_or_explicit(error,1u,memory_order_relaxed);
         norm_sh[sg][d]=nv;}
     simdgroup_barrier(mem_flags::mem_threadgroup);

@@ -33,8 +33,8 @@ struct GdnChunkSpec {
     uint32_t threads = 128;
 };
 GdnChunkSpec gdn_chunk_spec(const GdnChunkDispatch&);
-void validate_gdn_chunk_dispatch(const GdnChunkDispatch&, bool allow_nax_2k = false);
-uint64_t gdn_chunk_row_extent(GpuRowsF32, bool allow_nax_2k = false);
+void validate_gdn_chunk_dispatch(const GdnChunkDispatch&, bool allow_nax_2k = false, bool allow_nax_4k = false);
+uint64_t gdn_chunk_row_extent(GpuRowsF32, bool allow_nax_2k = false, bool allow_nax_4k = false);
 
 struct GdnChunkScratch {
     uint32_t capacity = 0;
@@ -46,7 +46,7 @@ struct GdnChunkScratch {
 struct GdnChunkBytes {
     uint64_t rows = 0, recurrence = 0, total = 0;
 };
-GdnChunkBytes gdn_chunk_bytes(GdnShape, uint32_t capacity, GdnChunkMode, bool allow_nax_2k = false);
+GdnChunkBytes gdn_chunk_bytes(GdnShape, uint32_t capacity, GdnChunkMode, bool allow_nax_2k = false, bool allow_nax_4k = false);
 GdnChunkScratch allocate_gdn_chunk_scratch(MetalGraph&, GdnShape, uint32_t capacity, GdnChunkMode, GpuView arena = {});
 void release_gdn_chunk_scratch(MetalGraph&, const GdnChunkScratch&);
 

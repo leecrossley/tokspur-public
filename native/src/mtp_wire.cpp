@@ -272,7 +272,7 @@ uint32_t mtp_input_packet(const Json& value) {
     if (!cap) { need(!priming_count, "MTP batch priming requires explicit input512 metadata"); return 8; }
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
     const auto max_cap = cap->unsigned_integer();
-    need(schema->unsigned_integer() == 1 && (max_cap == 512 || max_cap == 1024 || max_cap == 2048 || max_cap == 4096 || max_cap == 8192), "MTP input-packet metadata bound/schema");
+    need(schema->unsigned_integer() == 1 && (max_cap == 512 || max_cap == 1024 || max_cap == 2048 || max_cap == 4096 || max_cap == 8192 || max_cap == 65536), "MTP input-packet metadata bound/schema");
     need(mtp_request_carry(value) && (((mtp_depth(value) == 1 || mtp_depth(value) == 2 || mtp_depth(value) == 3) && mtp_draft_attention(value) == "tiled128") ||
         (mtp_depth(value) == 7 && mtp_draft_attention(value) == "split16")),
         "MTP input512 requires fixed depth-one/two/three tiled128 or depth-seven split16 scoped carry");
@@ -280,8 +280,8 @@ uint32_t mtp_input_packet(const Json& value) {
     need(!value.find("weight_lanes_schema") && (dense == "f16" || dense == "f32" || (dense == "nax" && dense_kernel)), "MTP input512 requires original weight views and explicit dense precision metadata");
     if (max_cap > 2048) {
         const auto* overlap = value.find("exact_candidate_ple_overlap");
-        // The worker admits an external 8192-token packet only as 2048-token NAX tiles with PLE overlap.
-        need(max_cap == 8192 && integer(value, "known_token_capacity") == 2048 && dense == "nax" && grouped && grouped->string() == "nax" &&
+        // The worker admits an external 8192- or 65536-token packet only as 2048-token NAX tiles with PLE overlap.
+        need((max_cap == 8192 || max_cap == 65536) && integer(value, "known_token_capacity") == 2048 && dense == "nax" && grouped && grouped->string() == "nax" &&
             overlap && overlap->kind() == Json::Kind::boolean && overlap->boolean(), "MTP expanded input packet requires 2048-token NAX tiles with PLE overlap");
     }
     const bool nax_priming = dense == "nax" || (grouped && grouped->string() == "nax");

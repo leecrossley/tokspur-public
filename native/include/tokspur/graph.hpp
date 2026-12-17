@@ -38,6 +38,7 @@
 #include "tokspur/gdn_math.hpp"
 #include "tokspur/gdn_tile.hpp"
 #include "tokspur/attention_math.hpp"
+#include "tokspur/flash_reference.hpp"
 #ifdef TOKSPUR_PRIVATE_Q8_MPP
 #include "tokspur/q8_mpp.hpp"
 #endif
@@ -532,7 +533,7 @@ public:
     void planar_nax_grouped_moe(GpuView pair_lo, GpuView pair_hi, GpuView down_weights, GpuView indices,
                                 GpuRowsF32 input, GpuRowsF32 expert_down,
                                 GpuView token_map, GpuView counts, GpuView tasks,
-                                uint32_t experts, uint32_t selected);
+                                uint32_t experts, uint32_t selected, bool write_bf16_output = false);
     void write(GpuView destination, std::span<const std::byte> data);
     void write_bytes(GpuView storage, uint64_t offset, std::span<const std::byte> data);
     void read_bytes(GpuView storage, uint64_t offset, std::span<std::byte> destination) const;
@@ -846,6 +847,13 @@ public:
     [[nodiscard]] uint32_t dense_mm_q8_dispatches(uint32_t columns) const;
     [[nodiscard]] uint32_t dense_mm_bf16_dispatches(uint32_t columns, bool reuse_bf16 = false) const;
     [[nodiscard]] bool can_reuse_nax_dense_bf16(GpuRowsF32 input) const;
+    void invalidate_nax_dense_bf16();
+    [[nodiscard]] bool can_emit_hc_norm_bf16(uint32_t width, uint32_t rows) const;
+    [[nodiscard]] bool can_fuse_hc_rms_inject_bf16(uint32_t width, uint32_t rows) const;
+    [[nodiscard]] bool can_emit_gdn_gated_bf16(uint32_t width, uint32_t rows) const;
+    [[nodiscard]] bool can_emit_nax_swiglu_bf16(uint32_t columns, uint32_t rows) const;
+    void nax_swiglu_bf16(GpuRowsF32 gate, GpuView up);
+    void nax_multiply_sigmoid_bf16(GpuView input, GpuView gate, GpuRowsF32 output_meta);
     void set_mtp_priming_scope(bool active);
     void configure_verify_nax(bool enabled, bool qwen4_dflash2 = false);
     [[nodiscard]] bool verify_nax() const;
@@ -912,6 +920,8 @@ public:
     [[nodiscard]] bool prefill_grouped_auto() const;
     void configure_prefill_grouped_nax(bool enabled);
     [[nodiscard]] bool prefill_grouped_nax() const;
+    void configure_prefill_nax_4k(bool enabled);
+    [[nodiscard]] bool prefill_nax_4k() const;
 #endif
     void configure_router_margin_epsilon(float epsilon);
     [[nodiscard]] float router_margin_epsilon() const;
@@ -949,16 +959,26 @@ public:
     [[nodiscard]] bool prefill_hc_down_window() const;
     [[nodiscard]] uint64_t hc_down_window_encoded() const;
     void prepare_hc_down_window();
-    void hc_down_q8_window(GpuView weights, GpuRowsF32 input, GpuRowsF32 output);
+    void hc_down_q8_window(GpuView weights, GpuRowsF32 input, GpuRowsF32 output, bool reuse_bf16 = false);
 #endif
     [[nodiscard]] bool prefill_batch_top10() const;
     [[nodiscard]] bool prefill_batch_mixture() const;
     [[nodiscard]] bool prefill_batch_router_f32() const;
+    [[nodiscard]] bool can_nax_prefill_router_f32(uint32_t columns, uint32_t outputs, uint32_t tokens) const;
     [[nodiscard]] bool prefill_batch_shared_router_f32() const;
     [[nodiscard]] bool prefill_batch_hc_down() const;
     void prepare_prefill_top10_mixture();
     void prefill_route_batch(GpuView logits, GpuView indices, GpuView weights, uint32_t experts, uint32_t selected, uint32_t tokens, RouterMode mode, bool normalize_selected);
     void prefill_mixture_batch(GpuView experts, GpuView weights, GpuView shared, GpuView shared_logit, GpuRowsF32 output, uint32_t selected);
+    [[nodiscard]] bool can_prefill_mixture_hc_write(uint32_t channels, uint32_t branches, uint32_t tokens) const;
+    void prefill_mixture_hc_write_batch(GpuView experts, GpuView weights, GpuView shared, GpuView shared_logit,
+        GpuView streams, GpuView scales, GpuView destination, uint32_t channels, uint32_t selected, uint32_t tokens,
+        bool bf16_experts = false);
+    void prefill_mixture_hc_write_rms_inject_bf16_batch(GpuView experts, GpuView weights, GpuView shared, GpuView shared_logit,
+        GpuView streams, GpuView scales, GpuView destination,
+        GpuView next_gains, GpuView next_inject_weights, GpuView next_normalized, GpuView next_inject_out,
+        uint32_t selected, uint32_t tokens, float next_epsilon,
+        bool bf16_experts = false, bool bf16_only_norm = false);
     void prefill_router_f32_batch(GpuView matrix, GpuRowsF32 input, GpuRowsF32 output);
     void prefill_shared_router_f32_batch(GpuView weights, GpuRowsF32 input, GpuView output);
     void prefill_hc_down_batch(GpuView weights, GpuRowsF32 input, GpuRowsF32 output);
@@ -1032,6 +1052,7 @@ public:
     void qsa_prefill_dispatch(QsaPrefillOp op, std::span<const GpuView> buffers,
         const std::array<uint32_t, 16>& parameters);
     [[nodiscard]] bool nax_qsa_attention_supported(QsaShape shape) const;
+    [[nodiscard]] uint64_t qsa_nax_indexer_scratch_bytes() const;
     [[nodiscard]] bool verify_nax_qsa_attention_supported(QsaShape shape, uint32_t base = 0) const;
     void nax_qsa_select_blocks(GpuView rotary_index_query, GpuView bf16_index_keys, GpuView selected_ids,
         uint32_t base, uint32_t rows, QsaShape shape, uint32_t block_budget, const QsaBranches& branches = {});
@@ -1215,9 +1236,18 @@ public:
     void prefill_hc_inject_rows(GpuView weights, GpuView normalized, GpuView inject, uint32_t tokens);
     void hc_inject_rows(GpuView weights, GpuView normalized, GpuView partials, GpuView inject, uint32_t tokens);
     void hc_read_rows(GpuView normalized, GpuView scores, GpuView inject, GpuView output, GpuView scales, uint32_t tokens);
+    [[nodiscard]] bool can_nax_hc_up_read(PrefillWeightLayout layout, GpuView up_matrix,
+        uint32_t rank, uint32_t channels, uint32_t branches, uint32_t tokens) const;
+    void nax_hc_up_read_rows(PrefillWeightLayout layout, GpuView up_matrix, GpuRowsF32 bottleneck,
+        GpuView normalized, GpuView inject, GpuView output, GpuView scales, uint32_t tokens, float activate_silu_scale = 0.0f);
     void hc_write_rows(GpuView streams, GpuView input, GpuView scales, GpuView destination, uint32_t tokens);
     void hc_write_rms_rows(GpuView streams, GpuView input, GpuView scales, GpuView gains,
         GpuView destination, GpuView normalized, uint32_t tokens, float epsilon);
+    void hc_rms_inject_bf16_rows(GpuRowsF32 streams, GpuView gains, GpuView inject_weights,
+        GpuView normalized, GpuView inject_out, uint32_t tokens, float epsilon, bool bf16_only_norm = false);
+    void hc_write_rms_inject_bf16_rows(GpuView streams, GpuView input, GpuView scales, GpuView gains,
+        GpuView inject_weights, GpuView destination, GpuView normalized, GpuView inject_out,
+        uint32_t tokens, float epsilon, bool bf16_only_norm = false);
 #endif
     void convolution(GpuView history, GpuView input, GpuView weights, GpuView next_history,
                      GpuView output, uint32_t kernel, uint32_t dilation = 1);
@@ -1263,6 +1293,10 @@ public:
     void agent_argmax(GpuView logits, GpuView winners, uint32_t rows, uint32_t vocab);
     void read_agent_argmax(GpuView winners, uint32_t vocab, std::span<uint32_t> ids) const;
     void pack_qsa_kv(GpuView keys, GpuView values, GpuView packed_keys, GpuView packed_values);
+    void configure_flash_reference(FlashReferenceRows rows);
+    // The row limit applies to the complete query, including when scores run in stripes.
+    void configure_qsa_anchor_blocks(uint32_t head_blocks, uint32_t tail_blocks, uint32_t max_rows = 511);
+    [[nodiscard]] uint32_t qsa_anchor_blocks_packed() const;
     void index_accumulate(GpuView current_sum, GpuView key, GpuView next_sum, GpuView pooled, uint32_t position, uint32_t compression);
     void index_scores(GpuView query, GpuView bf16_keys, GpuView scores, uint32_t heads, uint32_t width, uint32_t blocks);
     void select_blocks(GpuView scores, GpuView selected_ids, SelectionScratch scratch, uint32_t blocks, uint32_t budget);
@@ -1327,7 +1361,7 @@ public:
 
 private:
 #ifdef TOKSPUR_PRIVATE_QSA_PREFILL
-    void qsa_dispatch(QsaPrefillOp, std::span<const GpuView>, const std::array<uint32_t,16>&, const QsaBranches&);
+    void qsa_dispatch(QsaPrefillOp, std::span<const GpuView>, const std::array<uint32_t,16>&, const QsaBranches&, bool allow_anchor_pin = true);
 #endif
     struct Impl;
     std::unique_ptr<Impl> impl_;

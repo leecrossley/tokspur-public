@@ -259,7 +259,7 @@ void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t en
     if (pread_source.valid() && pread_source.byte_length != source.size()) {
         throw FormatError("stateless row gather pread byte size mismatch");
     }
-    if (ids.empty() || ids.size() > 32768 || destination.size() != uint64_t(ids.size()) * row_width) {
+    if (ids.empty() || ids.size() > 65536 || destination.size() != uint64_t(ids.size()) * row_width) {
         throw FormatError("invalid stateless row gather shape");
     }
     for (const auto row : ids) {
@@ -744,7 +744,7 @@ void EmbeddingRows::gather(std::span<const uint64_t> ids, std::span<float> out) 
 }
 void EmbeddingRows::gather_chunk_dedup(std::span<const uint64_t> ids, std::span<float> out, PleGatherScratch& scratch) {
     if (thread_ != std::this_thread::get_id()) throw FormatError("embedding cache used from another host thread");
-    if (ids.empty() || ids.size() > 32768 || out.size() != uint64_t(ids.size()) * width_) throw FormatError("invalid embedding chunk gather shape");
+    if (ids.empty() || ids.size() > 65536 || out.size() != uint64_t(ids.size()) * width_) throw FormatError("invalid embedding chunk gather shape");
     for (auto row : ids) if (row >= logical_rows_) throw FormatError("embedding gather addresses padding/out-of-range row");
     scratch.pairs.resize(ids.size());
     for (size_t i = 0; i < ids.size(); ++i) scratch.pairs[i] = {ids[i], uint32_t(i)};

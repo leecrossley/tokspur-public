@@ -41,7 +41,7 @@ inline constexpr const char* moe_router_window_kernel = "graph_moe_router_f32_wi
 inline constexpr const char* moe_route_rows_kernel = "graph_moe_route_rows";
 inline constexpr const char* moe_shared_router_rows_kernel = "graph_moe_shared_router_rows";
 inline constexpr const char* moe_mixture_rows_kernel = "graph_moe_mixture_rows";
-MoeRouterWindowPlan moe_router_window_plan(uint32_t columns, uint32_t experts, uint32_t tokens, uint64_t input_stride_bytes, uint64_t output_stride_bytes, bool allow_nax_2k = false);
+MoeRouterWindowPlan moe_router_window_plan(uint32_t columns, uint32_t experts, uint32_t tokens, uint64_t input_stride_bytes, uint64_t output_stride_bytes, bool allow_nax_2k = false, bool allow_nax_4k = false);
 #endif
 struct MoeMmManyBytes {
     std::array<uint64_t, 13> views{};
@@ -53,12 +53,21 @@ struct MoeMmManyScratch {
     uint32_t capacity = 0;
     [[nodiscard]] std::array<GpuView, 13> views() const;
 };
-MoeMmManyBytes moe_mm_many_bytes(MoeShape, uint32_t capacity, bool allow_nax_2k = false);
-MoeMmManyScratch allocate_moe_mm_many_scratch(MetalGraph&, MoeShape, uint32_t capacity, bool allow_nax_2k = false);
+MoeMmManyBytes moe_mm_many_bytes(MoeShape, uint32_t capacity, bool allow_nax_2k = false, bool allow_nax_4k = false);
+MoeMmManyScratch allocate_moe_mm_many_scratch(MetalGraph&, MoeShape, uint32_t capacity, bool allow_nax_2k = false, bool allow_nax_4k = false);
 void release_moe_mm_many_scratch(MetalGraph&, const MoeMmManyScratch&);
+struct MoeHcWriteFusion {
+    GpuView streams, scales, destination;
+    GpuView next_gains{}, next_inject_weights{}, next_normalized{}, next_inject_out{};
+    float next_epsilon = 0.0f;
+    bool next_bf16_only_norm = false;
+};
 void prepare_moe_mm_many(MetalGraph&, const MoeWeights&, MoeShape, MoeMmLayouts = {});
 uint64_t moe_mm_many_dispatches(const MetalGraph&, const MoeWeights&, MoeShape, uint32_t rows);
+bool moe_mm_many_reuses_input_bf16(const MetalGraph&, const MoeWeights&, MoeShape, uint32_t rows);
+bool can_fuse_moe_mixture_hc_write(const MetalGraph&, MoeShape, uint32_t residual_branches, uint32_t residual_channels, uint32_t rows);
 // Encode only. The caller owns allocation, command buffers and committed state.
 void encode_moe_mm_many(MetalGraph&, const MoeWeights&, const MoeMmManyScratch&,
-    GpuRowsF32 input, GpuRowsF32 output, MoeShape, RouterMode, bool normalize_selected, MoeMmLayouts = {});
+    GpuRowsF32 input, GpuRowsF32 output, MoeShape, RouterMode, bool normalize_selected, MoeMmLayouts = {},
+    const MoeHcWriteFusion* hc_write = nullptr);
 }

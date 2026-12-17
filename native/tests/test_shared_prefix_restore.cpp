@@ -22,6 +22,12 @@ void resident_lifetime() {
     check(!cache.boundary(4096, true) && !cache.boundary(12288, false), "short prompt shared");
     check(cache.boundary(8192, true) == 6144 && cache.boundary(8193, true) == 8192,
           "no private tail at exact boundary");
+    check(cache.predecessor(61459, cache.boundary(61459, true)) == 59392,
+          "question crossing the last page lost its predecessor");
+    check(!cache.predecessor(61440, cache.boundary(61440, true)) &&
+          !cache.predecessor(8193, 8192) && !cache.predecessor(61459, 0) &&
+          cache.predecessor(61952, 61440) == 59392 && !cache.predecessor(61953, 61440),
+          "unexpected predecessor checkpoint");
     std::vector<uint32_t> original(1048473, 110), sibling(original);
     sibling[1048393] = 28;
     check(cache.fork(original, sibling, true) == 1048393, "lost exact million-token fork");
