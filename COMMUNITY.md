@@ -1,14 +1,15 @@
 # Benchmark Qwen on your Mac
 
-See how fast your Mac edits code and generates completions with tokspur, and compare local runtimes head to head on the same hardware.
+How long does your Mac take to fix a line of Python? This test times two edits from request to final reply. It repeats each edit so you can see how much time the cache saves.
 
-On a 128 GB M5 Max, Qwen4-35B-A3B completes repeated Python edits in **38.5 ms** (**26.8 ms** to first text) and leads all 18 public `Qwen4-35B-A3B` entries on Anubis at **194.26 tokens/s** (**195.42 tokens/s** five-run average). Community reports across 32 GB, 36 GB, 48 GB, 64 GB and 128 GB Macs help teams pick the fastest configuration for every Apple silicon machine.
+For a generation test, try [Anubis](#reproduce-the-1-anubis-qwen4-result). Our Qwen4-35B-A3B entry led all 21 matching results on 17th December 2026. Anubis measures output speed, including thinking tokens. The edit test times the full reply and checks the two edits.
 
 ## Run the two-edit speed test
 
 [Install tokspur](https://tokspur.com/get-started/), pull Qwen4 with DFlash2 and start a clean server.
 
 ```sh
+tokspur --model qwen4 pull --dflash2
 tokspur --model qwen4 serve --speed-preset
 ```
 
@@ -42,6 +43,8 @@ Start a fresh Qwen4 server on tokspur 0.12.0 with Q4_K weights, the BF16 DFlash2
 ```sh
 tokspur --model qwen4 serve --speed-preset
 ```
+
+The original submission used tokspur 0.11.0. Record your installed version with `tokspur --version` when you repeat it.
 
 Open [Anubis 3.9](https://github.com/uncSoft/anubis-oss/releases/tag/v3.9.0), connect to `http://127.0.0.1:18081/v1` with model `tokspur`, and select **Algorithm Implementation** (longest palindromic substring in Python). Leave thinking enabled, set maximum tokens to 4,096, temperature to 0, top p to 1 and fixed seed to 42, and run 5 repetitions. On our 128 GB M5 Max on 14th December 2026 ([entry #2066](https://devpadapp.com/leaderboard.html#q=tokspur)), run 5 recorded **194.26 tokens/s** and the five-run group averaged **195.42 tokens/s** (95% confidence interval `194.52–196.54 tokens/s`).
 
