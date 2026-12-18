@@ -5009,6 +5009,10 @@ int target_cli(int argc, char** argv) {
     if (known_qsa_rows.has_value()) stack.prepare_known_qsa_rows(*known_qsa_rows);
 #endif
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+    const uint64_t chunked_budget_bytes = !native_prefill_chunks ? 0 :
+        use_prefill_nax_4k ? 3072ull << 20 :
+        (known_token_capacity >= 2048 || native_prefill_dense_nax || native_prefill_grouped_nax) ? 1792ull << 20 :
+        known_token_capacity >= 1024 ? 1024ull << 20 : 512ull << 20;
     if (native_prefill_chunks) {
         gpu.configure_prefill_dense_f32(native_prefill_dense_f32.value_or(false));
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
@@ -5112,7 +5116,6 @@ int target_cli(int argc, char** argv) {
             kernel_search_sink.open_directory(*kernel_search_capture_path); gpu.configure_kernel_search_capture(TargetKernelSearchCaptureSink::emit, &kernel_search_sink);
         }
 #endif
-        const uint64_t chunked_budget_bytes = (use_prefill_nax_4k ? 3072ull : ((known_token_capacity >= 2048 || native_prefill_dense_nax || native_prefill_grouped_nax) ? 1792ull : (known_token_capacity >= 1024 ? 1024ull : 512ull))) << 20;
         stack.prepare_chunked_prefill(*native_prefill_chunks, chunked_budget_bytes
 #ifdef TOKSPUR_PRIVATE_GDN_LEGACY_BATCH
             , native_gdn_old_order_batch
@@ -6851,7 +6854,7 @@ int target_cli(int argc, char** argv) {
 #endif
             fields.emplace_back("native_prefill_single_input", Json(native_prefill_chunks ? "ordinary" : "off"));
             fields.emplace_back("native_prefill_chunks_charged_bytes", Json::integer(stack.chunked_prefill_bytes()));
-            fields.emplace_back("native_prefill_chunks_budget_bytes", Json::integer(native_prefill_chunks ? ((use_prefill_nax_4k ? 2560ull : ((known_token_capacity >= 2048 || native_prefill_dense_nax || native_prefill_grouped_nax) ? 1600ull : (known_token_capacity >= 1024 ? 1024ull : 512ull))) << 20) : 0));
+            fields.emplace_back("native_prefill_chunks_budget_bytes", Json::integer(chunked_budget_bytes));
 #endif
             fields.emplace_back("prefill_chunk_grouped_ffn", Json(stack.known_grouped_ffn()));
             fields.emplace_back("prefill_chunk_assembly_schema", Json::integer(2));
