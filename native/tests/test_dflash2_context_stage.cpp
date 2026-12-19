@@ -1,4 +1,5 @@
 #include "tokspur/dflash2_drafter.hpp"
+#include "tokspur/carrier_cost_replay.hpp"
 #include "tokspur/expert_lanes.hpp"
 #include "tokspur/grouped_mm.hpp"
 
@@ -290,6 +291,26 @@ void check_qwen4_causal_rows(const char* metallib) {
     std::cout << "PASS Qwen4 causal QKV and attention at 2, 8, 9, 12, 15 and 16 rows\n";
 }
 
+void check_greedy_cost_isolation() {
+    DFlash2VerifyBudget a, b, sampled;
+    const auto initial = a.costs();
+    const std::array<float, 7> conf{0.92f, 0.76f, 0.67f, 0.35f, 0.2f, 0.1f, 0.03f};
+    for (uint32_t i = 0; i < 4 * DFlash2VerifyBudget::kRefitCycles; ++i) {
+        const uint32_t cap = 1 + (i % 8);
+        const auto width = a.choose_verify_rows(conf, cap);
+        check(width == b.choose_verify_rows(conf, cap), "wall clock changed greedy width");
+        const auto accepted = i % width;
+        a.observe(conf, width, accepted, dflash2_observation_ms(1.0, true));
+        b.observe(conf, width, accepted, dflash2_observation_ms(i % 2 ? 1e4 : 0.1, true));
+        sampled.observe(conf, width, accepted, dflash2_observation_ms(12.0, false));
+    }
+    check(a.costs() == initial && b.costs() == initial, "greedy cost drift");
+    check(a.label_count() && a.cycles() == b.cycles(), "greedy feedback lost");
+    check(sampled.costs() != initial, "sampled timing disabled");
+    sampled.reset();
+    check(sampled.costs() == initial && !sampled.cycles(), "prior generation costs retained");
+}
+
 void check_dflash2_verify_budget_save_restore() {
     DFlash2VerifyBudget budget;
     const std::array<float, DFlash2VerifyBudget::kPositions> probe_conf{
@@ -574,6 +595,7 @@ void check_dflash2_bf16_tap_staging_and_q8_consumers(const char* metallib) {
 int main(int argc, char** argv) {
     try {
         check(argc == 2, "usage: test-dflash2_context_stage METALLIB");
+        check_greedy_cost_isolation();
         check_dflash2_verify_budget_save_restore();
         check_dflash2_bf16_kernel(argv[1]);
         check_qwen4_causal_rows(argv[1]);

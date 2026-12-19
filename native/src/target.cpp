@@ -9690,6 +9690,14 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
             CarrierPacketTail carrier_packet_tail{generated, stop_id, job.generate, carrier_single_action};
 #endif
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2
+            // Restored lanes can carry a sampled request's costs and burst history.
+            // Start once per greedy request, after restoration, never at packet splits.
+            if (dflash2 && !measured_controller && generation_command && generation_command->begin &&
+                !generation_command->abort && sampler.options().policy.temperature == 0.0) {
+                dflash2->reset_controller_state();
+            }
+#endif
             MtpAnchorCarry mtp_packet_anchor;
             auto& mtp_anchor = mtp_request_carry ? mtp_generation.carry() : mtp_packet_anchor;
             if (mtp_request_carry && mtp_generation.pending_overflow() > 0) {

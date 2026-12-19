@@ -203,7 +203,7 @@ if (dflash2 && mtp_depth == 7) {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         if (carrier_mode == CarrierDiagnosticMode::off) {
 #endif
-        dflash2->observe_verify_round_any(draft.confidences, 1u, 0u, measured_controller ? 0 : controller_observed_decode_ms(round_wall), true);
+        dflash2->observe_verify_round_any(draft.confidences, 1u, 0u, measured_controller ? 0 : dflash2_observation_ms(round_wall, sampler.options().policy.temperature == 0.0), true);
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         }
 #endif
@@ -321,7 +321,7 @@ if (dflash2 && mtp_depth == 7) {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         if (carrier_mode == CarrierDiagnosticMode::off) {
 #endif
-        dflash2->observe_verify_round_any(draft.confidences, 1u + k, decision.accepted, measured_controller ? 0 : controller_observed_decode_ms(round_wall), !decision.stopped);
+        dflash2->observe_verify_round_any(draft.confidences, 1u + k, decision.accepted, measured_controller ? 0 : dflash2_observation_ms(round_wall, sampler.options().policy.temperature == 0.0), !decision.stopped);
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         }
 #endif
