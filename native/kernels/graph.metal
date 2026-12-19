@@ -965,33 +965,148 @@ kernel void graph_mixture_batch(device const float* experts [[buffer(0)]],
                                 device atomic_uint* error [[buffer(7)]],
                                 uint2 group [[threadgroup_position_in_grid]],
                                 ushort tid [[thread_index_in_threadgroup]]) {
-    const uint channel = group.x * 128u + uint(tid);
+    const uint col4 = (group.x * 128u + uint(tid)) * 4u;
     const uint row = group.y;
-    if (row >= args.tokens || channel >= args.channels) return;
+    if (row >= args.tokens || col4 >= args.channels) return;
     const float slogit = shared_logit[row];
     if (!isfinite(slogit)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
     device const float* row_experts = experts + ulong(row) * ulong(args.selected) * ulong(args.channels);
     device const float* row_weights = weights + ulong(row) * ulong(args.selected);
     device const float* row_shared = shared + ulong(row) * ulong(args.channels);
     device float* row_output = reinterpret_cast<device float*>(reinterpret_cast<device char*>(output) + ulong(row) * args.output_stride_bytes);
-    float value = row_shared[channel] * sigmoid_value(slogit);
+    const float sgate = sigmoid_value(slogit);
+    float4 value = float4(*reinterpret_cast<device const packed_float4*>(row_shared + col4)) * sgate;
     uint bad_w = 0u;
-    if (args.selected == 10u) {
-        device const float* exp_ch = row_experts + channel;
-        #pragma unroll
-        for (uint route = 0u; route < 10u; ++route) {
-            const float w = row_weights[route];
-            if (!isfinite(w) || w < 0.0f) bad_w = 1u;
-            value += w * exp_ch[route * args.channels];
+    if (args.reserved != 0u) {
+        device const ushort* exp_bf16 = reinterpret_cast<device const ushort*>(experts) +
+            ulong(row) * ulong(args.selected) * ulong(args.channels) + col4;
+        if (args.selected == 10u) {
+            #pragma unroll
+            for (uint route = 0u; route < 10u; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_w = 1u;
+                const ushort4 u = *reinterpret_cast<device const ushort4*>(exp_bf16 + ulong(route) * args.channels);
+                const float4 ev(as_type<float>(uint(u.x) << 16u), as_type<float>(uint(u.y) << 16u),
+                                as_type<float>(uint(u.z) << 16u), as_type<float>(uint(u.w) << 16u));
+                value += w * ev;
+            }
+        } else {
+            for (uint route = 0u; route < args.selected; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_w = 1u;
+                const ushort4 u = *reinterpret_cast<device const ushort4*>(exp_bf16 + ulong(route) * args.channels);
+                const float4 ev(as_type<float>(uint(u.x) << 16u), as_type<float>(uint(u.y) << 16u),
+                                as_type<float>(uint(u.z) << 16u), as_type<float>(uint(u.w) << 16u));
+                value += w * ev;
+            }
         }
     } else {
-        for (uint route = 0u; route < args.selected; ++route) {
-            const float w = row_weights[route];
-            if (!isfinite(w) || w < 0.0f) bad_w = 1u;
-            value += w * row_experts[route * args.channels + channel];
+        device const float* exp_ch = row_experts + col4;
+        if (args.selected == 10u) {
+            #pragma unroll
+            for (uint route = 0u; route < 10u; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_w = 1u;
+                const float4 ev = float4(*reinterpret_cast<device const packed_float4*>(exp_ch + ulong(route) * args.channels));
+                value += w * ev;
+            }
+        } else {
+            for (uint route = 0u; route < args.selected; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_w = 1u;
+                const float4 ev = float4(*reinterpret_cast<device const packed_float4*>(exp_ch + ulong(route) * args.channels));
+                value += w * ev;
+            }
         }
     }
     if (bad_w) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
-    checked_store(row_output, channel, value, error);
+    if (all(isfinite(value))) {
+        *reinterpret_cast<device packed_float4*>(row_output + col4) = packed_float4(value);
+    } else {
+        for (uint k = 0u; k < 4u; ++k) checked_store(row_output, col4 + k, value[k], error);
+    }
+}
+
+// Fused MoE shared+routed mixture + 4-branch hyper-connection residual write for prefill batches.
+// Eliminates intermediate ffn_output global memory round-trip and separate graph_hc_rows_write dispatch.
+kernel void graph_mixture_hc_rows_write_batch(device const float* experts [[buffer(0)]],
+                                              device const float* weights [[buffer(1)]],
+                                              device const float* shared [[buffer(2)]],
+                                              device const float* shared_logit [[buffer(3)]],
+                                              device const float* streams [[buffer(4)]],
+                                              device const float* scales [[buffer(5)]],
+                                              device float* output [[buffer(6)]],
+                                              device atomic_uint* error [[buffer(7)]],
+                                              constant PrefillMixtureBatchArgs& args [[buffer(8)]],
+                                              uint2 group [[threadgroup_position_in_grid]],
+                                              ushort tid [[thread_index_in_threadgroup]]) {
+    const uint col4 = (group.x * 128u + uint(tid)) * 4u;
+    const uint row = group.y;
+    if (row >= args.tokens || col4 >= args.channels) return;
+    const float slogit = shared_logit[row];
+    if (!isfinite(slogit)) { atomic_fetch_or_explicit(error, 1u, memory_order_relaxed); return; }
+    device const float* row_experts = experts + ulong(row) * ulong(args.selected) * ulong(args.channels);
+    device const float* row_weights = weights + ulong(row) * ulong(args.selected);
+    device const float* row_shared = shared + ulong(row) * ulong(args.channels);
+    const float sgate = sigmoid_value(slogit);
+    float4 value = float4(*reinterpret_cast<device const packed_float4*>(row_shared + col4)) * sgate;
+    uint bad_w = 0u;
+    if (args.reserved != 0u) {
+        device const ushort* exp_bf16 = reinterpret_cast<device const ushort*>(experts) +
+            ulong(row) * ulong(args.selected) * ulong(args.channels) + col4;
+        if (args.selected == 10u) {
+            #pragma unroll
+            for (uint route = 0u; route < 10u; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_w = 1u;
+                const ushort4 u = *reinterpret_cast<device const ushort4*>(exp_bf16 + ulong(route) * args.channels);
+                const float4 ev(as_type<float>(uint(u.x) << 16u), as_type<float>(uint(u.y) << 16u),
+                                as_type<float>(uint(u.z) << 16u), as_type<float>(uint(u.w) << 16u));
+                value += w * ev;
+            }
+        } else {
+            for (uint route = 0u; route < args.selected; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_w = 1u;
+                const ushort4 u = *reinterpret_cast<device const ushort4*>(exp_bf16 + ulong(route) * args.channels);
+                const float4 ev(as_type<float>(uint(u.x) << 16u), as_type<float>(uint(u.y) << 16u),
+                                as_type<float>(uint(u.z) << 16u), as_type<float>(uint(u.w) << 16u));
+                value += w * ev;
+            }
+        }
+    } else {
+        device const float* exp_ch = row_experts + col4;
+        if (args.selected == 10u) {
+            #pragma unroll
+            for (uint route = 0u; route < 10u; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_w = 1u;
+                const float4 ev = float4(*reinterpret_cast<device const packed_float4*>(exp_ch + ulong(route) * args.channels));
+                value += w * ev;
+            }
+        } else {
+            for (uint route = 0u; route < args.selected; ++route) {
+                const float w = row_weights[route];
+                if (!isfinite(w) || w < 0.0f) bad_w = 1u;
+                const float4 ev = float4(*reinterpret_cast<device const packed_float4*>(exp_ch + ulong(route) * args.channels));
+                value += w * ev;
+            }
+        }
+    }
+    if (!all(isfinite(value))) {
+        atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+        return;
+    }
+    const float4 sc4 = float4(*reinterpret_cast<device const packed_float4*>(scales + ulong(row) * 4ul));
+    const ulong row_base = ulong(row) * 4ul * ulong(args.channels);
+    #pragma unroll
+    for (uint branch = 0u; branch < 4u; ++branch) {
+        const ulong off = row_base + ulong(branch) * ulong(args.channels) + col4;
+        const float4 st = float4(*reinterpret_cast<device const packed_float4*>(streams + off));
+        const float4 out4 = st + sc4[branch] * value;
+        if (!all(isfinite(out4))) bad_w = 1u;
+        *reinterpret_cast<device packed_float4*>(output + off) = packed_float4(out4);
+    }
+    if (bad_w) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
 }
 #endif

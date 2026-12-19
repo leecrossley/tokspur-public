@@ -11,18 +11,26 @@ namespace tokspur {
 namespace {
 void need(bool x,const char* why){if(!x)throw FormatError(why);}
 std::array<uint64_t,18> counts(GdnShape s,uint32_t n,GdnChunkMode mode){
-    const auto raw=gdn_qkv_count(s),q=uint64_t(s.value_heads)*128,v=uint64_t(s.value_heads)*s.value_width,h=uint64_t(s.value_heads);
-    std::array<uint64_t,18> c{raw*n,raw*n,q*n,q*n,v*n,v*n,h*n,h*n,h*n,h*n,v*n,v*n};
+    const bool compact_4k=(n>2048u && mode==GdnChunkMode::fused);
+    const auto raw=gdn_qkv_count(s),q=uint64_t(compact_4k?s.key_heads:s.value_heads)*128,v=uint64_t(s.value_heads)*s.value_width,h=uint64_t(s.value_heads);
+    std::array<uint64_t,18> c{raw*n,n>2048u?0ull:raw*n,q*n,q*n,v*n,v*n,compact_4k?0ull:h*n,compact_4k?0ull:h*n,h*n,h*n,v*n,v*n};
     if(mode==GdnChunkMode::cs64){c[12]=h*64;c[13]=c[14]=h*64*64;c[15]=64*v;c[16]=c[17]=gdn_state_count(s);}return c;
 }
 GdnChunkParams params(GdnShape s,GdnPolicy policy,uint32_t rows){GdnChunkParams p{};p.rows=rows;p.columns=s.channels;p.heads=s.value_heads;p.key_heads=s.key_heads;p.key_width=s.key_width;p.value_width=s.value_width;p.query_scale=policy.query_scale;p.l2_epsilon=policy.l2_epsilon;p.rms_epsilon=policy.rms_epsilon;p.l2_mode=uint32_t(policy.l2_mode);p.input_stride=uint64_t(s.value_heads)*128*4;p.output_stride=p.auxiliary_stride=uint64_t(s.value_heads)*s.value_width*4;p.gate_stride=uint64_t(s.value_heads)*4;return p;}
-void emit(MetalGraph& g,GdnChunkOp op,GdnChunkParams p,std::initializer_list<std::pair<uint32_t,GpuView>> views){GdnChunkDispatch d{};d.op=op;d.params=p;for(const auto&[index,v]:views)d.buffers.at(index)=v;validate_gdn_chunk_dispatch(d,g.prefill_dense_nax());g.gdn_chunk(d);}
+bool gdn_allow_4k(const MetalGraph& g) {
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+    return g.prefill_dense_nax() && g.prefill_nax_4k();
+#else
+    static_cast<void>(g); return false;
+#endif
+}
+void emit(MetalGraph& g,GdnChunkOp op,GdnChunkParams p,std::initializer_list<std::pair<uint32_t,GpuView>> views){GdnChunkDispatch d{};d.op=op;d.params=p;for(const auto&[index,v]:views)d.buffers.at(index)=v;validate_gdn_chunk_dispatch(d,g.prefill_dense_nax(),gdn_allow_4k(g));g.gdn_chunk(d);}
 void exact(GpuView v,uint64_t n){need(v.owner && v.bytes==n,"GDN chunk buffer geometry");}
 void abort(MetalGraph& g){try{g.abort();}catch(const FormatError&) {}}
 }
 std::array<GpuView,18> GdnChunkScratch::views()const{return {projected,convolved,query,key,value,z,alpha,beta_logits,log_decay,beta,raw,gated,prefix,lower,attention,residual,state_a,state_b};}
 GdnChunkScratch allocate_gdn_chunk_scratch(MetalGraph& g,GdnShape s,uint32_t capacity,GdnChunkMode mode,GpuView arena){
-    const auto budget=gdn_chunk_bytes(s,capacity,mode,g.prefill_dense_nax());const auto n=counts(s,capacity,mode);std::array<GpuView,18> views{};
+    const auto budget=gdn_chunk_bytes(s,capacity,mode,g.prefill_dense_nax(),gdn_allow_4k(g));const auto n=counts(s,capacity,mode);std::array<GpuView,18> views{};
     if(arena.owner){
         need(arena.bytes>=budget.total,"GDN chunk scratch arena size");
         uint64_t offset=0;
@@ -41,9 +49,9 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
 #ifndef TOKSPUR_PRIVATE_GDN_LEGACY_BATCH
         need(!legacy_order,"old-order recurrence is not compiled");
 #endif
-        const bool allow_2k = g.prefill_dense_nax();
-        validate_gdn_policy(policy);static_cast<void>(gdn_chunk_bytes(shape,s.capacity,mode,allow_2k));need(q8 && input.rows==output.rows && input.rows<=s.capacity && input.columns==shape.channels && output.columns==shape.channels,"GDN chunk rows/projector");
-        static_cast<void>(gdn_chunk_row_extent(input,allow_2k));static_cast<void>(gdn_chunk_row_extent(output,allow_2k));
+        const bool allow_2k = g.prefill_dense_nax(), allow_4k = gdn_allow_4k(g);
+        validate_gdn_policy(policy);static_cast<void>(gdn_chunk_bytes(shape,s.capacity,mode,allow_2k,allow_4k));need(q8 && input.rows==output.rows && input.rows<=s.capacity && input.columns==shape.channels && output.columns==shape.channels,"GDN chunk rows/projector");
+        static_cast<void>(gdn_chunk_row_extent(input,allow_2k,allow_4k));static_cast<void>(gdn_chunk_row_extent(output,allow_2k,allow_4k));
         const auto n=counts(shape,s.capacity,mode);const auto views=s.views();for(size_t i=0;i<n.size();++i){if(n[i])exact(views[i],checked_mul(n[i],4));else need(!views[i].owner && !views[i].bytes,"unexpected GDN CS64 scratch");}
         exact(accepted.matrix,gdn_state_count(shape)*4);exact(candidate.matrix,accepted.matrix.bytes);exact(accepted.convolution,gdn_qkv_count(shape)*12);exact(candidate.convolution,accepted.convolution.bytes);
         exact(w.convolution,gdn_qkv_count(shape)*16);exact(w.negative_rates,uint64_t(shape.value_heads)*4);exact(w.dt_bias,w.negative_rates.bytes);exact(w.gains,uint64_t(shape.value_width)*4);need((w.alpha.encoding==0 || w.alpha.encoding==30) && w.beta.encoding==w.alpha.encoding,"GDN alpha/beta must remain F32 or BF16");
@@ -133,7 +141,7 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
                 {
                     d.params.mode = 1;
                     d.params.input_stride = uint64_t(shape.key_heads) * 128 * 4;
-                    validate_gdn_chunk_dispatch(d, g.prefill_dense_nax());
+                    validate_gdn_chunk_dispatch(d, g.prefill_dense_nax(), gdn_allow_4k(g));
                     g.gdn_chunk(d);
                 }
                 offset += lane.rows;
@@ -158,7 +166,10 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
 
         }
         TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","core",{rows,shape.value_heads,shape.key_width,shape.value_width});
-        p=params(shape,policy,rows);p.input_stride=p.auxiliary_stride=p.output_stride=uint64_t(v)*4;emit(g,GdnChunkOp::rms_gate,p,{{0,s.raw},{1,w.gains},{2,s.z},{3,s.gated}});
+        const bool skip_gated_f32 = allow_multiseg && (sequences.empty() || !g.verify_nax_active()) &&
+            w.output.encoding == 8 && g.can_emit_gdn_gated_bf16(v, rows) && g.dense_mm_q8_dispatches(v) == 2u &&
+            s.raw.slot != s.gated.slot;
+        p=params(shape,policy,rows);p.mode=skip_gated_f32?1u:0u;p.input_stride=p.auxiliary_stride=p.output_stride=uint64_t(v)*4;emit(g,GdnChunkOp::rms_gate,p,{{0,s.raw},{1,w.gains},{2,s.z},{3,s.gated}});
 
         TOKSPUR_OPERATOR_CHECKPOINT(g,"gdn","rms_gate",{rows,v,0,0});
 #if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)

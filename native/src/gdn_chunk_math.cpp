@@ -31,8 +31,8 @@ namespace tokspur {
 namespace {
 void need(bool x, const char* why) { if (!x) throw FormatError(why); }
 uint32_t ceildiv(uint64_t n, uint32_t d) { need(n && n <= UINT32_MAX, "GDN chunk grid bound"); return uint32_t((n+d-1)/d); }
-uint64_t extent(uint32_t n, uint32_t columns, uint64_t stride, bool allow_nax_2k = false) {
-    const uint32_t max_rows = allow_nax_2k ? 2048u : 512u;
+uint64_t extent(uint32_t n, uint32_t columns, uint64_t stride, bool allow_nax_2k = false, bool allow_nax_4k = false) {
+    const uint32_t max_rows = (allow_nax_2k && allow_nax_4k) ? 4096u : (allow_nax_2k ? 2048u : 512u);
     need(n && n <= max_rows && columns && columns <= 65536 && stride % 4 == 0 && stride >= uint64_t(columns)*4, "GDN chunk row geometry");
     return checked_add(checked_mul(n-1,stride),uint64_t(columns)*4);
 }
@@ -41,7 +41,7 @@ bool overlap(GpuView a, GpuView b) {
 }
 void finite(std::span<const double> x) { for (double v:x) need(std::isfinite(v),"nonfinite GDN chunk reference"); }
 }
-uint64_t gdn_chunk_row_extent(GpuRowsF32 x, bool allow_nax_2k) { const auto n=extent(x.rows,x.columns,x.stride_bytes,allow_nax_2k); need(x.view.owner && x.view.offset%4==0 && x.view.bytes>=n,"GDN chunk row view extent"); return n; }
+uint64_t gdn_chunk_row_extent(GpuRowsF32 x, bool allow_nax_2k, bool allow_nax_4k) { const auto n=extent(x.rows,x.columns,x.stride_bytes,allow_nax_2k,allow_nax_4k); need(x.view.owner && x.view.offset%4==0 && x.view.bytes>=n,"GDN chunk row view extent"); return n; }
 GdnChunkSpec gdn_chunk_spec(const GdnChunkDispatch& d) {
     const auto& p=d.params;
     switch(d.op) {
@@ -62,16 +62,17 @@ GdnChunkSpec gdn_chunk_spec(const GdnChunkDispatch& d) {
     }
     throw FormatError("unknown GDN chunk dispatch");
 }
-void validate_gdn_chunk_dispatch(const GdnChunkDispatch& d, bool allow_nax_2k) {
+void validate_gdn_chunk_dispatch(const GdnChunkDispatch& d, bool allow_nax_2k, bool allow_nax_4k) {
     const auto& p=d.params;
-    const uint32_t max_rows = allow_nax_2k ? 2048u : 512u;
+    const bool allow_4k = allow_nax_2k && allow_nax_4k;
+    const uint32_t max_rows = allow_4k ? 4096u : (allow_nax_2k ? 2048u : 512u);
     need(p.rows && p.rows<=max_rows && !p.reserved && p.reserved_float==0,"GDN chunk row count/reserved fields");
     const auto spec=gdn_chunk_spec(d);
     const auto minimum_aligned=[&](uint32_t b,uint64_t n,uint64_t align){const auto v=d.buffers[b];need(v.owner && v.offset%align==0 && v.bytes>=n,"GDN chunk buffer extent"); checked_add(v.offset,v.bytes);};
     const auto minimum=[&](uint32_t b,uint64_t n){minimum_aligned(b,n,4);};
     const auto exact_aligned=[&](uint32_t b,uint64_t n,uint64_t align){minimum_aligned(b,n,align);need(d.buffers[b].bytes==n,"GDN chunk exact buffer extent");};
     const auto exact=[&](uint32_t b,uint64_t n){exact_aligned(b,n,4);};
-    const auto rows=[&](uint32_t b,uint32_t columns,uint64_t stride){minimum(b,extent(p.rows,columns,stride,allow_nax_2k));};
+    const auto rows=[&](uint32_t b,uint32_t columns,uint64_t stride){minimum(b,extent(p.rows,columns,stride,allow_nax_2k,allow_4k));};
     if(d.op==GdnChunkOp::projection_f32){
         need(p.columns && p.columns<=65536 && p.outputs && p.outputs<=65536,"GDN F32 projection geometry");
         exact(0,checked_mul(checked_mul(p.columns,p.outputs),4));rows(1,p.columns,p.input_stride);rows(2,p.outputs,p.output_stride);
@@ -107,7 +108,7 @@ void validate_gdn_chunk_dispatch(const GdnChunkDispatch& d, bool allow_nax_2k) {
             const uint32_t qk_in=(p.mode?p.key_heads:p.heads)*128;
             exact(0,state);rows(1,qk_in,p.input_stride);rows(2,qk_in,p.input_stride);rows(3,v,p.auxiliary_stride);rows(4,p.heads,p.gate_stride);rows(5,p.heads,p.gate_stride);exact(6,state);rows(8,v,p.output_stride);break;}
         case GdnChunkOp::rms_gate:
-            need(std::isfinite(p.rms_epsilon) && p.rms_epsilon>0,"GDN chunk RMS epsilon");rows(0,v,p.input_stride);exact(1,uint64_t(p.value_width)*4);rows(2,v,p.auxiliary_stride);rows(3,v,p.output_stride);break;
+            need(p.mode<=1 && std::isfinite(p.rms_epsilon) && p.rms_epsilon>0,"GDN chunk RMS epsilon");rows(0,v,p.input_stride);exact(1,uint64_t(p.value_width)*4);rows(2,v,p.auxiliary_stride);rows(3,v,p.output_stride);break;
         case GdnChunkOp::prefix64:case GdnChunkOp::coefficients64:case GdnChunkOp::solve64:case GdnChunkOp::emit64:
             need(p.count && p.count<=64 && p.offset<p.rows && p.count<=p.rows-p.offset,"GDN CS64 active microchunk");
             if(d.op==GdnChunkOp::prefix64){rows(0,p.heads,p.gate_stride);exact(1,prefix);}
@@ -123,11 +124,14 @@ void validate_gdn_chunk_dispatch(const GdnChunkDispatch& d, bool allow_nax_2k) {
         if(spec.writes&(1u<<i))for(uint32_t j=0;j<d.buffers.size();++j)if(j!=i && (used&(1u<<j)))need(!overlap(d.buffers[i],d.buffers[j]),"GDN chunk overlapping live buffers");
     }
 }
-GdnChunkBytes gdn_chunk_bytes(GdnShape s,uint32_t n,GdnChunkMode mode,bool allow_nax_2k){
-    const uint32_t max_rows = allow_nax_2k ? 2048u : 512u;
+GdnChunkBytes gdn_chunk_bytes(GdnShape s,uint32_t n,GdnChunkMode mode,bool allow_nax_2k,bool allow_nax_4k){
+    const uint32_t max_rows = (allow_nax_2k && allow_nax_4k) ? 4096u : (allow_nax_2k ? 2048u : 512u);
     validate_gdn_shape(s);need(n && n<=max_rows && s.key_width==128 && s.value_heads<=48 && s.value_width<=128 && s.kernel==4 && uint32_t(mode)<=1,"GDN chunk allocation shape");
-    const auto raw=gdn_qkv_count(s),v=uint64_t(s.value_heads)*s.value_width,qk=uint64_t(s.value_heads)*128;
-    const uint64_t rows=checked_mul(checked_mul(2*raw+2*qk+4*v+4*s.value_heads,n),4);
+    const bool compact_4k = (n > 2048u && mode == GdnChunkMode::fused);
+    const auto raw=gdn_qkv_count(s),v=uint64_t(s.value_heads)*s.value_width,qk=uint64_t(compact_4k?s.key_heads:s.value_heads)*128;
+    const uint64_t raw_mult = n > 2048u ? 1ull : 2ull;
+    const uint64_t gate_mult = compact_4k ? 2ull : 4ull;
+    const uint64_t rows=checked_mul(checked_mul(raw_mult*raw+2*qk+4*v+gate_mult*s.value_heads,n),4);
     const uint64_t recurrence=mode==GdnChunkMode::cs64?checked_mul(uint64_t(s.value_heads)*64+2ull*s.value_heads*64*64+64*v+2*gdn_state_count(s),4):0;
     return {rows,recurrence,checked_add(rows,recurrence)};
 }

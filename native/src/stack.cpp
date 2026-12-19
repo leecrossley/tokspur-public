@@ -499,14 +499,20 @@ struct TextStack::Impl {
         require(uint32_t(mode) <= uint32_t(StackExecution::recurrent_replay), "unsupported stack execution mode");
         require(!hc_q8_splits || (mode == StackExecution::direct && !reuse),
             "HC Q8 split policy requires direct execution without known residual reuse");
+        const bool allow_known_4k =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            g.prefill_nax_4k();
+#else
+            false;
+#endif
         require(known == 0 || known == 8
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
-            || known == 512 || known == 1024 || known == 2048
+            || known == 512 || known == 1024 || known == 2048 || (allow_known_4k && known == 4096)
 #endif
             , "unsupported explicit known-token capacity");
         require(!reuse || known == 8
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-            || known == 512 || known == 1024 || known == 2048
+            || known == 512 || known == 1024 || known == 2048 || (allow_known_4k && known == 4096)
 #endif
             , "residual reuse requires a supported fixed known-token capacity");
         if (known) check_known_policy();
@@ -699,9 +705,15 @@ struct TextStack::Impl {
             || verification8_branch_reuse
 #endif
             ;
+        const bool allow_known_4k =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            g.prefill_nax_4k();
+#else
+            false;
+#endif
         require(verification8 && !verification && history && (known_capacity == 8
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-            || ((known_capacity == 512 || known_capacity == 1024 || known_capacity == 2048) && chunked)
+            || ((known_capacity == 512 || known_capacity == 1024 || known_capacity == 2048 || (allow_known_4k && known_capacity == 4096)) && chunked)
 #endif
             ) &&
             residual_reuse == verification8->residual_reuse && g.kernel_policy() == verification8->kernel_policy,
@@ -749,7 +761,13 @@ struct TextStack::Impl {
         const auto width = uint64_t(shape.residual.branches) * shape.residual.channels;
         const auto streams = checked_mul(known_capacity, width);
         const auto embeddings = checked_mul(known_capacity, shape.memory.embedding);
-        require(streams <= 33'554'432 && embeddings <= 33'554'432,
+        const uint64_t max_known_floats =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            g.prefill_nax_4k() ? 67'108'864ull : 33'554'432ull;
+#else
+            33'554'432ull;
+#endif
+        require(streams <= max_known_floats && embeddings <= max_known_floats,
             "known-token row storage exceeds bounded scratch");
         known_host_streams.resize(streams, 0);
         known_streams = zeros(streams, "known-token branch streams");
@@ -1163,6 +1181,35 @@ struct TextStack::Impl {
         }
         return count;
     }
+#ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+    bool chunked_interlayer_prenorm_fused(size_t i, uint32_t steps) const {
+        if (!chunked || i == 0 || i >= weights.layers.size()) return false;
+        if (i == shape.memory_layer && weights.memory.key.view.owner) return false;
+#ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
+        if (known_layer_submit) return false;
+#endif
+#ifdef TOKSPUR_PRIVATE_ROUTE_ATTRIBUTION
+        if (g.route_attribution_enabled() && prefix == 0 && steps >= 2) return false;
+#endif
+#if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_GDN_PORTED)
+        if (chunked->mode == GdnChunkMode::fused && g.gdn_route_attribution_prefill(prefix, steps) &&
+            (std::holds_alternative<RecurrentWeights>(weights.layers[i - 1]) ||
+             std::holds_alternative<RecurrentWeights>(weights.layers[i]))) {
+            return false;
+        }
+#endif
+        if (shape.residual.branches != 4 || shape.residual.channels != 2560 ||
+            steps > chunked->moe.capacity || steps > chunked->layer.residual.capacity) {
+            return false;
+        }
+        if (!can_fuse_moe_mixture_hc_write(g, shape.experts, 4, 2560, steps) ||
+            !g.can_fuse_hc_rms_inject_bf16(10240, steps)) {
+            return false;
+        }
+        const auto& next_read = std::visit([](const auto& lw) -> const ResidualWeights& { return lw.attention_read; }, weights.layers[i]);
+        return next_read.inject.encoding == 0;
+    }
+#endif
     uint64_t known_dispatches(uint32_t steps) const {
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
         if (chunked) {
@@ -1171,7 +1218,8 @@ struct TextStack::Impl {
                 ? uint64_t((steps + ple_cap - 1) / ple_cap) * (g.dense_mm_q8_dispatches(shape.memory.embedding) + 6ull)
                 : uint64_t(steps) * ple_dispatches();
             uint64_t count = ple_total + final_dispatches();
-            for (const auto& layer : weights.layers) {
+            for (size_t i = 0; i < weights.layers.size(); ++i) {
+                const auto& layer = weights.layers[i];
                 if (const auto* w = std::get_if<RecurrentWeights>(&layer)) {
                     const auto layer_count = gdn_prefill_layer_dispatches(g, *w, {shape.residual, shape.recurrent, shape.experts}, steps, chunked->mode);
                     count += layer_count;
@@ -1181,6 +1229,7 @@ struct TextStack::Impl {
 #endif
                 } else count += attention_prefill_dispatches(g, std::get<AttentionLayerWeights>(layer),
                     {shape.residual, shape.attention, shape.experts}, prefix, steps);
+                if (chunked_interlayer_prenorm_fused(i, steps)) --count;
             }
 #ifdef TOKSPUR_PRIVATE_ROUTE_ATTRIBUTION
             if (g.route_attribution_enabled() && prefix == 0 && steps >= 2) {
@@ -1490,19 +1539,39 @@ struct TextStack::Impl {
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
         if (chunked) {
             const GpuRowsF32 in{input, steps, uint32_t(width), width * 4}, out{output, steps, uint32_t(width), width * 4};
+            const bool prenormed_in = chunked_interlayer_prenorm_fused(i, steps);
+            const bool fuse_next_out = (i + 1 < weights.layers.size()) && chunked_interlayer_prenorm_fused(i + 1, steps);
+            NextLayerHcPrenorm next_hc{};
+            if (fuse_next_out) {
+                const auto& next_read = std::visit([](const auto& lw) -> const ResidualWeights& { return lw.attention_read; }, weights.layers[i + 1]);
+                const float next_eps = std::holds_alternative<RecurrentWeights>(weights.layers[i + 1])
+                    ? policy.recurrent.rms_epsilon : policy.attention.rms_epsilon;
+                const bool next_bf16_only = prefill_residual_emits_input_bf16(g, next_read, shape.residual, steps);
+                next_hc = {
+                    next_read.gains,
+                    next_read.inject.view,
+                    g.slice(chunked->layer.residual.rows.normalized, 0, uint64_t(steps) * width * 4),
+                    g.slice(chunked->layer.residual.rows.inject_logits, 0, uint64_t(steps) * shape.residual.branches * 4),
+                    next_eps,
+                    next_bf16_only,
+                };
+            }
+            const NextLayerHcPrenorm* next_ptr = fuse_next_out ? &next_hc : nullptr;
             const auto encode_layer = [&] {
             if (const auto* w = std::get_if<RecurrentWeights>(&weights.layers[i])) {
                 const auto& state = std::get<RecurrentPair>(states[i]);
                 encode_gdn_prefill_layer(g, *w, chunked->layer, chunked->gdn, chunked->moe, state.current, state.next, in, out,
                     {shape.residual, shape.recurrent, shape.experts}, policy.recurrent, policy.router, policy.normalize_selected,
                     chunked->mode, std::get<GdnPrefillLayouts>(chunked->layouts[i]), chunked->legacy_order,
-                    chunked->gdn_work.matrix.owner ? &chunked->gdn_work : nullptr, mixed_attention_tap(i, steps, true));
+                    chunked->gdn_work.matrix.owner ? &chunked->gdn_work : nullptr, mixed_attention_tap(i, steps, true),
+                    {}, prenormed_in, next_ptr);
             } else {
                 const auto& state = std::get<AttentionPair>(states[i]);
                 encode_attention_prefill(g, std::get<AttentionLayerWeights>(weights.layers[i]), chunked->layer, chunked->qsa,
                     chunked->moe, state.cache, state.current, state.next, in, out, prefix,
                     {shape.residual, shape.attention, shape.experts}, policy.attention, policy.router, policy.normalize_selected,
-                    std::get<AttentionPrefillLayouts>(chunked->layouts[i]), known_index_work);
+                    std::get<AttentionPrefillLayouts>(chunked->layouts[i]), known_index_work,
+                    {}, prenormed_in, next_ptr);
             }
             };
 #ifdef TOKSPUR_PRIVATE_ROUTE_ATTRIBUTION
@@ -2131,8 +2200,14 @@ void TextStack::prepare_chunked_prefill(GdnChunkMode mode, uint64_t budget, bool
         false;
 #endif
     const bool nax_2k = p.g.prefill_dense_nax() && grouped_nax;
-    const uint64_t max_budget = (p.known_capacity >= 1024 || p.g.prefill_dense_nax() || grouped_nax) ? (1792ull << 20) : (1024ull << 20);
-    require(!p.chunked && !p.prefix && (p.known_capacity == 512 || p.known_capacity == 1024 || p.known_capacity == 2048) && p.execution == StackExecution::direct &&
+    const bool nax_4k =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        nax_2k && p.g.prefill_nax_4k();
+#else
+        false;
+#endif
+    const uint64_t max_budget = nax_4k ? (3072ull << 20) : ((p.known_capacity >= 1024 || p.g.prefill_dense_nax() || grouped_nax) ? (1792ull << 20) : (1024ull << 20));
+    require(!p.chunked && !p.prefix && (p.known_capacity == 512 || p.known_capacity == 1024 || p.known_capacity == 2048 || (nax_4k && p.known_capacity == 4096)) && p.execution == StackExecution::direct &&
 #ifndef TOKSPUR_PRIVATE_HTTP_PREFILL512
         !p.residual_reuse &&
 #endif
@@ -2174,8 +2249,9 @@ void TextStack::prepare_chunked_prefill(GdnChunkMode mode, uint64_t budget, bool
         before = p.g.memory().live_bytes;
     }
     const uint32_t prefill_cap = p.known_capacity;
-    const uint32_t chunk_cap = nax_2k ? prefill_cap : std::min(prefill_cap, 512u);
-    const auto gdn_bytes = gdn_chunk_bytes(p.shape.recurrent, chunk_cap, mode, nax_2k).total;
+    const uint32_t gdn_chunk_cap = (nax_4k && mode == GdnChunkMode::fused && !legacy_order) ? std::min(prefill_cap, 4096u) : (nax_2k ? std::min(prefill_cap, 2048u) : std::min(prefill_cap, 512u));
+    const uint32_t chunk_cap = nax_2k ? std::min(prefill_cap, 2048u) : std::min(prefill_cap, 512u);
+    const auto gdn_bytes = gdn_chunk_bytes(p.shape.recurrent, gdn_chunk_cap, mode, nax_2k, nax_4k).total;
     const auto qsa_plan = qsa_prefill_plan(0, chunk_cap, chunk_cap, p.shape.attention, nax_2k);
     const uint64_t q_count = p.shape.attention.query_heads * p.shape.attention.head_width, k_count = p.shape.attention.kv_heads * p.shape.attention.head_width, iq_count = p.shape.attention.index_heads * p.shape.attention.index_width;
     const uint64_t pool_rows = (chunk_cap + 3) / 4, stripe_n = std::min(chunk_cap, 32u), tiles = (p.shape.attention.token_budget + 3 + 127) / 128;
@@ -2190,14 +2266,14 @@ void TextStack::prepare_chunked_prefill(GdnChunkMode mode, uint64_t budget, bool
 
     store->prefill_core_arena = store->zeros(core_arena_bytes, "prefill core arena");
     store->layer = allocate_prefill_layer_scratch(p.g, p.shape.residual, prefill_cap); store->keep(store->layer.views());
-    store->gdn = allocate_gdn_chunk_scratch(p.g, p.shape.recurrent, chunk_cap, mode, store->prefill_core_arena);
+    store->gdn = allocate_gdn_chunk_scratch(p.g, p.shape.recurrent, gdn_chunk_cap, mode, store->prefill_core_arena);
     store->qsa = allocate_qsa_prefill_scratch(p.g, p.shape.attention, chunk_cap, store->prefill_core_arena);
-    if (prefill_cap > chunk_cap) {
+    if (prefill_cap > gdn_chunk_cap) {
         store->gdn_work = allocate_gdn_state(p.g, p.shape.recurrent);
         store->keep(store->gdn_work.views());
     }
     const uint32_t moe_cap = grouped_nax ? prefill_cap : std::min(prefill_cap, uint32_t(10240 / p.shape.experts.selected));
-    store->moe = allocate_moe_mm_many_scratch(p.g, p.shape.experts, moe_cap, grouped_nax); store->keep(store->moe.views());
+    store->moe = allocate_moe_mm_many_scratch(p.g, p.shape.experts, moe_cap, grouped_nax, nax_4k); store->keep(store->moe.views());
     for (size_t i = 0; i < p.weights.layers.size(); ++i) {
         if (!candidate_prefill) prepare_layer(i);
         if (!std::holds_alternative<RecurrentWeights>(p.weights.layers[i])) {
@@ -3017,10 +3093,16 @@ void TextStack::prepare_sampled_verification2(uint64_t budget
         || bool(p.dflash_tap)
 #endif
         ;
+    const bool allow_known_4k =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        p.g.prefill_nax_4k();
+#else
+        false;
+#endif
     require(has_verify_tap && !p.sampled_verification_prepared && !p.preparing_sampled_verification &&
         !p.checkpoints && !p.verification && !p.verification8 && !p.prefix && (p.known_capacity == 8
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-        || ((p.known_capacity == 512 || p.known_capacity == 1024 || p.known_capacity == 2048) && p.chunked && p.residual_reuse)
+        || ((p.known_capacity == 512 || p.known_capacity == 1024 || p.known_capacity == 2048 || (allow_known_4k && p.known_capacity == 4096)) && p.chunked && p.residual_reuse)
 #endif
         ),
         "sampled verification requires final HC or DFlash tap and empty exclusive capacity8 stack");
@@ -3121,6 +3203,12 @@ void TextStack::prepare_sampled_verification16(uint64_t budget
         || bool(p.dflash_tap)
 #endif
         ;
+    const bool allow_known_4k =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        p.g.prefill_nax_4k();
+#else
+        false;
+#endif
     require(has_verify_tap && (!p.final_hc_tap || p.final_hc_tap->capacity >= 16) &&
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         (!p.dflash_tap || p.dflash_tap->verify_capacity >= 16) &&
@@ -3128,7 +3216,7 @@ void TextStack::prepare_sampled_verification16(uint64_t budget
         !p.sampled_verification_prepared && !p.preparing_sampled_verification &&
         !p.checkpoints && !p.verification && !p.verification8 && !p.prefix && (p.known_capacity == 8
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-        || ((p.known_capacity == 512 || p.known_capacity == 1024 || p.known_capacity == 2048) && p.chunked && p.residual_reuse)
+        || ((p.known_capacity == 512 || p.known_capacity == 1024 || p.known_capacity == 2048 || (allow_known_4k && p.known_capacity == 4096)) && p.chunked && p.residual_reuse)
 #endif
         ),
         "sampled verification16 requires capacity>=16 final HC or DFlash tap and empty exclusive stack");
@@ -3589,9 +3677,15 @@ void TextStack::prepare_transient_verification8_impl(uint64_t budget
         || p.verification8_branch_reuse
 #endif
         ;
+    const bool allow_known_4k =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        p.g.prefill_nax_4k();
+#else
+        false;
+#endif
     require(!p.verification8 && !p.verification && history && !p.prefix && (p.known_capacity == 8
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-        || ((p.known_capacity == 512 || p.known_capacity == 1024 || p.known_capacity == 2048) && p.chunked && p.preparing_sampled_verification)
+        || ((p.known_capacity == 512 || p.known_capacity == 1024 || p.known_capacity == 2048 || (allow_known_4k && p.known_capacity == 4096)) && p.chunked && p.preparing_sampled_verification)
 #endif
         ) &&
         !p.hc_q8_splits && budget && budget <= budget_limit,

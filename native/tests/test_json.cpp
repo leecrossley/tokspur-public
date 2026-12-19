@@ -57,6 +57,51 @@ void basics() {
     rejected([&] { static_cast<void>(tokspur::Json(std::string("\x80", 1)).dump()); });
 }
 
+void array_numbers() {
+    // Cross both sides of the compact representation, including a copy.
+    const std::string words[] = {"0", "1", "10", "101", "248319", "999999999", "1000000000",
+                                 "18446744073709551615", "1.00", "1e0", "0.2", "-0"};
+    std::string input = "[";
+    for (const auto& word : words) {
+        if (input.size() > 1) input += ',';
+        input += word;
+    }
+    input += ']';
+    const auto parsed = tokspur::parse_json(input);
+    const auto copy = parsed;
+    require(copy.dump() == input, "mixed integer spellings survive a copy");
+    for (size_t i = 0; i < std::size(words); ++i) {
+        const auto& entry = copy.array().at(i);
+        require(entry.kind() == tokspur::Json::Kind::number && entry.number_lexeme() == words[i],
+                "array number kind and spelling");
+        if (i < 8) require(entry.unsigned_integer() == tokspur::parse_json(words[i]).unsigned_integer(),
+                           "array and scalar unsigned integers differ");
+        else rejected([&] { static_cast<void>(entry.unsigned_integer()); });
+    }
+    for (auto text : {"[01]", "[00,1]", "[0e]", "[1.]", "[3a]", "[1,2", "[123456789e-]"})
+        rejected([&] { tokspur::parse_json(text); });
+}
+
+void long_arrays() {
+    std::string prefix = "[";
+    for (size_t i = 0; i < 4096; ++i) prefix += "248319,";
+    std::string ids = prefix;
+    for (size_t i = 0; i < 4096; ++i) ids += "0,";
+    ids += "7]";
+    const tokspur::JsonLimits exact{ids.size(), 8194, 1};
+    const auto parsed = tokspur::parse_json(ids, exact);
+    require(parsed.array().size() == 8193 && parsed.dump() == ids, "long token array round trip");
+    rejected([&] { tokspur::parse_json(ids, {ids.size(), 8193, 1}); });
+    rejected([&] { tokspur::parse_json(ids, {ids.size() - 1, 8194, 1}); });
+    rejected([&] { tokspur::parse_json(ids, {ids.size(), 8194, 0}); });
+    rejected([&] { tokspur::parse_json(prefix + "[1]]", {ids.size(), 8194, 1}); });
+    for (auto suffix : {"00]", "1e+]", "23,]", ",1]", "4.", "2", ""})
+        rejected([&] { tokspur::parse_json(prefix + suffix); });
+    const std::string mixed = "3.500,4e+1,-6,[0],true,null]";
+    require(tokspur::parse_json(prefix + mixed).dump() == prefix + mixed, "mixed array lexemes");
+    require(tokspur::parse_json(prefix + " 7, 8 ]").dump() == prefix + "7,8]", "array spaces");
+}
+
 void generated() {
     std::mt19937 random(0x6a736f6e);
     for (size_t run = 0; run < 5000; ++run) {
@@ -77,6 +122,8 @@ void generated() {
 int main() {
     try {
         basics();
+        array_numbers();
+        long_arrays();
         generated();
         std::cout << "Owned JSON checks passed: " << checks << '\n';
     } catch (const std::exception& error) {

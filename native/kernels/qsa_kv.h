@@ -31,13 +31,21 @@ inline ushort read(device const ushort* source, ulong index, bool compact) {
 inline ushort4 decode4(device const ushort* row, ushort base, uint bytes, uint exponents) {
     const ushort4 lo = ushort4(as_type<uchar4>(bytes));
     const ushort4 exp = ushort4((uint4(exponents) >> uint4(0, 4, 8, 12)) & 15u);
-    ushort4 values = ((lo & 128u) << 8) | (base + (exp << 7)) | (lo & 127u);
-    if (any(exp == 15)) {
+    const ushort4 sign = (lo & 128u) << 8;
+    const ushort4 idx = lo & 15u;
+    const bool4 esc = (exp == 15u);
+    ushort4 values = select(sign | (base + (exp << 7)) | (lo & 127u), sign, esc);
+    if (any(esc & (idx != 15u))) {
         #pragma unroll
         for (uint i = 0; i < 4; ++i)
-            if (exp[i] == 15) values[i] = decode(row, base, lo[i], exp[i]);
+            if (esc[i] && idx[i] != 15u) values[i] = row[384 + idx[i]];
     }
     return values;
+}
+
+inline uint4 decode8(device const ushort* row, ushort base, uint3 raw) {
+    return uint4(as_type<uint2>(decode4(row, base, raw.x, raw.z)),
+                 as_type<uint2>(decode4(row, base, raw.y, raw.z >> 16)));
 }
 
 inline uint4 read8(device const ushort* source, uint token, uint width, uint channel, bool compact) {
@@ -45,8 +53,7 @@ inline uint4 read8(device const ushort* source, uint token, uint width, uint cha
     device const ushort* row = source + ulong(token) * 400ul;
     const uint3 raw = uint3(reinterpret_cast<device const packed_uint3*>(row)[channel >> 3]);
     const ushort base = ushort(((uint(row[399]) >> ((channel >> 8) * 8u)) & 0xffu) << 7);
-    return uint4(as_type<uint2>(decode4(row, base, raw.x, raw.z)),
-                 as_type<uint2>(decode4(row, base, raw.y, raw.z >> 16)));
+    return decode8(row, base, raw);
 }
 
 inline void pack(thread const ushort (&data)[16], device ushort* dst, device atomic_uint* error, ushort lane) {

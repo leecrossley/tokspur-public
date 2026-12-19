@@ -96,14 +96,80 @@ pub enum Kind {
 }
 
 /// A number's exact source lexeme. Only the parser and [`Json::integer`] create one, as only `JsonParser` and `Json::integer` can in C++.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Number {
-    lexeme: String,
+#[derive(Clone)]
+enum NumberRepr {
+    Inline { len: u8, bytes: [u8; 20] },
+    Heap(Box<str>),
 }
 
+#[derive(Clone)]
+pub struct Number {
+    repr: NumberRepr,
+}
+
+impl PartialEq for Number {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for Number {}
+
 impl Number {
+    fn from_u64(mut value: u64) -> Self {
+        let mut scratch = [0u8; 20];
+        let mut pos = scratch.len();
+        loop {
+            pos -= 1;
+            scratch[pos] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        let len = scratch.len() - pos;
+        let mut bytes = [0u8; 20];
+        bytes[..len].copy_from_slice(&scratch[pos..]);
+        Self {
+            repr: NumberRepr::Inline {
+                len: len as u8,
+                bytes,
+            },
+        }
+    }
+
+    fn from_ascii(slice: &[u8]) -> Self {
+        if slice.len() <= 20 {
+            let mut bytes = [0u8; 20];
+            bytes[..slice.len()].copy_from_slice(slice);
+            Self {
+                repr: NumberRepr::Inline {
+                    len: slice.len() as u8,
+                    bytes,
+                },
+            }
+        } else {
+            let text: String = slice.iter().copied().map(char::from).collect();
+            Self {
+                repr: NumberRepr::Heap(text.into_boxed_str()),
+            }
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match &self.repr {
+            NumberRepr::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            NumberRepr::Heap(text) => text.as_bytes(),
+        }
+    }
+
     pub fn lexeme(&self) -> &str {
-        &self.lexeme
+        match &self.repr {
+            NumberRepr::Inline { len, bytes } => {
+                std::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or("")
+            }
+            NumberRepr::Heap(text) => text,
+        }
     }
 }
 
@@ -180,9 +246,7 @@ impl From<Object> for Json {
 impl Json {
     /// `Json::integer`: the canonical decimal lexeme of `value`.
     pub fn integer(value: u64) -> Self {
-        Self::Number(Number {
-            lexeme: value.to_string(),
-        })
+        Self::Number(Number::from_u64(value))
     }
 
     /// Builds an object from ordered fields, like `Json(Json::Object{...})`.
@@ -216,7 +280,7 @@ impl Json {
 
     pub fn number_lexeme(&self) -> Result<&str, JsonError> {
         match self {
-            Self::Number(number) => Ok(&number.lexeme),
+            Self::Number(number) => Ok(number.lexeme()),
             _ => Err(JsonError::Access("expected JSON number")),
         }
     }
@@ -242,7 +306,7 @@ impl Json {
             return Err(JsonError::Access("expected JSON unsigned integer"));
         };
         let range = JsonError::Access("JSON unsigned integer out of range or nonintegral");
-        let text = number.lexeme.as_bytes();
+        let text = number.as_bytes();
         if text.is_empty() || !text.iter().all(u8::is_ascii_digit) {
             return Err(range);
         }
@@ -345,9 +409,15 @@ impl Writer {
         match value {
             Json::Null => self.append(b"null"),
             Json::Bool(flag) => self.append(if *flag { b"true" } else { b"false" }),
-            Json::Number(number) => self.append(number.lexeme.as_bytes()),
+            Json::Number(number) => self.append(number.as_bytes()),
             Json::String(text) => self.quoted(text),
             Json::Array(items) => {
+                let hint = items
+                    .len()
+                    .saturating_mul(2)
+                    .min(self.byte_limit.saturating_sub(self.output.len()))
+                    .min(DEFAULT_DUMP_LIMIT);
+                self.output.reserve(hint);
                 self.append(b"[")?;
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
@@ -538,12 +608,9 @@ impl Parser<'_> {
             self.digits()?;
         }
         // The grammar above admits only ASCII, so this is a byte-for-byte copy.
-        let lexeme = self.input[start..self.position]
-            .iter()
-            .copied()
-            .map(char::from)
-            .collect();
-        Ok(Json::Number(Number { lexeme }))
+        Ok(Json::Number(Number::from_ascii(
+            &self.input[start..self.position],
+        )))
     }
 
     fn value(&mut self, depth: usize) -> Result<Json, JsonError> {
@@ -855,5 +922,21 @@ mod tests {
             .source()
             .expect("JsonError::Text must retain UnicodeError");
         assert_eq!(source.to_string(), "invalid UTF-8 input");
+    }
+
+    #[test]
+    fn inline_and_heap_numbers_preserve_exact_lexemes() {
+        for value in [0u64, 9, 10, 151_644, u64::from(u32::MAX), u64::MAX] {
+            let item = Json::integer(value);
+            let expected = value.to_string();
+            assert_eq!(item.number_lexeme().unwrap(), expected);
+            assert_eq!(item.unsigned_integer().unwrap(), value);
+            assert_eq!(parse_json(expected.as_bytes()).unwrap(), item);
+            assert_eq!(item.dump().unwrap(), expected.as_bytes());
+        }
+        let long = b"-12345678901234567890.123456789e+123";
+        let parsed = parse_json(long).unwrap();
+        assert_eq!(parsed.number_lexeme().unwrap().as_bytes(), long);
+        assert_eq!(parsed.dump().unwrap(), long);
     }
 }

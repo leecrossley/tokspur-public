@@ -56,8 +56,19 @@ void prepare_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, Recurre
     prepare_moe_mm_many(g, w.ffn, shape.moe, p.ffn);
 }
 uint64_t gdn_prefill_layer_dispatches(const MetalGraph& g, const RecurrentWeights& w, RecurrentShape shape, uint32_t n, GdnChunkMode mode) {
-    validate_recurrent_shape(shape); need(n && n <= 2048 && uint32_t(mode) <= 1, "GDN prefill layer rows or mode");
-    const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
+    const uint32_t max_n =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        (prefill_nax_2k(g) && g.prefill_nax_4k()) ? 4096u : 2048u;
+#else
+        2048u;
+#endif
+    validate_recurrent_shape(shape); need(n && n <= max_n && uint32_t(mode) <= 1, "GDN prefill layer rows or mode");
+    const uint32_t slice_cap =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        (prefill_nax_2k(g) && g.prefill_nax_4k() && mode == GdnChunkMode::fused) ? 4096u : (prefill_nax_2k(g) ? 2048u : 512u);
+#else
+        prefill_nax_2k(g) ? 2048u : 512u;
+#endif
     const uint64_t extra_q8 = (g.dense_mm_q8_dispatches(shape.gdn.channels) - 1) +
         (g.dense_mm_q8_dispatches(shape.gdn.value_heads * shape.gdn.value_width) - 1);
     const auto qkv_layout = g.prefill_weight_layout(w.attention.qkv.view);
@@ -67,23 +78,39 @@ uint64_t gdn_prefill_layer_dispatches(const MetalGraph& g, const RecurrentWeight
         const uint32_t chunk = std::min(slice_cap, n - offset);
         const uint64_t qkv_gate_saved = (w.attention.qkv.encoding == 8 && w.attention.gate.encoding == 8 &&
             g.can_dense_mm_q8_multiseg({qkv_layout, gate_layout}, chunk)) ? 1ull : 0ull;
-        const uint64_t slice_core = (mode == GdnChunkMode::fused ? 7ull : (6ull + 4ull * ((chunk + 63) / 64))) + extra_q8 - qkv_gate_saved;
+        const uint32_t v_width = shape.gdn.value_heads * shape.gdn.value_width;
+        const uint64_t gdn_out_bf16_saved = (g.can_emit_gdn_gated_bf16(v_width, chunk) &&
+            g.dense_mm_q8_dispatches(v_width) == 2u) ? 1ull : 0ull;
+        const uint64_t slice_core = (mode == GdnChunkMode::fused ? 7ull : (6ull + 4ull * ((chunk + 63) / 64))) + extra_q8 - qkv_gate_saved - gdn_out_bf16_saved;
         core = checked_add(core, slice_core);
     }
     const uint64_t hc_saved = can_fuse_prefill_hc_consumer(g, shape.residual, n) ? 1ull : 0ull;
+    const uint64_t attn_in_bf16_saved = (n <= slice_cap &&
+        prefill_residual_emits_input_bf16(g, w.attention_read, shape.residual, n) &&
+        !g.can_dense_mm_q8_multiseg({qkv_layout, gate_layout}, n) &&
+        g.dense_mm_q8_dispatches(shape.gdn.channels) == 2u) ? 1ull : 0ull;
+    const uint64_t ffn_in_bf16_saved = (prefill_residual_emits_input_bf16(g, w.ffn_read, shape.residual, n) &&
+        moe_mm_many_reuses_input_bf16(g, w.ffn, shape.moe, n)) ? 1ull : 0ull;
+    const uint64_t mix_hc_saved = can_fuse_moe_mixture_hc_write(g, shape.moe, shape.residual.branches, shape.residual.channels, n) ? 1ull : 0ull;
     const auto writes = prefill_residual_write_dispatches(g, shape.residual, n);
-    return prefill_residual_dispatches(g, w.attention_read, shape.residual, n) + core + writes +
+    return prefill_residual_dispatches(g, w.attention_read, shape.residual, n) + core - attn_in_bf16_saved + writes +
         prefill_residual_dispatches(g, w.ffn_read, shape.residual, n) - hc_saved +
-        moe_mm_many_dispatches(g, w.ffn, shape.moe, n) + writes;
+        moe_mm_many_dispatches(g, w.ffn, shape.moe, n) - ffn_in_bf16_saved + writes - mix_hc_saved;
 }
 void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const PrefillLayerScratch& s,
     const GdnChunkScratch& core, const MoeMmManyScratch& moe, const GdnState& accepted, const GdnState& candidate,
     GpuRowsF32 input, GpuRowsF32 output, RecurrentShape shape, GdnPolicy policy,
     RouterMode router, bool normalize, GdnChunkMode mode, GdnPrefillLayouts p, bool legacy_order,
-    const GdnState* work_state, GpuRowsF32 mixed_tap, std::span<const GdnSequence> sequences) {
+    const GdnState* work_state, GpuRowsF32 mixed_tap, std::span<const GdnSequence> sequences,
+    bool attn_prenormed, const NextLayerHcPrenorm* next_prenorm) {
     try {
         validate_recurrent_shape(shape); check_layouts(g, w, p); const auto n = input.rows, c = shape.residual.channels, width = shape.residual.branches * c;
-        const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
+        const uint32_t slice_cap =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            (prefill_nax_2k(g) && g.prefill_nax_4k() && mode == GdnChunkMode::fused && !legacy_order) ? 4096u : (prefill_nax_2k(g) ? 2048u : 512u);
+#else
+            prefill_nax_2k(g) ? 2048u : 512u;
+#endif
         need(n && n <= s.residual.capacity && core.capacity == std::min(s.residual.capacity, slice_cap) && moe.capacity && moe.capacity <= s.residual.capacity &&
             output.rows == n && input.columns == width && output.columns == width &&
             s.intermediate_streams.bytes == uint64_t(s.residual.capacity) * width * 4 &&
@@ -102,7 +129,8 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
         if (mixed_tap.view.owner) writes[used++] = mixed_tap.view;
         g.validate_disjoint(reads, std::span(writes).first(used));
         const auto intermediate = rows(s.intermediate_streams, n, width), attention = rows(s.attention_output, n, c), ffn = rows(s.ffn_output, n, c);
-        encode_prefill_residual(g, w.attention_read, s.residual, input, shape.residual, policy.rms_epsilon);
+        if (attn_prenormed) encode_prefill_residual_prenormed(g, w.attention_read, s.residual, shape.residual, n);
+        else encode_prefill_residual(g, w.attention_read, s.residual, input, shape.residual, policy.rms_epsilon);
         const auto res_in = prefill_residual_input(s.residual, shape.residual, n);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (mixed_tap.view.owner) g.dflash2_mixed_tap(res_in.view, mixed_tap);
@@ -116,9 +144,33 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
             encode_gdn_prefill_chunk(g, w.attention, core, in_state, out_state, in_slice, out_slice, shape.gdn, policy, mode, project, legacy_order, true, sequences);
         }
         encode_prefill_residual_write_and_read(g, w.ffn_read, s.residual, input, attention, intermediate, shape.residual, policy.rms_epsilon);
-        encode_moe_mm_many(g, w.ffn, moe, prefill_residual_input(s.residual, shape.residual, n), ffn,
-            shape.moe, router, normalize, p.ffn);
-        encode_prefill_residual_write(g, s.residual, intermediate, ffn, output, shape.residual);
+        if (can_fuse_moe_mixture_hc_write(g, shape.moe, shape.residual.branches, shape.residual.channels, n) && moe.capacity >= n) {
+            need(intermediate.stride_bytes == uint64_t(width) * 4 && output.stride_bytes == uint64_t(width) * 4,
+                "batched HC write requires tight rows");
+            const auto res_views = s.residual.rows.views();
+            g.validate_disjoint(res_views, std::array{output.view});
+            g.validate_disjoint(std::array{intermediate.view, s.residual.rows.scales}, std::array{output.view});
+            MoeHcWriteFusion hc_fusion{
+                g.slice(intermediate.view, 0, uint64_t(n) * width * 4),
+                g.slice(s.residual.rows.scales, 0, uint64_t(n) * shape.residual.branches * 4),
+                g.slice(output.view, 0, uint64_t(n) * width * 4),
+            };
+            if (next_prenorm != nullptr) {
+                hc_fusion.next_gains = next_prenorm->gains;
+                hc_fusion.next_inject_weights = next_prenorm->inject_weights;
+                hc_fusion.next_normalized = next_prenorm->normalized;
+                hc_fusion.next_inject_out = next_prenorm->inject_out;
+                hc_fusion.next_epsilon = next_prenorm->epsilon;
+                hc_fusion.next_bf16_only_norm = next_prenorm->bf16_only_norm;
+            }
+            encode_moe_mm_many(g, w.ffn, moe, prefill_residual_input(s.residual, shape.residual, n), ffn,
+                shape.moe, router, normalize, p.ffn, &hc_fusion);
+        } else {
+            need(next_prenorm == nullptr, "inter-layer HC prenorm requires fused MoE mixture HC write");
+            encode_moe_mm_many(g, w.ffn, moe, prefill_residual_input(s.residual, shape.residual, n), ffn,
+                shape.moe, router, normalize, p.ffn);
+            encode_prefill_residual_write(g, s.residual, intermediate, ffn, output, shape.residual);
+        }
     } catch (...) { abort(g); throw; }
 }
 }

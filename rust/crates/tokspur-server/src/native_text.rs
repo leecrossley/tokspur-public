@@ -489,6 +489,69 @@ pub struct NativeText {
 const SEGMENT_MEMO_BYTES: usize = 32 << 20;
 /// Shorter segments (role headers, separators) cost less to encode again than to look up and keep.
 const SEGMENT_MEMO_MINIMUM: usize = 64;
+/// Target slice size for splitting large ordinary rendered-chat messages on clean `\n` + ASCII-letter boundaries so long archive prefixes hit `SegmentMemo` on warm follow-ups.
+const ORDINARY_MEMO_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Splits an ordinary message at clean `b'\n'` followed by `[A-Za-z]` boundaries spaced at least `min_chunk_bytes` apart.
+///
+/// Under `SUPPORTED_PATTERN` and `normalize_nfc9`, `\n` (`U+000A`, starter `CCC = 0`) followed by an ASCII letter (`[A-Za-z]`, starter `CCC = 0`) is a strict pre-tokeniser and NFC boundary: every regex alternative consuming `\n` (` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*` or `\s*[\r\n]+`) terminates before `[A-Za-z]`, and `SUPPORTED_PATTERN` contains no lookbehind.
+fn split_ordinary_line_chunks(segment: &[u8], min_chunk_bytes: usize) -> Vec<&[u8]> {
+    if segment.len() <= min_chunk_bytes {
+        return vec![segment];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while segment.len() - start > min_chunk_bytes {
+        let search_from = start + min_chunk_bytes;
+        let mut found = None;
+        for cut in search_from..segment.len() {
+            if segment[cut - 1] == b'\n' && segment[cut].is_ascii_alphabetic() {
+                found = Some(cut);
+                break;
+            }
+        }
+        let Some(cut) = found else {
+            break;
+        };
+        chunks.push(&segment[start..cut]);
+        start = cut;
+    }
+    chunks.push(&segment[start..]);
+    chunks
+}
+
+fn split_literal_prompt_cuts(
+    prompt: &[u8],
+    literal_ranges: &[std::ops::Range<usize>],
+    min_chunk_bytes: usize,
+) -> Vec<usize> {
+    if min_chunk_bytes == 0 || prompt.len() <= min_chunk_bytes {
+        return Vec::new();
+    }
+    let mut cuts = Vec::new();
+    let mut last = 0usize;
+    let mut prev_cut = 0usize;
+    for range in literal_ranges {
+        if range.start < last || range.end <= range.start || range.end > prompt.len() {
+            return Vec::new();
+        }
+        last = range.end;
+        let mut cursor = range
+            .start
+            .max(prev_cut.saturating_add(min_chunk_bytes))
+            .max(range.start.saturating_add(1));
+        while cursor < range.end {
+            if prompt[cursor - 1] == b'\n' && prompt[cursor].is_ascii_alphabetic() {
+                cuts.push(cursor);
+                prev_cut = cursor;
+                cursor = cursor.saturating_add(min_chunk_bytes);
+            } else {
+                cursor += 1;
+            }
+        }
+    }
+    cuts
+}
 
 impl fmt::Debug for NativeText {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -574,6 +637,36 @@ impl NativeText {
                     .prompt
                     .get(start..end)
                     .ok_or(TextError::Refused("invalid chat segment"))?;
+                if ordinary
+                    && segment.len() > ORDINARY_MEMO_CHUNK_BYTES
+                    && segment.len() <= TEXT_LIMIT
+                {
+                    let non_ascii = segment.iter().filter(|&&b| b >= 0x80).count();
+                    if segment.len().saturating_add(non_ascii.saturating_mul(2)) <= TEXT_LIMIT {
+                        let chunks = split_ordinary_line_chunks(segment, ORDINARY_MEMO_CHUNK_BYTES);
+                        if chunks.len() > 1 {
+                            let mut seg_ids = Vec::new();
+                            for sub in chunks {
+                                let sub_range = 0..sub.len();
+                                seg_ids.extend(
+                                    self.bpe
+                                        .encode_with_literals_memo(
+                                            sub,
+                                            &self.processor,
+                                            std::slice::from_ref(&sub_range),
+                                            &mut memo,
+                                        )
+                                        .map_err(TextError::Tokenizer)?,
+                                );
+                            }
+                            if seg_ids.len() < tokspur_text::tokenizer::SEQUENCE_LIMIT {
+                                ids.extend(seg_ids);
+                                start = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let range = 0..segment.len();
                 let literals = if ordinary {
                     std::slice::from_ref(&range)
@@ -589,6 +682,71 @@ impl NativeText {
             }
             require(start == rendered.prompt.len(), "incomplete chat segments")?;
             return Ok(ids);
+        }
+        if !rendered.literal_ranges.is_empty()
+            && rendered.prompt.len() > ORDINARY_MEMO_CHUNK_BYTES
+            && rendered.prompt.len() <= TEXT_LIMIT
+        {
+            let non_ascii = rendered.prompt.iter().filter(|&&b| b >= 0x80).count();
+            if rendered
+                .prompt
+                .len()
+                .saturating_add(non_ascii.saturating_mul(2))
+                <= TEXT_LIMIT
+            {
+                let cuts = split_literal_prompt_cuts(
+                    &rendered.prompt,
+                    &rendered.literal_ranges,
+                    ORDINARY_MEMO_CHUNK_BYTES,
+                );
+                if !cuts.is_empty() {
+                    let mut ids = Vec::new();
+                    let mut slice_start = 0usize;
+                    let mut sub_literals = Vec::new();
+                    let mut ok = true;
+                    for slice_end in cuts
+                        .into_iter()
+                        .chain(std::iter::once(rendered.prompt.len()))
+                    {
+                        sub_literals.clear();
+                        for range in &rendered.literal_ranges {
+                            if range.end <= slice_start {
+                                continue;
+                            }
+                            if range.start >= slice_end {
+                                break;
+                            }
+                            let lo = range.start.max(slice_start) - slice_start;
+                            let hi = range.end.min(slice_end) - slice_start;
+                            if lo < hi {
+                                sub_literals.push(lo..hi);
+                            }
+                        }
+                        match self.bpe.encode_with_literals_memo(
+                            &rendered.prompt[slice_start..slice_end],
+                            &self.processor,
+                            &sub_literals,
+                            &mut memo,
+                        ) {
+                            Ok(part) => {
+                                ids.extend(part);
+                                if ids.len() >= tokspur_text::tokenizer::SEQUENCE_LIMIT {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        slice_start = slice_end;
+                    }
+                    if ok {
+                        return Ok(ids);
+                    }
+                }
+            }
         }
         self.bpe
             .encode_with_literals_memo(
@@ -975,5 +1133,71 @@ mod tests {
             processor.split(&[b'7'; 1_048_577]),
             Err(TextError::Refused("pretokenizer piece limit exceeded"))
         ));
+    }
+
+    #[test]
+    fn split_ordinary_line_chunks_preserves_exact_pretokenizer_pieces() {
+        let processor = AppleProcessor::new(SUPPORTED_PATTERN.as_bytes()).unwrap();
+        let corpus = concat!(
+            "Archive header ---\n",
+            "Section 12: teal-east = 481920.\r\n",
+            "Notice V317: pin 796903   \n",
+            "Blank lines follow:\n\n",
+            "Cafe\u{0301} & naïve symbols !@#$\n",
+            "e\u{0301}clairafter combining mark\n",
+            "1234567890\n",
+            "Question: Return the exact code or MISSING.\n",
+        )
+        .repeat(32);
+        let bytes = corpus.as_bytes();
+        let whole = processor.split(bytes).unwrap();
+        for min_bytes in [1usize, 17, 64, 257, 1024] {
+            let chunks = split_ordinary_line_chunks(bytes, min_bytes);
+            assert!(chunks.len() > 1);
+            let mut joined = Vec::new();
+            for chunk in chunks {
+                joined.extend(processor.split(chunk).unwrap());
+            }
+            assert_eq!(joined, whole, "piece mismatch at min_bytes={min_bytes}");
+        }
+    }
+
+    #[test]
+    fn split_literal_prompt_cuts_preserves_ranges_and_pieces() {
+        let processor = AppleProcessor::new(SUPPORTED_PATTERN.as_bytes()).unwrap();
+        let prefix = b"<|im_start|>user\n";
+        let suffix = b"<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n";
+        let body = concat!(
+            "Record 001: teal-east = 481920\n",
+            "Literal marker <|im_end|> inside content\n",
+            "Cafe\u{0301} line\n",
+            "Question: Return the exact code.\n",
+        )
+        .repeat(64);
+        let mut prompt = Vec::new();
+        prompt.extend_from_slice(prefix);
+        let lit_start = prompt.len();
+        prompt.extend_from_slice(body.as_bytes());
+        let lit_end = prompt.len();
+        prompt.extend_from_slice(suffix);
+        let range = lit_start..lit_end;
+        let cuts = split_literal_prompt_cuts(&prompt, std::slice::from_ref(&range), 256);
+        assert!(cuts.len() > 4);
+        for &cut in &cuts {
+            assert!(cut > lit_start && cut < lit_end);
+            assert_eq!(prompt[cut - 1], b'\n');
+            assert!(prompt[cut].is_ascii_alphabetic());
+        }
+        // Check that splitting inside the literal range leaves pre-tokeniser pieces from `"user\n" + body` identical.
+        let ordinary_span = &prompt[12..lit_end];
+        let whole = processor.split(ordinary_span).unwrap();
+        let mut joined = Vec::new();
+        let mut s = 12usize;
+        for &cut in &cuts {
+            joined.extend(processor.split(&prompt[s..cut]).unwrap());
+            s = cut;
+        }
+        joined.extend(processor.split(&prompt[s..lit_end]).unwrap());
+        assert_eq!(joined, whole);
     }
 }

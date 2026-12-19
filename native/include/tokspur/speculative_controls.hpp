@@ -30,6 +30,7 @@ inline uint64_t dflash2_tap_budget(uint32_t known_capacity, uint32_t verify_rows
     case 512: return 48ull << 20;
     case 1024: return 64ull << 20;
     case 2048: return 160ull << 20;
+    case 4096: return 224ull << 20;
     default: throw FormatError("unsupported DFlash2 tap capacity");
     }
 }

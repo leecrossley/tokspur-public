@@ -38,3 +38,15 @@ inline double controller_observed_decode_ms(double live) { return carrier_cost_r
 #else
 namespace tokspur { inline double controller_observed_decode_ms(double live) { return live; } }
 #endif
+
+namespace tokspur {
+// Verification width can change the reduction order of committed rows.
+// Greedy decoding uses the fixed row costs and still learns acceptance from
+// the observed prefix. Explicit timing replay remains a diagnostic override.
+inline double dflash2_observation_ms(double live, bool greedy) {
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+    if (carrier_cost_replay.enabled()) return controller_observed_decode_ms(live);
+#endif
+    return greedy ? 0.0 : live;
+}
+} // namespace tokspur

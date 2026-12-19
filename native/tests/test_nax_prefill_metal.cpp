@@ -533,7 +533,8 @@ void test_dense_nax(const char* metallib, bool bounded_policy = false) {
                 const auto batch = g.submit();
                 need(batch.dispatches == 2, "NAX dense_mm_q8 dispatch count");
                 need_kernel(g, 1, q8_tile64_cache_enabled
-                    ? (n >= 128 ? "nax_prefill_dense_q8_t64_m32" : "nax_prefill_dense_q8_t64_m8")
+                    ? (n >= 512 && r <= 512 ? "nax_prefill_dense_q8_t64_m32_n32"
+                        : (n >= 128 ? "nax_prefill_dense_q8_t64_m32" : "nax_prefill_dense_q8_t64_m8"))
                     : (n >= 128 ? "nax_prefill_dense_q8_m32" : "nax_prefill_dense_q8_m8"), 2);
                 need_tile64_state(g, 1);
                 const auto bytes = g.read(yv);

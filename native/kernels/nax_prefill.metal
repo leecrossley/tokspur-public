@@ -1289,11 +1289,12 @@ static inline void store_q8_t64_ipt1(thread const Q8Tile64Ipt1& w, threadgroup h
     }
 }
 
-static inline void prefill_dense_q8_t64_m32_tile(device const uchar* plane0, device const ushort* meta,
+[[maybe_unused]] static inline void prefill_dense_q8_t64_m32_tile(device const uchar* plane0, device const ushort* meta,
     device bfloat* x_bf16, device float* output, constant GroupedMmArgs& a, device atomic_uint* error,
     uint2 group, ushort tid, ushort sg, threadgroup half* stage) {
-    constexpr ushort SM = 32, BN = 64, SN = 64, KS = 64, StageStride = 64;
+    constexpr ushort SM = 32, BN = 64, SN = 32, KS = 64, StageStride = 64;
     constexpr uint PlaneElems = uint(BN) * uint(StageStride);
+    const ushort sg_m = sg >> 1u, sg_n = sg & 1u;
     const uint gx = (a.rows + BN - 1u) / BN;
     const uint gy = (a.tokens + 127u) / 128u;
     if (!gx || !gy || group.x >= gx || group.y >= gy) return;
@@ -1304,7 +1305,7 @@ static inline void prefill_dense_q8_t64_m32_tile(device const uchar* plane0, dev
     const uint tile_row0 = row_tile * 128u;
     if (first_col >= a.rows || tile_row0 >= a.tokens) return;
 
-    const uint row_base0 = tile_row0 + uint(sg) * 32u;
+    const uint row_base0 = tile_row0 + uint(sg_m) * 32u;
     const bool owns_rows0 = row_base0 < a.tokens;
     device bfloat* sg_input0 = x_bf16 + ulong(owns_rows0 ? row_base0 : 0u) * a.columns;
     auto a_tensor0 = tensor(sg_input0, dextents<int, 2>{int(a.columns), SM}, array<int, 2>{1, int(a.columns)});
@@ -1312,8 +1313,9 @@ static inline void prefill_dense_q8_t64_m32_tile(device const uchar* plane0, dev
     static_assert(!descriptor.relaxed_precision, "BF16/FP16 inputs with exact FP32 accumulation");
     matmul2d<descriptor, execution_simdgroups<1>> operation;
 
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, SN}, array<int, 2>{1, StageStride});
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + (TOKSPUR_PRIVATE_DENSE_M32_SINGLE_TILE ? 0u : PlaneElems), dextents<int, 2>{KS, SN}, array<int, 2>{1, StageStride});
+    const uint sg_n_off = uint(sg_n) * uint(SN) * StageStride;
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage + sg_n_off, dextents<int, 2>{KS, SN}, array<int, 2>{1, StageStride});
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + (TOKSPUR_PRIVATE_DENSE_M32_SINGLE_TILE ? 0u : PlaneElems) + sg_n_off, dextents<int, 2>{KS, SN}, array<int, 2>{1, StageStride});
     auto b_tile0 = bt0.slice<KS, SN>(0, 0);
     auto b_tile1 = bt1.slice<KS, SN>(0, 0);
     auto a0_init = a_tensor0.template slice<KS, SM>(0, 0);
@@ -1324,18 +1326,20 @@ static inline void prefill_dense_q8_t64_m32_tile(device const uchar* plane0, dev
     uint bad = 0u;
     const uint G = a.columns / 32u;
     const uint steps = a.columns / KS;
-    const ushort col = tid >> 1u;
-    const ushort gi = tid & 1u;
-    const uint stage_off = uint(col) * StageStride + uint(gi) * 32u;
+    const ushort col = tid >> 2u;
+    const ushort seg16 = tid & 3u;
+    const ushort gi = seg16 >> 1u;
+    const ushort half_k = seg16 & 1u;
+    const uint stage_off = uint(col) * StageStride + uint(seg16) * 16u;
 
     if (steps > 0u) {
-        Q8Tile64Ipt1 w_next = load_q8_t64_ipt1(plane0, meta, G, col_tile, uint(gi), uint(col));
+        Q8Tile64Half w_next = load_q8_t64_half(plane0, meta, G, col_tile, uint(gi), uint(col), half_k);
         for (uint step = 0u; step < steps; ++step) {
             const uint plane = TOKSPUR_PRIVATE_DENSE_M32_SINGLE_TILE ? 0u : (step & 1u);
-            store_q8_t64_ipt1(w_next, stage + plane * PlaneElems + stage_off, bad);
+            store_q8_t64_half(w_next, stage + plane * PlaneElems + stage_off, bad);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (step + 1u < steps) {
-                w_next = load_q8_t64_ipt1(plane0, meta, G, col_tile, 2u * (step + 1u) + uint(gi), uint(col));
+                w_next = load_q8_t64_half(plane0, meta, G, col_tile, 2u * (step + 1u) + uint(gi), uint(col), half_k);
             }
             if (owns_rows0) {
                 auto a_s0 = a_tensor0.template slice<KS, SM>(int(step * KS), 0);
@@ -1349,20 +1353,38 @@ static inline void prefill_dense_q8_t64_m32_tile(device const uchar* plane0, dev
         }
     }
 
+    const uint sg_first_col = first_col + uint(sg_n) * uint(SN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (owns_rows0) {
-        #pragma unroll
-        for (ushort i = 0; i < acc0.get_capacity(); ++i) {
-            if (!acc0.is_valid_element(i)) continue;
-            const auto idx = acc0.get_multidimensional_index(i);
-            const uint col_out = first_col + uint(idx[0]);
-            const uint row_out = row_base0 + uint(idx[1]);
-            if (row_out < a.tokens && col_out < a.rows) {
-                const float val = float(acc0[i]);
-                bad |= nonfinite_bit(val);
-                device float* y = reinterpret_cast<device float*>(
-                    reinterpret_cast<device uchar*>(output) + ulong(row_out) * a.output_stride_bytes);
-                y[col_out] = val;
+        threadgroup float* sg_epi = reinterpret_cast<threadgroup float*>(stage) + uint(sg) * (8u * 32u);
+        const ushort lane = tid & 31u;
+        const uint col_out = sg_first_col + uint(lane);
+        const bool col_valid = col_out < a.rows;
+        for (ushort r_base = 0u; r_base < 32u; r_base += 8u) {
+            #pragma unroll
+            for (ushort i = 0; i < acc0.get_capacity(); ++i) {
+                if (!acc0.is_valid_element(i)) continue;
+                const auto idx = acc0.get_multidimensional_index(i);
+                const ushort c_idx = ushort(idx[0]), r_idx = ushort(idx[1]);
+                if (r_idx >= r_base && r_idx < r_base + 8u) {
+                    sg_epi[uint(r_idx - r_base) * 32u + uint(c_idx)] = float(acc0[i]);
+                }
             }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (col_valid) {
+                #pragma unroll
+                for (ushort r_sub = 0u; r_sub < 8u; ++r_sub) {
+                    const uint row_out = row_base0 + uint(r_base + r_sub);
+                    if (row_out < a.tokens) {
+                        const float val = sg_epi[uint(r_sub) * 32u + uint(lane)];
+                        bad |= nonfinite_bit(val);
+                        device float* y = reinterpret_cast<device float*>(
+                            reinterpret_cast<device uchar*>(output) + ulong(row_out) * a.output_stride_bytes);
+                        y[col_out] = val;
+                    }
+                }
+            }
+            if (r_base + 8u < 32u) simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
     if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
@@ -1577,6 +1599,116 @@ kernel void nax_f32_to_bf16(device const float* input [[buffer(0)]], device bflo
     if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
 }
 
+kernel void nax_silu_scale_to_bf16(device float* inout_f32 [[buffer(0)]], device bfloat* output [[buffer(1)]],
+    constant nax_detail::NaxConvertBf16Args& p [[buffer(2)]], device atomic_uint* error [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]) {
+    if (!p.columns || p.columns % 4 != 0 || !p.rows || p.padded_rows < p.rows || p.input_stride_bytes % 4 != 0 || p.input_stride_bytes < ulong(p.columns) * 4ul) {
+        if (!idx) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint quads_per_row = p.columns / 4;
+    const uint total_quads = p.padded_rows * quads_per_row;
+    if (idx >= total_quads) return;
+    const uint row = idx / quads_per_row, col4 = idx % quads_per_row;
+    device bfloat4* dst = reinterpret_cast<device bfloat4*>(output + ulong(row) * p.columns + col4 * 4);
+    if (row >= p.rows) {
+        *dst = bfloat4(0);
+        return;
+    }
+    const float scale = as_type<float>(p.reserved);
+    const ulong stride_floats = p.input_stride_bytes / sizeof(float);
+    device packed_float4* fptr = reinterpret_cast<device packed_float4*>(inout_f32 + ulong(row) * stride_floats + col4 * 4);
+    const float4 src = float4(*fptr);
+    uint bad = nax_detail::nonfinite_bit(scale);
+    float4 val;
+    #pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+        const float x = src[c] * scale;
+        bad |= nax_detail::nonfinite_bit(src[c]) | nax_detail::nonfinite_bit(x);
+        val[c] = x * nax_detail::sigmoid_f32(x);
+        bad |= nax_detail::nonfinite_bit(val[c]);
+    }
+    if (!bad) *fptr = packed_float4(val);
+    const bfloat b0 = nax_detail::clean_bf16(val.x, bad);
+    const bfloat b1 = nax_detail::clean_bf16(val.y, bad);
+    const bfloat b2 = nax_detail::clean_bf16(val.z, bad);
+    const bfloat b3 = nax_detail::clean_bf16(val.w, bad);
+    *dst = bfloat4(b0, b1, b2, b3);
+    if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+}
+
+kernel void nax_swiglu_to_bf16(device const float* gate [[buffer(0)]], device const float* up [[buffer(1)]],
+    device bfloat* output [[buffer(2)]], constant nax_detail::NaxConvertBf16Args& p [[buffer(3)]],
+    device atomic_uint* error [[buffer(7)]], uint idx [[thread_position_in_grid]]) {
+    if (!p.columns || p.columns % 4 != 0 || !p.rows || p.padded_rows < p.rows || p.input_stride_bytes != ulong(p.columns) * 4ul) {
+        if (!idx) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint quads_per_row = p.columns / 4;
+    const uint total_quads = p.padded_rows * quads_per_row;
+    if (idx >= total_quads) return;
+    const uint row = idx / quads_per_row, col4 = idx % quads_per_row;
+    device bfloat4* dst = reinterpret_cast<device bfloat4*>(output + ulong(row) * p.columns + col4 * 4);
+    if (row >= p.rows) {
+        *dst = bfloat4(0);
+        return;
+    }
+    const ulong off = ulong(row) * p.columns + col4 * 4;
+    const float4 g4 = float4(*reinterpret_cast<device const packed_float4*>(gate + off));
+    const float4 u4 = float4(*reinterpret_cast<device const packed_float4*>(up + off));
+    uint bad = 0;
+    float4 val;
+    #pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+        bad |= nax_detail::nonfinite_bit(g4[c]) | nax_detail::nonfinite_bit(u4[c]);
+        const float s = g4[c] * nax_detail::sigmoid_f32(g4[c]);
+        bad |= nax_detail::nonfinite_bit(s);
+        val[c] = s * u4[c];
+        bad |= nax_detail::nonfinite_bit(val[c]);
+    }
+    const bfloat b0 = nax_detail::clean_bf16(val.x, bad);
+    const bfloat b1 = nax_detail::clean_bf16(val.y, bad);
+    const bfloat b2 = nax_detail::clean_bf16(val.z, bad);
+    const bfloat b3 = nax_detail::clean_bf16(val.w, bad);
+    *dst = bfloat4(b0, b1, b2, b3);
+    if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+}
+
+kernel void nax_multiply_sigmoid_to_bf16(device const float* input [[buffer(0)]], device const float* gate [[buffer(1)]],
+    device bfloat* output [[buffer(2)]], constant nax_detail::NaxConvertBf16Args& p [[buffer(3)]],
+    device atomic_uint* error [[buffer(7)]], uint idx [[thread_position_in_grid]]) {
+    if (!p.columns || p.columns % 4 != 0 || !p.rows || p.padded_rows < p.rows || p.input_stride_bytes != ulong(p.columns) * 4ul) {
+        if (!idx) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint quads_per_row = p.columns / 4;
+    const uint total_quads = p.padded_rows * quads_per_row;
+    if (idx >= total_quads) return;
+    const uint row = idx / quads_per_row, col4 = idx % quads_per_row;
+    device bfloat4* dst = reinterpret_cast<device bfloat4*>(output + ulong(row) * p.columns + col4 * 4);
+    if (row >= p.rows) {
+        *dst = bfloat4(0);
+        return;
+    }
+    const ulong off = ulong(row) * p.columns + col4 * 4;
+    const float4 a4 = float4(*reinterpret_cast<device const packed_float4*>(input + off));
+    const float4 g4 = float4(*reinterpret_cast<device const packed_float4*>(gate + off));
+    uint bad = 0;
+    float4 val;
+    #pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+        bad |= nax_detail::nonfinite_bit(a4[c]) | nax_detail::nonfinite_bit(g4[c]);
+        val[c] = a4[c] * nax_detail::sigmoid_f32(g4[c]);
+        bad |= nax_detail::nonfinite_bit(val[c]);
+    }
+    const bfloat b0 = nax_detail::clean_bf16(val.x, bad);
+    const bfloat b1 = nax_detail::clean_bf16(val.y, bad);
+    const bfloat b2 = nax_detail::clean_bf16(val.z, bad);
+    const bfloat b3 = nax_detail::clean_bf16(val.w, bad);
+    *dst = bfloat4(b0, b1, b2, b3);
+    if (bad) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
+}
+
 kernel void nax_bf16_to_bf16_pad(device const bfloat* input [[buffer(0)]], device bfloat* output [[buffer(1)]],
     constant nax_detail::NaxConvertBf16Args& p [[buffer(2)]], device atomic_uint* error [[buffer(7)]],
     uint idx [[thread_position_in_grid]]) {
@@ -1688,15 +1820,307 @@ kernel void nax_repack_q8_tile64(device const uchar* src [[buffer(0)]], device u
 }
 
 kernel void nax_prefill_dense_q8_t64_m32(device const uchar* plane0 [[buffer(0)]], device const ushort* meta [[buffer(1)]],
-    device bfloat* x [[buffer(2)]], device float* y [[buffer(3)]], constant nax_detail::GroupedMmArgs& a [[buffer(4)]],
+    device bfloat* x_bf16 [[buffer(2)]], device float* output [[buffer(3)]], constant nax_detail::GroupedMmArgs& a [[buffer(4)]],
     device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     if (!a.columns || a.columns % 64u != 0u || !a.rows || !a.tokens) {
         if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
-    alignas(16) threadgroup half stage[(TOKSPUR_PRIVATE_DENSE_M32_SINGLE_TILE ? 1 : 2) * 64 * 64];
-    nax_detail::prefill_dense_q8_t64_m32_tile(plane0, meta, x, y, a, error, group, tid, sg, stage);
+    alignas(16) threadgroup half stage[(TOKSPUR_PRIVATE_DENSE_M32_SINGLE_TILE ? 1u : 2u) * 64u * 64u];
+    nax_detail::prefill_dense_q8_t64_m32_tile(plane0, meta, x_bf16, output, a, error, group, tid, sg, stage);
+}
+
+// High-occupancy 4 KiB SRAM (8 TGs/core, 32 FP32 accumulators/lane) Q8_tile64 M32 BN=32 kernel for narrow output matrices (rows <= 512).
+kernel void nax_prefill_dense_q8_t64_m32_n32(device const uchar* plane0 [[buffer(0)]], device const ushort* meta [[buffer(1)]],
+    device bfloat* x_bf16 [[buffer(2)]], device float* output [[buffer(3)]], constant nax_detail::GroupedMmArgs& a [[buffer(4)]],
+    device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr ushort SM = 32, BN = 32, SN = 32, KS = 64, StageStride = 64;
+    if (!a.columns || a.columns % 64u != 0u || !a.rows || !a.tokens) {
+        if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    alignas(16) threadgroup half stage[SN * StageStride];
+    const uint gx = (a.rows + BN - 1u) / BN;
+    const uint gy = (a.tokens + 127u) / 128u;
+    if (!gx || !gy || group.x >= gx || group.y >= gy) return;
+    const uint linear = group.y * gx + group.x;
+    const uint col_tile32 = linear / gy;
+    const uint row_tile = linear % gy;
+    const uint first_col = col_tile32 * BN;
+    const uint tile_row0 = row_tile * 128u;
+    if (first_col >= a.rows || tile_row0 >= a.tokens) return;
+
+    const uint row_base0 = tile_row0 + uint(sg) * 32u;
+    const bool owns_rows0 = row_base0 < a.tokens;
+    device bfloat* sg_input0 = x_bf16 + ulong(owns_rows0 ? row_base0 : 0u) * a.columns;
+    auto a_tensor0 = tensor(sg_input0, dextents<int, 2>{int(a.columns), SM}, array<int, 2>{1, int(a.columns)});
+    constexpr auto descriptor = matmul2d_descriptor(SM, SN, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    static_assert(!descriptor.relaxed_precision, "BF16/FP16 inputs with exact FP32 accumulation");
+    matmul2d<descriptor, execution_simdgroups<1>> operation;
+
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, SN}, array<int, 2>{1, StageStride});
+    auto b_tile0 = bt0.slice<KS, SN>(0, 0);
+    auto a0_init = a_tensor0.template slice<KS, SM>(0, 0);
+    auto acc0 = operation.template get_destination_cooperative_tensor<decltype(a0_init), decltype(b_tile0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc0.get_capacity(); ++i) acc0[i] = 0.0f;
+
+    uint bad = 0u;
+    const uint G = a.columns / 32u;
+    const uint steps = a.columns / KS;
+    const ushort local_col = tid >> 2u;
+    const ushort seg16 = tid & 3u;
+    const ushort gi = seg16 >> 1u;
+    const ushort half_k = seg16 & 1u;
+    const uint tile_n = col_tile32 >> 1u;
+    const uint col_in_tile64 = ((col_tile32 & 1u) << 5u) + uint(local_col);
+    const bool live_col = (first_col + uint(local_col)) < a.rows;
+    const uint stage_off = uint(local_col) * StageStride + uint(seg16) * 16u;
+
+    if (steps > 0u) {
+        nax_detail::Q8Tile64Half w_next{uint4(0u), 0u};
+        if (live_col) {
+            w_next = nax_detail::load_q8_t64_half(plane0, meta, G, tile_n, uint(gi), col_in_tile64, half_k);
+        }
+        for (uint step = 0u; step < steps; ++step) {
+            nax_detail::store_q8_t64_half(w_next, stage + stage_off, bad);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (live_col && (step + 1u < steps)) {
+                w_next = nax_detail::load_q8_t64_half(
+                    plane0, meta, G, tile_n, 2u * (step + 1u) + uint(gi), col_in_tile64, half_k);
+            }
+            if (owns_rows0) {
+                auto a_s0 = a_tensor0.template slice<KS, SM>(int(step * KS), 0);
+                operation.run(a_s0, b_tile0, acc0);
+            }
+            if (step + 1u < steps) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (owns_rows0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* sg_epi = reinterpret_cast<threadgroup float*>(stage) + uint(sg) * (8u * 32u);
+        const ushort lane = tid & 31u;
+        const uint col_out = first_col + uint(lane);
+        const bool col_valid = col_out < a.rows;
+        for (ushort r_base = 0u; r_base < 32u; r_base += 8u) {
+            #pragma unroll
+            for (ushort i = 0; i < acc0.get_capacity(); ++i) {
+                if (!acc0.is_valid_element(i)) continue;
+                const auto idx = acc0.get_multidimensional_index(i);
+                const ushort c_idx = ushort(idx[0]), r_idx = ushort(idx[1]);
+                if (r_idx >= r_base && r_idx < r_base + 8u) {
+                    sg_epi[uint(r_idx - r_base) * 32u + uint(c_idx)] = float(acc0[i]);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (col_valid) {
+                #pragma unroll
+                for (ushort r_sub = 0u; r_sub < 8u; ++r_sub) {
+                    const uint row_out = row_base0 + uint(r_base + r_sub);
+                    if (row_out < a.tokens) {
+                        const float val = sg_epi[uint(r_sub) * 32u + uint(lane)];
+                        bad |= nax_detail::nonfinite_bit(val);
+                        device float* y = reinterpret_cast<device float*>(
+                            reinterpret_cast<device uchar*>(output) + ulong(row_out) * a.output_stride_bytes);
+                        y[col_out] = val;
+                    }
+                }
+            }
+            if (r_base + 8u < 32u) simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
+}
+
+// High-occupancy 128-thread (4 KiB SRAM, 8 TGs/core) fused prefill HC up + 4-branch gated read + injection scales + BF16 activation emit Q8_tile64 NAX kernel.
+kernel void nax_prefill_hc_up_read_q8_t64_m32(
+    device const uchar* plane0 [[buffer(0)]],
+    device const ushort* meta [[buffer(1)]],
+    device bfloat* x_bf16 [[buffer(2)]],
+    device const float* normalized [[buffer(3)]],
+    device const float* inject [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    device float* scales [[buffer(6)]],
+    device atomic_uint* error [[buffer(7)]],
+    constant nax_detail::GroupedMmArgs& a [[buffer(8)]],
+    device bfloat* out_bf16 [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr ushort SM = 16, BN = 32, SN = 32, KS = 64, StageStride = 64;
+    union HcUpReadStage4K {
+        half w[SN * StageStride];
+        float epi[4][8][32];
+    };
+    alignas(16) threadgroup HcUpReadStage4K smem;
+    static_assert(sizeof(smem) == 4096, "nax_prefill_hc_up_read_q8_t64_m32 4 KiB 8-TG/core occupancy budget");
+
+    const uint channels = a.rows;
+    if (!a.columns || (a.columns % 64u) != 0u || !channels || (channels % 64u) != 0u ||
+        a.experts != 4u || !a.tokens) {
+        if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint gx = channels / BN;
+    const uint gy = (a.tokens + 63u) / 64u;
+    if (!gx || !gy || group.x >= gx || group.y >= gy) return;
+
+    const uint linear = group.y * gx + group.x;
+    const uint col_tile32 = linear / gy;
+    const uint row_tile = linear % gy;
+    const uint first_ch = col_tile32 * BN;
+    const uint tile_row0 = row_tile * 64u;
+    if (first_ch >= channels || tile_row0 >= a.tokens) return;
+
+    const uint row_base0 = tile_row0 + uint(sg) * 16u;
+    const bool owns_rows0 = row_base0 < a.tokens;
+    device bfloat* sg_input0 = x_bf16 + ulong(owns_rows0 ? row_base0 : 0u) * a.columns;
+    auto a_tensor0 = tensor(sg_input0, dextents<int, 2>{int(a.columns), SM}, array<int, 2>{1, int(a.columns)});
+    constexpr auto descriptor = matmul2d_descriptor(SM, SN, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    static_assert(!descriptor.relaxed_precision, "BF16/FP16 inputs with exact FP32 accumulation");
+    matmul2d<descriptor, execution_simdgroups<1>> operation;
+
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(smem.w, dextents<int, 2>{KS, SN}, array<int, 2>{1, StageStride});
+    auto b_tile0 = bt0.slice<KS, SN>(0, 0);
+    auto a0_init = a_tensor0.template slice<KS, SM>(0, 0);
+    float tot[SM];
+    #pragma unroll
+    for (ushort r = 0; r < SM; ++r) tot[r] = 0.0f;
+
+    uint bad = 0u;
+    const uint G = a.columns / 32u;
+    const uint steps = a.columns / KS;
+    const uint tiles64_per_branch = channels / 64u;
+    const ushort local_col = tid >> 2u;
+    const ushort seg16 = tid & 3u;
+    const ushort gi = seg16 >> 1u;
+    const ushort half_k = seg16 & 1u;
+    const uint col_in_tile64 = ((col_tile32 & 1u) << 5u) + uint(local_col);
+    const uint stage_off = uint(local_col) * StageStride + uint(seg16) * 16u;
+    const uint ch = first_ch + uint(lane);
+
+    for (uint branch = 0u; branch < 4u; ++branch) {
+        if (branch > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto acc0 = operation.template get_destination_cooperative_tensor<decltype(a0_init), decltype(b_tile0), float>();
+        #pragma unroll
+        for (ushort i = 0; i < acc0.get_capacity(); ++i) acc0[i] = 0.0f;
+
+        const uint tile_n = branch * tiles64_per_branch + (col_tile32 >> 1u);
+        if (steps > 0u) {
+            nax_detail::Q8Tile64Half w_next = nax_detail::load_q8_t64_half(
+                plane0, meta, G, tile_n, uint(gi), col_in_tile64, half_k);
+            for (uint step = 0u; step < steps; ++step) {
+                nax_detail::store_q8_t64_half(w_next, smem.w + stage_off, bad);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (step + 1u < steps) {
+                    w_next = nax_detail::load_q8_t64_half(
+                        plane0, meta, G, tile_n, 2u * (step + 1u) + uint(gi), col_in_tile64, half_k);
+                }
+                if (owns_rows0) {
+                    auto a_s0 = a_tensor0.template slice<KS, SM>(int(step * KS), 0);
+                    operation.run(a_s0, b_tile0, acc0);
+                }
+                if (step + 1u < steps) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (owns_rows0) {
+            for (ushort r_base = 0u; r_base < SM; r_base += 8u) {
+                #pragma unroll
+                for (ushort i = 0; i < acc0.get_capacity(); ++i) {
+                    if (!acc0.is_valid_element(i)) continue;
+                    const auto idx = acc0.get_multidimensional_index(i);
+                    const ushort c_idx = ushort(idx[0]), r_idx = ushort(idx[1]);
+                    if (r_idx >= r_base && r_idx < r_base + 8u) {
+                        smem.epi[sg][r_idx - r_base][c_idx] = float(acc0[i]);
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (ch < channels) {
+                    #pragma unroll
+                    for (ushort r_sub = 0u; r_sub < 8u; ++r_sub) {
+                        const uint r = row_base0 + uint(r_base + r_sub);
+                        if (r < a.tokens) {
+                            const float n_val = (a.broadcast == 2u)
+                                ? as_type<float>(uint(reinterpret_cast<device const ushort*>(normalized)[(ulong(r) * 4ul + branch) * channels + ch]) << 16u)
+                                : normalized[(ulong(r) * 4ul + branch) * channels + ch];
+                            const float s_val = smem.epi[sg][r_sub][lane];
+                            bad |= nax_detail::nonfinite_bit(n_val) | nax_detail::nonfinite_bit(s_val);
+                            tot[r_base + r_sub] = fma(n_val, nax_detail::sigmoid_f32(s_val), tot[r_base + r_sub]);
+                        }
+                    }
+                }
+                if (r_base + 8u < SM) simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    if (owns_rows0) {
+        if (ch < channels) {
+            #pragma unroll
+            for (ushort r_sub = 0u; r_sub < SM; ++r_sub) {
+                const uint r = row_base0 + uint(r_sub);
+                if (r < a.tokens) {
+                    const float out_v = tot[r_sub] * 0.25f;
+                    if (isfinite(out_v)) {
+                        output[ulong(r) * channels + ch] = out_v;
+                        if (a.maximum_tasks) {
+                            uint bf_bad = 0u;
+                            out_bf16[ulong(r) * channels + ch] = nax_detail::clean_bf16(out_v, bf_bad);
+                            bad |= bf_bad;
+                        }
+                    } else {
+                        bad |= 1u;
+                        if (a.maximum_tasks) out_bf16[ulong(r) * channels + ch] = bfloat(0.0f);
+                    }
+                } else if (a.maximum_tasks && r < a.maximum_tasks) {
+                    out_bf16[ulong(r) * channels + ch] = bfloat(0.0f);
+                }
+            }
+        }
+        if (col_tile32 == 0u && lane < SM) {
+            const uint r = row_base0 + uint(lane);
+            if (r < a.tokens) {
+                const float4 inj = float4(*reinterpret_cast<device const packed_float4*>(inject + ulong(r) * 4ul));
+                if (all(isfinite(inj))) {
+                    const float4 sc4(2.0f * nax_detail::sigmoid_f32(inj.x * 0.25f),
+                                     2.0f * nax_detail::sigmoid_f32(inj.y * 0.25f),
+                                     2.0f * nax_detail::sigmoid_f32(inj.z * 0.25f),
+                                     2.0f * nax_detail::sigmoid_f32(inj.w * 0.25f));
+                    if (!all(isfinite(sc4))) bad |= 1u;
+                    *reinterpret_cast<device packed_float4*>(scales + ulong(r) * 4ul) = packed_float4(sc4);
+                } else {
+                    bad |= 1u;
+                    for (uint k = 0u; k < 4u; ++k) {
+                        const float iv = inject[ulong(r) * 4ul + k];
+                        if (isfinite(iv)) {
+                            const float sv = 2.0f * nax_detail::sigmoid_f32(iv * 0.25f);
+                            if (isfinite(sv)) scales[ulong(r) * 4ul + k] = sv;
+                            else bad |= 1u;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (a.maximum_tasks && row_base0 < a.maximum_tasks) {
+        if (ch < channels) {
+            #pragma unroll
+            for (ushort r_sub = 0u; r_sub < SM; ++r_sub) {
+                const uint r = row_base0 + uint(r_sub);
+                if (r < a.maximum_tasks) {
+                    out_bf16[ulong(r) * channels + ch] = bfloat(0.0f);
+                }
+            }
+        }
+    }
+    if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
 }
 
 kernel void nax_prefill_dense_q8_t64_m8(device const uchar* plane0 [[buffer(0)]], device const ushort* meta [[buffer(1)]],
@@ -3941,7 +4365,7 @@ kernel void nax_router_f32(device const float* weights [[buffer(0)]], device bfl
     constexpr uint Plane = uint(Cols) * StageStride, Buffer = Parts * Plane;
     alignas(16) threadgroup bfloat stage[2 * Buffer];
     const ushort tid = sg * 32 + lane;
-    if (p.columns != 2560 || p.experts != 512 || !p.tokens || p.tokens > 2048 || p.reserved || p.output_stride_bytes < 2048 || p.output_stride_bytes % 16) {
+    if (p.columns != 2560 || p.experts != 512 || !p.tokens || p.tokens > 4096 || p.reserved || p.output_stride_bytes < 2048 || p.output_stride_bytes % 16) {
         if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
@@ -4066,7 +4490,7 @@ kernel void nax_router_bf16_fast(device const float* weights [[buffer(0)]], devi
     constexpr uint Plane = Cols * KS;
     threadgroup bfloat stage[2 * Plane];
     const ushort tid = sg * 32 + lane;
-    if (p.columns != 2560 || p.experts != 512 || !p.tokens || p.tokens > 2048 || p.reserved || p.output_stride_bytes < 2048 || p.output_stride_bytes % 16) {
+    if (p.columns != 2560 || p.experts != 512 || !p.tokens || p.tokens > 4096 || p.reserved || p.output_stride_bytes < 2048 || p.output_stride_bytes % 16) {
         if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
         return;
     }
@@ -4164,7 +4588,7 @@ kernel void nax_gdn_proj_gates_f32(device const float* w_alpha [[buffer(0)]],
     constexpr uint Plane = uint(Cols) * uint(StageStride), Buffer = uint(Parts) * Plane;
     alignas(16) threadgroup bfloat stage[2 * Buffer];
     const ushort tid = sg * 32u + lane;
-    if (!p.rows || p.rows > 2048u || !p.columns || p.columns % 32u != 0u ||
+    if (!p.rows || p.rows > 4096u || !p.columns || p.columns % 32u != 0u ||
         !p.heads || p.heads != p.outputs || p.gate_stride % 4u != 0u || p.gate_stride < ulong(p.heads) * 4ul) {
         if (!tid && !group.x && !group.y) atomic_fetch_or_explicit(error, 1u, memory_order_relaxed);
         return;
@@ -5422,6 +5846,27 @@ struct G12R4Scratch {
 };
 static_assert(sizeof(G12R4Scratch) <= 16384, "G12R4Scratch occupancy budget (<= 16 KiB)");
 
+struct G12R2Scratch {
+    alignas(16) bfloat stage[16 * 256];
+    alignas(16) float scores[24 * 16];
+    float row_max[24];
+    float row_sum[24];
+    float prev_scale[32];
+    atomic_uint rescale;
+};
+static_assert(sizeof(G12R2Scratch) <= 10240, "G12R2Scratch exact 10 KiB 3-TG/core occupancy budget");
+
+struct G12R1Scratch {
+    alignas(16) bfloat stage[16 * 256];
+    alignas(16) float scores[16 * 16];
+    float row_max[16];
+    float row_sum[16];
+    float prev_scale[16];
+    atomic_uint rescale;
+    uint tile_abort;
+};
+static_assert(sizeof(G12R1Scratch) <= 10922, "G12R1Scratch 3-TG/core occupancy budget (<= 10.66 KiB)");
+
 static inline void softmax_lane_g12(threadgroup float* scores_and_probs,
     threadgroup float* row_max, threadgroup float* row_sum, threadgroup float* prev_scale,
     threadgroup atomic_uint* rescale, thread const uint (&entries)[4],
@@ -5481,6 +5926,77 @@ static inline void softmax_lane_g12(threadgroup float* scores_and_probs,
         prev_scale[fused_row] = scale;
         row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
         row_max[fused_row] = next_max;
+    }
+}
+
+static inline void softmax_lane_g12_r2(threadgroup float* scores_and_probs,
+    threadgroup float* row_max, threadgroup float* row_sum, threadgroup float* prev_scale,
+    threadgroup atomic_uint* rescale, thread const uint (&entries)[4],
+    uint first_pos, uint active_rows, ushort tid, thread uint& bad) {
+    const uint active_lanes = active_rows * 24u;
+    const uint fused_row = uint(tid) >> 1;
+    const uint col = (uint(tid) & 1u) * 8u;
+    uint allowed = 0u;
+    float local_max = -INFINITY;
+    float score[8];
+    if (uint(tid) < active_lanes) {
+        const uint row = min(fused_row / 12u, active_rows - 1u);
+        const uint causal_end = first_pos + row + 1u;
+        #pragma unroll
+        for (uint slot = 0u; slot < 2u; ++slot) {
+            const uint entry = entries[(col >> 2) + slot];
+            if (entry == kNoEntry || !((entry >> row) & 1u)) continue;
+            const uint first = (entry >> 8u) * 4u;
+            #pragma unroll
+            for (uint t = 0u; t < 4u; ++t) {
+                if (first + t < causal_end) allowed |= 1u << (slot * 4u + t);
+            }
+        }
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            if ((allowed >> j) & 1u) {
+                float sv = scores_and_probs[fused_row * 16u + col + j] * 0.0625f;
+                if (nax_detail::nonfinite_bit(sv)) { bad |= 1u; sv = 0.0f; }
+                score[j] = sv;
+                local_max = max(local_max, sv);
+            } else {
+                score[j] = -INFINITY;
+            }
+        }
+        local_max = max(local_max, simd_shuffle_xor(local_max, 1u));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup bfloat* probs_strided16 = reinterpret_cast<threadgroup bfloat*>(scores_and_probs);
+    if (uint(tid) < active_lanes) {
+        const float prev_max = row_max[fused_row];
+        const float next_max = max(prev_max, local_max);
+        float local_sum = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const float p_f32 = ((allowed >> j) & 1u) ? exp(score[j] - next_max) : 0.0f;
+            const bfloat p_bf = nax_detail::clean_bf16(p_f32, bad);
+            probs_strided16[fused_row * 16u + col + j] = p_bf;
+            local_sum += float(p_bf);
+        }
+        local_sum += simd_shuffle_xor(local_sum, 1u);
+        if (col == 0u) {
+            float scale = 1.0f;
+            if (next_max != prev_max) {
+                if (prev_max == -INFINITY) {
+                    scale = 0.0f;
+                } else {
+                    scale = exp(prev_max - next_max);
+                    atomic_store_explicit(rescale, 1u, memory_order_relaxed);
+                }
+            }
+            prev_scale[fused_row] = scale;
+            row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
+            row_max[fused_row] = next_max;
+        }
+    } else if (tid < 64u) {
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) probs_strided16[fused_row * 16u + col + j] = bfloat(0);
+        if (col == 0u) prev_scale[fused_row] = 1.0f;
     }
 }
 
@@ -5717,16 +6233,28 @@ kernel void nax_qsa_attention_g12(device bfloat* q_bf16 [[buffer(0)]], device co
             }
         }
 
+#ifdef TOKSPUR_PRIVATE_QSA_VECTOR
+        // Issue the matching value fetch while staging the keys. Keep
+        // the two vector loads per thread live only across the QK product.
+        uint4 pending_v[2];
+        #pragma unroll
+#endif
         for (uint chunk = tid; chunk < 512u; chunk += 256u) {
             const uint token = chunk >> 5, vec8 = (chunk & 31u) * 8u;
             const uint entry = step_entries[token >> 2];
             const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
             threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + token * 256u + vec8);
             if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
+#ifdef TOKSPUR_PRIVATE_QSA_VECTOR
+                pending_v[chunk >> 8] = qsa_kv::read8(values, phys_tok, kv_width, kv_head * 256u + vec8, p.compact_kv);
+#endif
                 const uint4 raw = qsa_kv::read8(keys, phys_tok, kv_width, kv_head * 256u + vec8, p.compact_kv);
                 dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
                 dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
             } else {
+#ifdef TOKSPUR_PRIVATE_QSA_VECTOR
+                pending_v[chunk >> 8] = uint4(0);
+#endif
                 dst[0] = ushort4(0);
                 dst[1] = ushort4(0);
             }
@@ -5738,6 +6266,15 @@ kernel void nax_qsa_attention_g12(device bfloat* q_bf16 [[buffer(0)]], device co
         step_scores.store(st.slice<N, M>(0, 0));
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#ifdef TOKSPUR_PRIVATE_QSA_VECTOR
+        #pragma unroll
+        for (uint chunk = tid; chunk < 512u; chunk += 256u) {
+            const uint4 raw = pending_v[chunk >> 8];
+            threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + chunk * 8u);
+            dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
+            dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
+        }
+#else
         for (uint chunk = tid; chunk < 512u; chunk += 256u) {
             const uint token = chunk >> 5, vec8 = (chunk & 31u) * 8u;
             const uint entry = step_entries[token >> 2];
@@ -5752,6 +6289,7 @@ kernel void nax_qsa_attention_g12(device bfloat* q_bf16 [[buffer(0)]], device co
                 dst[1] = ushort4(0);
             }
         }
+#endif
         if (tid < 192u) {
             nax_qsa_g12_detail::softmax_lane_g12(scratch.scores, scratch.row_max, scratch.row_sum,
                 scratch.prev_scale, &scratch.rescale, step_entries, first_pos, active_rows, tid, bad);
@@ -6220,6 +6758,792 @@ kernel void nax_qsa_attention_g12_reduce_r4(device const float* partials [[buffe
         const float val = numerator / denominator;
         bad |= nax_detail::nonfinite_bit(val);
         output[ulong(global_row) * p.q_stride + ulong(kv_head * 12u + h_in_group) * 256u + tid] = val;
+    }
+    if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
+}
+
+kernel void nax_qsa_pack_queries_bf16_r2(device const float* query [[buffer(0)]], device bfloat* q_bf16 [[buffer(1)]],
+    constant nax_detail::NaxQsaG12Args& p [[buffer(2)]], device atomic_uint* error [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]) {
+    const uint total_vec4 = p.kv_heads * p.num_tiles * 32u * 64u;
+    if (idx >= total_vec4) return;
+    const uint col4 = (idx & 63u) * 4u;
+    const uint tmp = idx >> 6;
+    const uint m = tmp & 31u;
+    const uint head_tile = tmp >> 5;
+    const uint tile = head_tile % p.num_tiles;
+    const uint kv_head = head_tile / p.num_tiles;
+    const uint r = m / 12u, h_in_group = m % 12u;
+    const uint row = tile * 2u + r;
+    device bfloat4* dst = reinterpret_cast<device bfloat4*>(q_bf16 + ulong(idx) * 4ul);
+    if (m < 24u && row < p.rows) {
+        uint bad = 0u;
+        device const float* src_ptr = query + ulong(row) * p.q_stride + ulong(kv_head * 12u + h_in_group) * 256u + col4;
+        const float4 src = float4(*reinterpret_cast<device const packed_float4*>(src_ptr));
+        *dst = bfloat4(
+            nax_detail::clean_bf16(src.x, bad),
+            nax_detail::clean_bf16(src.y, bad),
+            nax_detail::clean_bf16(src.z, bad),
+            nax_detail::clean_bf16(src.w, bad));
+        if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
+    } else {
+        *dst = bfloat4(0);
+    }
+}
+
+kernel void nax_qsa_build_tile_lists_r2(device const uint* ids [[buffer(0)]], device uint* tile_lists [[buffer(1)]],
+    device uint* tile_counts [[buffer(2)]], constant nax_detail::NaxQsaG12Args& p [[buffer(3)]],
+    device atomic_uint* error [[buffer(7)]], uint group [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    // O(1) parallel binary-search merge of two sorted <=513-element block lists in one SIMD-group.
+    threadgroup uint s_ids0[513];
+    threadgroup uint s_ids1[513];
+    threadgroup ushort a_lb[513];
+    threadgroup uchar a_mask[513];
+    threadgroup uchar b_dup[513];
+    threadgroup ushort b_uniq_before[514];
+
+    if (sg != 0u || group >= p.num_tiles) return;
+    const uint first_row = group * 2u;
+    if (first_row >= p.rows) return;
+    const uint active_rows = min(2u, p.rows - first_row);
+    const ulong history_blocks_ul = (ulong(p.base) + ulong(first_row) + ulong(active_rows) + 3ul) >> 2;
+    if (p.block_budget > 512u || history_blocks_ul > nax_qsa_g12_detail::kMaxHistoryBlocks) {
+        if (!lane) {
+            atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+            tile_counts[group] = 0x80000000u;
+        }
+        return;
+    }
+    device uint* out_list = tile_lists + ulong(group) * p.list_stride;
+
+    uint n_len[2] = {0u, 0u};
+    uint bad_local = 0u;
+    for (uint r = 0u; r < active_rows; ++r) {
+        threadgroup uint* dst = (r == 0u) ? s_ids0 : s_ids1;
+        const uint row = first_row + r;
+        const uint prefix = p.base + row + 1u;
+        const uint blocks = prefix >> 2;
+        const uint rem = prefix & 3u;
+        uint count = 0u;
+        if (blocks <= p.block_budget) {
+            count = blocks;
+            for (uint s = uint(lane); s < blocks; s += 32u) dst[s] = s;
+        } else {
+            count = p.block_budget;
+            device const uint* row_ids = ids + ulong(row) * p.id_stride;
+            for (uint s = uint(lane); s < p.block_budget; s += 32u) {
+                const uint b = row_ids[s];
+                if (b >= blocks || (s > 0u && b <= row_ids[s - 1u])) bad_local |= 4u;
+                dst[s] = b;
+            }
+        }
+        if (rem) {
+            if (!lane) dst[count] = blocks;
+            ++count;
+        }
+        n_len[r] = count;
+    }
+    if (simd_or(bad_local)) {
+        if (!lane) {
+            atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+            tile_counts[group] = 0x80000000u;
+        }
+        return;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n0 = n_len[0], n1 = n_len[1];
+    if (active_rows == 1u) {
+        for (uint i = uint(lane); i < n0; i += 32u) {
+            if (i < p.list_stride) out_list[i] = (s_ids0[i] << 8u) | 1u;
+        }
+        if (!lane) {
+            if (n0 > p.list_stride) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+            tile_counts[group] = min(n0, p.list_stride);
+        }
+        return;
+    }
+
+    for (uint j = uint(lane); j < n1; j += 32u) b_dup[j] = 0u;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = uint(lane); i < n0; i += 32u) {
+        const uint val = s_ids0[i];
+        uint lo = 0u, hi = n1;
+        while (lo < hi) {
+            const uint mid = (lo + hi) >> 1;
+            if (s_ids1[mid] < val) lo = mid + 1u;
+            else hi = mid;
+        }
+        a_lb[i] = ushort(lo);
+        if (lo < n1 && s_ids1[lo] == val) {
+            a_mask[i] = 3u;
+            b_dup[lo] = 1u;
+        } else {
+            a_mask[i] = 1u;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint running_u = 0u;
+    for (uint jb = 0u; jb < n1; jb += 32u) {
+        const uint j = jb + uint(lane);
+        const uint is_u = (j < n1) ? uint(1u - b_dup[j]) : 0u;
+        const uint pref = simd_prefix_exclusive_sum(is_u);
+        if (j < n1) b_uniq_before[j] = ushort(running_u + pref);
+        running_u += simd_sum(is_u);
+    }
+    if (!lane) b_uniq_before[n1] = ushort(running_u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = uint(lane); i < n0; i += 32u) {
+        const uint pos = i + uint(b_uniq_before[a_lb[i]]);
+        if (pos < p.list_stride) out_list[pos] = (s_ids0[i] << 8u) | uint(a_mask[i]);
+    }
+    for (uint j = uint(lane); j < n1; j += 32u) {
+        if (!b_dup[j]) {
+            const uint val = s_ids1[j];
+            uint lo = 0u, hi = n0;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1;
+                if (s_ids0[mid] < val) lo = mid + 1u;
+                else hi = mid;
+            }
+            const uint pos = lo + uint(b_uniq_before[j]);
+            if (pos < p.list_stride) out_list[pos] = (val << 8u) | 2u;
+        }
+    }
+    const uint total = n0 + uint(b_uniq_before[n1]);
+    if (!lane) {
+        if (total > p.list_stride) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        tile_counts[group] = min(total, p.list_stride);
+    }
+}
+
+kernel void nax_qsa_attention_g12_r2(device bfloat* q_bf16 [[buffer(0)]], device const ushort* keys [[buffer(1)]],
+    device const ushort* values [[buffer(2)]], device const uint* tile_lists [[buffer(3)]],
+    device const uint* tile_counts [[buffer(4)]], device float* output [[buffer(5)]],
+    device float* partials [[buffer(6)]], device atomic_uint* error [[buffer(7)]],
+    device float* statistics [[buffer(8)]], constant nax_detail::NaxQsaG12Args& p [[buffer(9)]],
+    uint3 group [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    // 2 query rows (24 active heads padded to M=32) across 256 threads (8 SIMD-groups):
+    // running holds 32*256/256 = 32 FP32 regs/thread and G12R2Scratch is 10.6 KiB -> 3 TGs/core occupancy.
+    constexpr ushort M = 32, N = 16, D = 256;
+    threadgroup nax_qsa_g12_detail::G12R2Scratch scratch;
+
+    const uint kv_head = group.x, split = group.z;
+    const uint tile = (!p.sparse_mode && p.splits == 1u && group.y < p.num_tiles) ? (p.num_tiles - 1u - group.y) : group.y;
+    if (kv_head >= p.kv_heads || tile >= p.num_tiles || split >= p.splits) return;
+    const uint first_row = tile * 2u;
+    if (first_row >= p.rows) return;
+    const uint active_rows = min(2u, p.rows - first_row);
+    const uint max_valid_tok = p.base + first_row + active_rows;
+    const uint history_blocks = (max_valid_tok + 3u) >> 2;
+    const uint all_rows_mask = (1u << active_rows) - 1u;
+
+    uint count = history_blocks;
+    device const uint* list = nullptr;
+    if (p.sparse_mode) {
+        const uint raw_count = tile_counts[tile];
+        if (raw_count >= 0x80000000u) return;
+        count = min(raw_count, p.list_stride);
+        list = tile_lists + ulong(tile) * p.list_stride;
+    }
+
+    const uint per_split = nax_qsa_g12_detail::split_entries(count, p.splits);
+    const uint begin = split * per_split;
+    if (begin >= count) return;
+    const uint end = min(count, begin + per_split);
+
+    if (tid < 24u) {
+        scratch.row_max[tid] = -INFINITY;
+        scratch.row_sum[tid] = 0.0f;
+    }
+
+    device bfloat* tile_q = q_bf16 + (ulong(kv_head) * p.num_tiles + tile) * (32ul * 256ul);
+    auto qt = tensor(tile_q, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+    auto pt = tensor(reinterpret_cast<threadgroup bfloat*>(scratch.scores), dextents<int, 2>{N, M}, array<int, 2>{1, N});
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> kv_stage(scratch.stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+    auto q0 = qt.slice<D, M>(0, 0);
+    auto p0 = pt.slice<N, M>(0, 0);
+    auto stage0 = kv_stage.slice<D, N>(0, 0);
+
+    constexpr auto qk_desc = matmul2d_descriptor(M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(M, D, N, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    static_assert(!qk_desc.relaxed_precision && !pv_desc.relaxed_precision, "BF16 G12 R2 FlashAttention with exact FP32 accumulation");
+    matmul2d<qk_desc, execution_simdgroups<8>> qk_op;
+    matmul2d<pv_desc, execution_simdgroups<8>> pv_op;
+
+    auto running = pv_op.get_destination_cooperative_tensor<decltype(p0), decltype(stage0), float>();
+    const bool running_full = uint(running.get_capacity()) * 256u == uint(M) * D;
+    #pragma unroll
+    for (ushort i = 0; i < running.get_capacity(); ++i) {
+        if (running_full || running.is_valid_element(i)) running[i] = 0.0f;
+    }
+
+    const ushort lane = tid & 31u;
+    const ushort sg = tid >> 5u;
+    const uint kv_width = p.kv_heads * 256u;
+    uint bad = 0u;
+
+    for (uint step = begin; step < end; step += 4u) {
+        if (tid == 0u) atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
+
+        uint my_e = nax_qsa_g12_detail::kNoEntry;
+        if (lane < 4u && step + lane < end) {
+            const uint idx = step + lane;
+            if (list) {
+                const uint e = list[idx];
+                if ((e >> 8u) < history_blocks) my_e = e;
+            } else if (idx < history_blocks) {
+                my_e = (idx << 8u) | all_rows_mask;
+            }
+        }
+
+        if (p.compact_kv) {
+            const uint blk32 = kv_head * 32u + uint(lane);
+            const uint head_shift = kv_head * 8u;
+            for (ushort pass = 0; pass < 2; ++pass) {
+                const uint token = uint(pass) * 8u + uint(sg);
+                const uint entry = simd_broadcast(my_e, ushort(pass * 2u + (sg >> 2u)));
+                const uint phys_tok = (entry >> 8u) * 4u + (uint(sg) & 3u);
+                threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + token * 256u + uint(lane) * 8u);
+                if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
+                    device const ushort* k_row = keys + ulong(phys_tok) * 400ul;
+                    device const uint* k_blk = reinterpret_cast<device const uint*>(reinterpret_cast<device const uchar*>(k_row) + blk32 * 12u);
+                    const uint b0 = k_blk[0];
+                    const uint b1 = k_blk[1];
+                    const uint ez = k_blk[2];
+                    const uint kb_raw = (lane == 0u) ? uint(k_row[399]) : 0u;
+                    const ushort k_base = ushort(((simd_broadcast(kb_raw, 0u) >> head_shift) & 0xffu) << 7u);
+                    dst[0] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(k_row, k_base, b0, ez), bad);
+                    dst[1] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(k_row, k_base, b1, ez >> 16u), bad);
+                } else {
+                    dst[0] = ushort4(0);
+                    dst[1] = ushort4(0);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto step_scores = qk_op.get_destination_cooperative_tensor<decltype(q0), decltype(stage0), float>();
+            qk_op.run(q0, stage0, step_scores);
+            #pragma unroll
+            for (ushort i = 0; i < step_scores.get_capacity(); ++i) {
+                if (step_scores.is_valid_element(i)) {
+                    const auto c = step_scores.get_multidimensional_index(i);
+                    if (uint(c[1]) < 24u) scratch.scores[uint(c[1]) * 16u + uint(c[0])] = float(step_scores[i]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (ushort pass = 0; pass < 2; ++pass) {
+                const uint chunk = uint(tid) + uint(pass) * 256u;
+                const uint entry = simd_broadcast(my_e, ushort(pass * 2u + (sg >> 2u)));
+                const uint phys_tok = (entry >> 8u) * 4u + (uint(sg) & 3u);
+                threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + chunk * 8u);
+                if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
+                    device const ushort* v_row = values + ulong(phys_tok) * 400ul;
+                    device const uint* v_blk = reinterpret_cast<device const uint*>(reinterpret_cast<device const uchar*>(v_row) + blk32 * 12u);
+                    const uint b0 = v_blk[0];
+                    const uint b1 = v_blk[1];
+                    const uint ez = v_blk[2];
+                    const uint vb_raw = (lane == 0u) ? uint(v_row[399]) : 0u;
+                    const ushort v_base = ushort(((simd_broadcast(vb_raw, 0u) >> head_shift) & 0xffu) << 7u);
+                    dst[0] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(v_row, v_base, b0, ez), bad);
+                    dst[1] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(v_row, v_base, b1, ez >> 16u), bad);
+                } else {
+                    dst[0] = ushort4(0);
+                    dst[1] = ushort4(0);
+                }
+            }
+        } else {
+            for (ushort pass = 0; pass < 2; ++pass) {
+                const uint chunk = uint(tid) + uint(pass) * 256u;
+                const uint token = chunk >> 5, vec8 = (chunk & 31u) * 8u;
+                const uint entry = simd_broadcast(my_e, ushort(token >> 2));
+                const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
+                threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + token * 256u + vec8);
+                if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
+                    const uint4 raw = qsa_kv::read8(keys, phys_tok, kv_width, kv_head * 256u + vec8, false);
+                    dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
+                    dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
+                } else {
+                    dst[0] = ushort4(0);
+                    dst[1] = ushort4(0);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto step_scores = qk_op.get_destination_cooperative_tensor<decltype(q0), decltype(stage0), float>();
+            qk_op.run(q0, stage0, step_scores);
+            #pragma unroll
+            for (ushort i = 0; i < step_scores.get_capacity(); ++i) {
+                if (step_scores.is_valid_element(i)) {
+                    const auto c = step_scores.get_multidimensional_index(i);
+                    if (uint(c[1]) < 24u) scratch.scores[uint(c[1]) * 16u + uint(c[0])] = float(step_scores[i]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (ushort pass = 0; pass < 2; ++pass) {
+                const uint chunk = uint(tid) + uint(pass) * 256u;
+                const uint token = chunk >> 5, vec8 = (chunk & 31u) * 8u;
+                const uint entry = simd_broadcast(my_e, ushort(token >> 2));
+                const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
+                threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + chunk * 8u);
+                if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
+                    const uint4 raw = qsa_kv::read8(values, phys_tok, kv_width, kv_head * 256u + vec8, false);
+                    dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
+                    dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
+                } else {
+                    dst[0] = ushort4(0);
+                    dst[1] = ushort4(0);
+                }
+            }
+        }
+        uint step_entries[4];
+        #pragma unroll
+        for (ushort s = 0; s < 4; ++s) {
+            step_entries[s] = simd_broadcast(my_e, s);
+        }
+        nax_qsa_g12_detail::softmax_lane_g12_r2(scratch.scores, scratch.row_max, scratch.row_sum,
+            scratch.prev_scale, &scratch.rescale, step_entries, p.base + first_row, active_rows, tid, bad);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed)) {
+            for (ushort i = 0; i < running.get_capacity(); ++i) {
+                if (!running_full && !running.is_valid_element(i)) continue;
+                const auto coord = running.get_multidimensional_index(i);
+                running[i] = float(running[i]) * scratch.prev_scale[ushort(coord[1])];
+            }
+        }
+        pv_op.run(p0, stage0, running);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.splits == 1u) {
+        #pragma unroll
+        for (ushort i = 0; i < running.get_capacity(); ++i) {
+            if (!running_full && !running.is_valid_element(i)) continue;
+            const auto coord = running.get_multidimensional_index(i);
+            const uint d = uint(coord[0]), m = uint(coord[1]);
+            if (m < 24u) {
+                const uint r = m / 12u, h_in_group = m % 12u;
+                if (r < active_rows && d < 256u) {
+                    const float denom = scratch.row_sum[m];
+                    if (nax_detail::nonfinite_bit(denom) || denom <= 0.0f) {
+                        bad |= 1u;
+                    } else {
+                        const float val = float(running[i]) / denom;
+                        bad |= nax_detail::nonfinite_bit(val);
+                        output[ulong(first_row + r) * p.q_stride + ulong(kv_head * 12u + h_in_group) * 256u + d] = val;
+                    }
+                }
+            }
+        }
+    } else {
+        const ulong slot = (ulong(tile) * p.kv_heads + kv_head) * p.splits + split;
+        auto target = tensor(partials + slot * (32ul * 256ul), dextents<int, 2>{D, M}, array<int, 2>{1, D});
+        running.store(target.slice<D, M>(0, 0));
+        if (tid < M) {
+            statistics[(slot * 32ul + tid) * 2ul] = (tid < 24u) ? scratch.row_max[tid] : -INFINITY;
+            statistics[(slot * 32ul + tid) * 2ul + 1ul] = (tid < 24u) ? scratch.row_sum[tid] : 0.0f;
+        }
+    }
+    if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
+}
+
+kernel void nax_qsa_attention_g12_reduce_r2(device const float* partials [[buffer(0)]], device const float* statistics [[buffer(1)]],
+    device const uint* tile_counts [[buffer(2)]], device float* output [[buffer(3)]],
+    constant nax_detail::NaxQsaG12Args& p [[buffer(4)]], device atomic_uint* error [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float weights[16];
+    threadgroup float sg_max_vals[8];
+
+    const uint kv_head = group.x, row_head = group.y;
+    if (kv_head >= p.kv_heads || row_head >= p.rows * 12u || tid >= 256u) return;
+    const uint global_row = row_head / 12u, h_in_group = row_head % 12u;
+    const uint tile = global_row >> 1, r = global_row & 1u;
+    const uint first_row = tile * 2u;
+    const uint active_rows = min(2u, p.rows - first_row);
+    const uint fused_row = r * 12u + h_in_group;
+
+    uint count = (p.base + first_row + active_rows + 3u) >> 2;
+    if (p.sparse_mode) {
+        const uint raw_count = tile_counts[tile];
+        if (raw_count >= 0x80000000u) return;
+        count = min(raw_count, p.list_stride);
+    }
+    const uint written = nax_qsa_g12_detail::written_splits(count, p.splits);
+    const ulong head_slot = (ulong(tile) * p.kv_heads + kv_head) * p.splits;
+
+    const float maximum = tid < written ? statistics[((head_slot + tid) * 32ul + fused_row) * 2ul] : -INFINITY;
+    const float grp_max = simd_max(maximum);
+    if (lane == 0u) sg_max_vals[sg] = grp_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_maximum = simd_max(lane < 8u ? sg_max_vals[lane] : -INFINITY);
+    if (tid < written) {
+        weights[tid] = (maximum == -INFINITY || row_maximum == -INFINITY) ? 0.0f : exp(maximum - row_maximum);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float numerator = 0.0f, denominator = 0.0f;
+    for (uint s = 0u; s < written; ++s) {
+        const float w = weights[s];
+        if (w > 0.0f) {
+            const ulong stat = ((head_slot + s) * 32ul + fused_row) * 2ul;
+            numerator += w * partials[((head_slot + s) * 32ul + fused_row) * 256ul + tid];
+            denominator += w * statistics[stat + 1ul];
+        }
+    }
+    uint bad = 0u;
+    if (nax_detail::nonfinite_bit(denominator) || denominator <= 0.0f) {
+        bad |= 1u;
+    } else {
+        const float val = numerator / denominator;
+        bad |= nax_detail::nonfinite_bit(val);
+        output[ulong(global_row) * p.q_stride + ulong(kv_head * 12u + h_in_group) * 256u + tid] = val;
+    }
+    if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
+}
+
+kernel void nax_qsa_pack_queries_bf16_r1(device const float* query [[buffer(0)]], device bfloat* q_bf16 [[buffer(1)]],
+    constant nax_detail::NaxQsaG12Args& p [[buffer(2)]], device atomic_uint* error [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]) {
+    const uint total_vec4 = p.kv_heads * p.num_tiles * 16u * 64u;
+    if (idx >= total_vec4) return;
+    const uint col4 = (idx & 63u) * 4u;
+    const uint tmp = idx >> 6;
+    const uint m = tmp & 15u;
+    const uint head_tile = tmp >> 4;
+    const uint row = head_tile % p.num_tiles;
+    const uint kv_head = head_tile / p.num_tiles;
+    device bfloat4* dst = reinterpret_cast<device bfloat4*>(q_bf16 + ulong(idx) * 4ul);
+    if (m < 12u && row < p.rows) {
+        uint bad = 0u;
+        device const float* src_ptr = query + ulong(row) * p.q_stride + ulong(kv_head * 12u + m) * 256u + col4;
+        const float4 src = float4(*reinterpret_cast<device const packed_float4*>(src_ptr));
+        *dst = bfloat4(
+            nax_detail::clean_bf16(src.x, bad),
+            nax_detail::clean_bf16(src.y, bad),
+            nax_detail::clean_bf16(src.z, bad),
+            nax_detail::clean_bf16(src.w, bad));
+        if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
+    } else {
+        *dst = bfloat4(0);
+    }
+}
+
+kernel void nax_qsa_attention_g12_r1(device bfloat* q_bf16 [[buffer(0)]], device const ushort* keys [[buffer(1)]],
+    device const ushort* values [[buffer(2)]], device const uint* selected_ids [[buffer(3)]],
+    device const float* gate [[buffer(4)]],
+    device float* output [[buffer(5)]], device atomic_uint* error [[buffer(7)]],
+    constant nax_detail::NaxQsaG12Args& p [[buffer(9)]],
+    uint3 group [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    // 1 query row (12 active heads padded to M=16) across 256 threads (8 SIMD-groups):
+    // 16 FP32 running regs/thread, 9.4 KiB threadgroup SRAM -> 3 TGs/core = 24 warps/core (2x warp occupancy, zero mem_device barriers).
+    constexpr ushort M = 16, N = 16, D = 256;
+    threadgroup nax_qsa_g12_detail::G12R1Scratch scratch;
+
+    const uint kv_head = group.x;
+    const uint row = group.y;
+    if (kv_head >= p.kv_heads || row >= p.rows || group.z != 0u || p.splits != 1u) return;
+
+    const uint prefix = p.base + row + 1u;
+    const uint full_blocks = prefix >> 2;
+    const uint rem = prefix & 3u;
+    const uint history_blocks = (prefix + 3u) >> 2;
+    if (p.block_budget > 512u || ulong(history_blocks) > nax_qsa_g12_detail::kMaxHistoryBlocks) {
+        if (tid == 0u) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+
+    const bool use_ids = p.sparse_mode && (full_blocks > p.block_budget);
+    const uint selected_full = use_ids ? p.block_budget : full_blocks;
+    const uint count = selected_full + (rem ? 1u : 0u);
+    device const uint* row_ids = use_ids ? (selected_ids + ulong(row) * p.id_stride) : nullptr;
+
+    if (tid == 0u) scratch.tile_abort = 0u;
+    if (tid < M) {
+        scratch.row_max[tid] = -INFINITY;
+        scratch.row_sum[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (use_ids) {
+        uint bad_id = 0u;
+        for (uint s = uint(tid); s < selected_full; s += 256u) {
+            const uint b = row_ids[s];
+            if (b >= full_blocks || (s > 0u && b <= row_ids[s - 1u])) bad_id = 1u;
+        }
+        if (simd_or(bad_id)) {
+            if ((tid & 31u) == 0u) {
+                scratch.tile_abort = 1u;
+                atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (scratch.tile_abort) return;
+    }
+
+    device bfloat* tile_q = q_bf16 + (ulong(kv_head) * p.num_tiles + row) * (16ul * 256ul);
+    auto qt = tensor(tile_q, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+    auto st = tensor(scratch.scores, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+    auto pt = tensor(reinterpret_cast<threadgroup bfloat*>(scratch.scores), dextents<int, 2>{N, M}, array<int, 2>{1, 2 * N});
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> kv_stage(scratch.stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+    auto q0 = qt.slice<D, M>(0, 0);
+    auto p0 = pt.slice<N, M>(0, 0);
+    auto stage0 = kv_stage.slice<D, N>(0, 0);
+
+    constexpr auto qk_desc = matmul2d_descriptor(M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(M, D, N, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    static_assert(!qk_desc.relaxed_precision && !pv_desc.relaxed_precision, "BF16 G12 R1 FlashAttention with exact FP32 accumulation");
+    matmul2d<qk_desc, execution_simdgroups<8>> qk_op;
+    matmul2d<pv_desc, execution_simdgroups<8>> pv_op;
+
+    auto running = pv_op.get_destination_cooperative_tensor<decltype(p0), decltype(stage0), float>();
+    const bool running_full = uint(running.get_capacity()) * 256u == uint(M) * D;
+    #pragma unroll
+    for (ushort i = 0; i < running.get_capacity(); ++i) {
+        if (running_full || running.is_valid_element(i)) running[i] = 0.0f;
+    }
+
+    const ushort lane = tid & 31u;
+    const uint kv_width = p.kv_heads * 256u;
+    const uint first_pos = p.base + row;
+    const uint max_valid_tok = prefix;
+    uint bad = 0u;
+
+    for (uint step = 0u; step < count; step += 4u) {
+        if (tid == 0u) atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
+
+        uint my_e = nax_qsa_g12_detail::kNoEntry;
+        if (lane < 4u && step + lane < count) {
+            const uint idx = step + lane;
+            const uint b = (idx < selected_full) ? (use_ids ? row_ids[idx] : idx) : full_blocks;
+            my_e = (b << 8u) | 1u;
+        }
+        uint step_entries[4];
+        #pragma unroll
+        for (ushort s = 0; s < 4; ++s) {
+            step_entries[s] = simd_broadcast(my_e, s);
+        }
+
+        if (p.compact_kv) {
+            const ushort sg = tid >> 5u;
+            const uint blk32 = kv_head * 32u + uint(lane);
+            const uint head_shift = kv_head * 8u;
+            const uint tok0 = uint(sg), tok1 = 8u + uint(sg);
+            const uint e0 = simd_broadcast(my_e, ushort(sg >> 2u));
+            const uint e1 = simd_broadcast(my_e, ushort(2u + (sg >> 2u)));
+            const uint pt0 = (e0 >> 8u) * 4u + (uint(sg) & 3u);
+            const uint pt1 = (e1 >> 8u) * 4u + (uint(sg) & 3u);
+            const bool v0 = (e0 != nax_qsa_g12_detail::kNoEntry) && (pt0 < max_valid_tok);
+            const bool v1 = (e1 != nax_qsa_g12_detail::kNoEntry) && (pt1 < max_valid_tok);
+
+            device const ushort* kr0 = v0 ? (keys + ulong(pt0) * 400ul) : nullptr;
+            device const ushort* kr1 = v1 ? (keys + ulong(pt1) * 400ul) : nullptr;
+            uint kb0_0 = 0u, kb1_0 = 0u, kez_0 = 0u, ktail_0 = 0u;
+            uint kb0_1 = 0u, kb1_1 = 0u, kez_1 = 0u, ktail_1 = 0u;
+            if (v0) {
+                device const uint* k_blk = reinterpret_cast<device const uint*>(reinterpret_cast<device const uchar*>(kr0) + blk32 * 12u);
+                kb0_0 = k_blk[0]; kb1_0 = k_blk[1]; kez_0 = k_blk[2];
+                if (lane < 16u) ktail_0 = uint(kr0[384u + lane]);
+            }
+            if (v1) {
+                device const uint* k_blk = reinterpret_cast<device const uint*>(reinterpret_cast<device const uchar*>(kr1) + blk32 * 12u);
+                kb0_1 = k_blk[0]; kb1_1 = k_blk[1]; kez_1 = k_blk[2];
+                if (lane < 16u) ktail_1 = uint(kr1[384u + lane]);
+            }
+            {
+                threadgroup ushort4* dst0 = reinterpret_cast<threadgroup ushort4*>(scratch.stage + tok0 * 256u + uint(lane) * 8u);
+                if (v0) {
+                    const ushort k_base = ushort(((simd_broadcast(ktail_0, 15u) >> head_shift) & 0xffu) << 7u);
+                    dst0[0] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(kr0, k_base, kb0_0, kez_0), bad);
+                    dst0[1] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(kr0, k_base, kb1_0, kez_0 >> 16u), bad);
+                } else {
+                    dst0[0] = ushort4(0); dst0[1] = ushort4(0);
+                }
+                threadgroup ushort4* dst1 = reinterpret_cast<threadgroup ushort4*>(scratch.stage + tok1 * 256u + uint(lane) * 8u);
+                if (v1) {
+                    const ushort k_base = ushort(((simd_broadcast(ktail_1, 15u) >> head_shift) & 0xffu) << 7u);
+                    dst1[0] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(kr1, k_base, kb0_1, kez_1), bad);
+                    dst1[1] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(kr1, k_base, kb1_1, kez_1 >> 16u), bad);
+                } else {
+                    dst1[0] = ushort4(0); dst1[1] = ushort4(0);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto step_scores = qk_op.get_destination_cooperative_tensor<decltype(q0), decltype(stage0), float>();
+            qk_op.run(q0, stage0, step_scores);
+            step_scores.store(st.slice<N, M>(0, 0));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            device const ushort* vr0 = v0 ? (values + ulong(pt0) * 400ul) : nullptr;
+            device const ushort* vr1 = v1 ? (values + ulong(pt1) * 400ul) : nullptr;
+            uint vb0_0 = 0u, vb1_0 = 0u, vez_0 = 0u, vtail_0 = 0u;
+            uint vb0_1 = 0u, vb1_1 = 0u, vez_1 = 0u, vtail_1 = 0u;
+            if (v0) {
+                device const uint* v_blk = reinterpret_cast<device const uint*>(reinterpret_cast<device const uchar*>(vr0) + blk32 * 12u);
+                vb0_0 = v_blk[0]; vb1_0 = v_blk[1]; vez_0 = v_blk[2];
+                if (lane < 16u) vtail_0 = uint(vr0[384u + lane]);
+            }
+            if (v1) {
+                device const uint* v_blk = reinterpret_cast<device const uint*>(reinterpret_cast<device const uchar*>(vr1) + blk32 * 12u);
+                vb0_1 = v_blk[0]; vb1_1 = v_blk[1]; vez_1 = v_blk[2];
+                if (lane < 16u) vtail_1 = uint(vr1[384u + lane]);
+            }
+            {
+                threadgroup ushort4* dst0 = reinterpret_cast<threadgroup ushort4*>(scratch.stage + uint(tid) * 8u);
+                if (v0) {
+                    const ushort v_base = ushort(((simd_broadcast(vtail_0, 15u) >> head_shift) & 0xffu) << 7u);
+                    dst0[0] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(vr0, v_base, vb0_0, vez_0), bad);
+                    dst0[1] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(vr0, v_base, vb1_0, vez_0 >> 16u), bad);
+                } else {
+                    dst0[0] = ushort4(0); dst0[1] = ushort4(0);
+                }
+                threadgroup ushort4* dst1 = reinterpret_cast<threadgroup ushort4*>(scratch.stage + (uint(tid) + 256u) * 8u);
+                if (v1) {
+                    const ushort v_base = ushort(((simd_broadcast(vtail_1, 15u) >> head_shift) & 0xffu) << 7u);
+                    dst1[0] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(vr1, v_base, vb0_1, vez_1), bad);
+                    dst1[1] = nax_detail::clean_bf16_bits4(qsa_kv::decode4(vr1, v_base, vb1_1, vez_1 >> 16u), bad);
+                } else {
+                    dst1[0] = ushort4(0); dst1[1] = ushort4(0);
+                }
+            }
+        } else {
+            for (ushort pass = 0; pass < 2; ++pass) {
+                const uint chunk = uint(tid) + uint(pass) * 256u;
+                const uint token = chunk >> 5, vec8 = (chunk & 31u) * 8u;
+                const uint entry = simd_broadcast(my_e, ushort(token >> 2));
+                const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
+                threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + token * 256u + vec8);
+                if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
+                    const uint4 raw = qsa_kv::read8(keys, phys_tok, kv_width, kv_head * 256u + vec8, false);
+                    dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
+                    dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
+                } else {
+                    dst[0] = ushort4(0);
+                    dst[1] = ushort4(0);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto step_scores = qk_op.get_destination_cooperative_tensor<decltype(q0), decltype(stage0), float>();
+            qk_op.run(q0, stage0, step_scores);
+            step_scores.store(st.slice<N, M>(0, 0));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (ushort pass = 0; pass < 2; ++pass) {
+                const uint chunk = uint(tid) + uint(pass) * 256u;
+                const uint token = chunk >> 5, vec8 = (chunk & 31u) * 8u;
+                const uint entry = simd_broadcast(my_e, ushort(token >> 2));
+                const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
+                threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + chunk * 8u);
+                if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
+                    const uint4 raw = qsa_kv::read8(values, phys_tok, kv_width, kv_head * 256u + vec8, false);
+                    dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
+                    dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
+                } else {
+                    dst[0] = ushort4(0);
+                    dst[1] = ushort4(0);
+                }
+            }
+        }
+        {
+            const uint fused_row = uint(tid) >> 4;
+            const uint col = uint(tid) & 15u;
+            const uint entry = step_entries[col >> 2];
+            const bool is_allowed = (tid < 192u) && (entry != nax_qsa_g12_detail::kNoEntry) && ((entry & 1u) != 0u) &&
+                (((entry >> 8u) * 4u + (col & 3u)) < (first_pos + 1u));
+            float my_score = -INFINITY;
+            if (is_allowed) {
+                float sv = scratch.scores[fused_row * 16u + col] * 0.0625f;
+                if (nax_detail::nonfinite_bit(sv)) { bad |= 1u; sv = 0.0f; }
+                my_score = sv;
+            }
+            float local_max = my_score;
+            local_max = max(local_max, simd_shuffle_xor(local_max, 1u));
+            local_max = max(local_max, simd_shuffle_xor(local_max, 2u));
+            local_max = max(local_max, simd_shuffle_xor(local_max, 4u));
+            local_max = max(local_max, simd_shuffle_xor(local_max, 8u));
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup bfloat* probs_strided32 = reinterpret_cast<threadgroup bfloat*>(scratch.scores);
+            const float prev_max = (tid < 192u) ? scratch.row_max[fused_row] : 0.0f;
+            const float next_max = (tid < 192u) ? max(prev_max, local_max) : 0.0f;
+            float p_val = 0.0f;
+            if (tid < 192u) {
+                const float p_f32 = is_allowed ? exp(my_score - next_max) : 0.0f;
+                const bfloat p_bf = nax_detail::clean_bf16(p_f32, bad);
+                probs_strided32[fused_row * 32u + col] = p_bf;
+                p_val = float(p_bf);
+            } else {
+                probs_strided32[fused_row * 32u + col] = bfloat(0);
+                if (col == 0u) scratch.prev_scale[fused_row] = 1.0f;
+            }
+            float half_sum = p_val;
+            #pragma unroll
+            for (ushort d = 1u; d < 8u; ++d) {
+                const float other = simd_shuffle_down(p_val, d);
+                if ((col & 7u) == 0u) half_sum += other;
+            }
+            const float total_sum = half_sum + simd_shuffle_xor(half_sum, 8u);
+            if (tid < 192u && col == 0u) {
+                float scale = 1.0f;
+                if (next_max != prev_max) {
+                    if (prev_max == -INFINITY) {
+                        scale = 0.0f;
+                    } else {
+                        scale = exp(prev_max - next_max);
+                        atomic_store_explicit(&scratch.rescale, 1u, memory_order_relaxed);
+                    }
+                }
+                scratch.prev_scale[fused_row] = scale;
+                scratch.row_sum[fused_row] = scratch.row_sum[fused_row] * scale + total_sum;
+                scratch.row_max[fused_row] = next_max;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed)) {
+            #pragma unroll
+            for (ushort i = 0; i < running.get_capacity(); ++i) {
+                if (!running_full && !running.is_valid_element(i)) continue;
+                const auto coord = running.get_multidimensional_index(i);
+                running[i] = float(running[i]) * scratch.prev_scale[ushort(coord[1])];
+            }
+        }
+        pv_op.run(p0, stage0, running);
+        if (step + 4u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (ushort i = 0; i < running.get_capacity(); ++i) {
+        if (!running_full && !running.is_valid_element(i)) continue;
+        const auto coord = running.get_multidimensional_index(i);
+        const uint d = uint(coord[0]), m = uint(coord[1]);
+        if (m < 12u && d < 256u) {
+            const float denom = scratch.row_sum[m];
+            if (nax_detail::nonfinite_bit(denom) || denom <= 0.0f) {
+                bad |= 1u;
+            } else {
+                const float val = float(running[i]) / denom;
+                bad |= nax_detail::nonfinite_bit(val);
+                const ulong out_idx = ulong(row) * p.q_stride + ulong(kv_head * 12u + m) * 256u + d;
+                if (p.list_stride == 1u) {
+                    const float g_val = gate[out_idx];
+                    bad |= nax_detail::nonfinite_bit(g_val);
+                    const float gated = val * nax_detail::sigmoid_f32(g_val);
+                    bad |= nax_detail::nonfinite_bit(gated);
+                    reinterpret_cast<device bfloat*>(output)[out_idx] = nax_detail::clean_bf16(gated, bad);
+                } else {
+                    output[out_idx] = val;
+                }
+            }
+        }
     }
     if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
 }

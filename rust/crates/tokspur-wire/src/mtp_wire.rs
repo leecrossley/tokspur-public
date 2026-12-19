@@ -451,7 +451,8 @@ pub fn mtp_input_packet(value: &Json) -> Result<u32> {
         (Some(c), Some(s)) => {
             let limit = c.unsigned_integer()?;
             need(
-                s.unsigned_integer()? == 1 && matches!(limit, 512 | 1024 | 2048 | 4096 | 8192),
+                s.unsigned_integer()? == 1
+                    && matches!(limit, 512 | 1024 | 2048 | 4096 | 8192 | 65536),
                 "MTP input-packet metadata bound/schema",
             )?;
             let depth = mtp_depth(value)?;

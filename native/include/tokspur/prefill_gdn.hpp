@@ -17,5 +17,6 @@ void encode_gdn_prefill_layer(MetalGraph&, const RecurrentWeights&, const Prefil
     GpuRowsF32 input_streams, GpuRowsF32 output_streams, RecurrentShape, GdnPolicy,
     RouterMode, bool normalize_selected, GdnChunkMode, GdnPrefillLayouts, bool legacy_order = false,
     const GdnState* work_state = nullptr, GpuRowsF32 mixed_tap = {},
-    std::span<const GdnSequence> sequences = {});
+    std::span<const GdnSequence> sequences = {},
+    bool attn_prenormed = false, const NextLayerHcPrenorm* next_prenorm = nullptr);
 }

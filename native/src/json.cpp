@@ -84,6 +84,23 @@ private:
             }
         }
     }
+    // Convert short token IDs once while we have their digits. The caller
+    // charged the node and checked the first digit. Only commit a compact
+    // integer at an array delimiter. Longer or non-integral spellings go
+    // through the normal number parser with its original error handling.
+    Json array_number() {
+        const auto start = position_;
+        Json::SmallInteger n{};
+        do {
+            const char c = input_[position_++];
+            n.digits[n.length++] = c;
+            n.value = n.value * 10 + uint32_t(c - '0');
+        } while (n.value != 0 && n.length < sizeof n.digits && position_ < input_.size() &&
+                 input_[position_] >= '0' && input_[position_] <= '9');
+        if (position_ < input_.size() && (input_[position_] == ',' || input_[position_] == ']')) return Json(n);
+        position_ = start;
+        return number();
+    }
     Json number() {
         const auto start = position_;
         consume('-');
@@ -100,8 +117,35 @@ private:
         if (consume('e') || consume('E')) { if (!consume('+')) consume('-'); digits(); }
         return Json(Json::Number{std::string(input_.substr(start, position_ - start))});
     }
-    Json value(size_t depth) {
+    // Avoid repeated vector moves for long prompt token arrays. This
+    // estimates capacity only. The parser still validates each number
+    // and delimiter, and charges every node at its original depth.
+    void reserve_integer_tail(Json::Array& items) const {
+        size_t count = 1;
+        for (size_t i = position_; i < input_.size();) {
+            const auto part = input_.substr(i, 8192);
+            const auto end = part.find(']');
+            const auto digits = part.substr(0, end);
+            unsigned commas = 0, other = 0;
+            for (char c : digits) {
+                commas += c == ',';
+                other |= unsigned(c != ',' && (c < '0' || c > '9'));
+            }
+            if (other) return;
+            count += commas;
+            if (count > limits_.nodes - nodes_ || count > (1u << 20)) return;
+            if (end != part.npos) {
+                if (count <= (i + end - position_ + 1) / 2) items.reserve(items.size() + count);
+                return;
+            }
+            i += part.size();
+        }
+    }
+    void charge(size_t depth) {
         if (++nodes_ > limits_.nodes || depth > limits_.depth) throw FormatError("JSON structural limit exceeded");
+    }
+    Json value(size_t depth) {
+        charge(depth);
         whitespace();
         const auto c = take();
         switch (c) {
@@ -114,10 +158,16 @@ private:
                 whitespace();
                 if (consume(']')) return Json(std::move(result));
                 while (true) {
-                    result.push_back(value(depth + 1));
+                    if (position_ < input_.size() && input_[position_] >= '0' && input_[position_] <= '9') {
+                        charge(depth + 1);
+                        result.push_back(array_number());
+                    } else {
+                        result.push_back(value(depth + 1));
+                    }
                     whitespace();
                     if (consume(']')) break;
                     if (!consume(',')) throw FormatError("expected JSON array delimiter");
+                    if (result.size() == 4096) reserve_integer_tail(result);
                 }
                 return Json(std::move(result));
             }
@@ -161,8 +211,11 @@ Json Json::number(double value) {
     return Json(Number{std::string(buffer, size_t(ptr - buffer))});
 }
 bool Json::is_null() const { return std::holds_alternative<std::nullptr_t>(data_); }
-Json::Kind Json::kind() const { return static_cast<Kind>(data_.index()); }
+Json::Kind Json::kind() const {
+    return std::holds_alternative<SmallInteger>(data_) ? Kind::number : static_cast<Kind>(data_.index());
+}
 std::string_view Json::number_lexeme() const {
+    if (const auto* n = std::get_if<SmallInteger>(&data_)) return {n->digits, n->length};
     const auto* value = std::get_if<Number>(&data_);
     if (!value) throw FormatError("expected JSON number");
     return value->lexeme;
@@ -178,6 +231,7 @@ std::string_view Json::string() const {
     return *value;
 }
 uint64_t Json::unsigned_integer() const {
+    if (const auto* n = std::get_if<SmallInteger>(&data_)) return n->value;
     const auto* number = std::get_if<Number>(&data_);
     if (!number) throw FormatError("expected JSON unsigned integer");
     uint64_t value = 0;
@@ -229,7 +283,7 @@ std::string Json::dump(size_t byte_limit) const {
         if (depth > 64) throw FormatError("JSON output nesting limit exceeded");
         if (std::holds_alternative<std::nullptr_t>(value.data_)) append("null");
         else if (const auto* b = std::get_if<bool>(&value.data_)) append(*b ? "true" : "false");
-        else if (const auto* n = std::get_if<Number>(&value.data_)) append(n->lexeme);
+        else if (value.kind() == Kind::number) append(value.number_lexeme());
         else if (const auto* s = std::get_if<std::string>(&value.data_)) quoted(*s);
         else if (const auto* a = std::get_if<Array>(&value.data_)) {
             append("[");
