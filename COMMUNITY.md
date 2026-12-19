@@ -2,7 +2,7 @@
 
 How long does your Mac take to fix a line of Python? This test times two edits from request to final reply. It repeats each edit so you can see how much time the cache saves.
 
-For a generation test, try [Anubis](#reproduce-the-1-anubis-qwen4-result). Our Qwen4-35B-A3B entry led all 21 matching results on 17th December 2026. Anubis measures output speed, including thinking tokens. The edit test times the full reply and checks the two edits.
+For a generation test, try [Anubis](#reproduce-the-1-anubis-qwen4-result). Our Qwen4-35B-A3B entry led all 21 matching results on 19th December 2026. Anubis measures output speed, including thinking tokens. The edit test times the full reply and checks the two edits.
 
 ## Run the two-edit speed test
 
@@ -21,13 +21,18 @@ cd tokspur
 python3.12 scripts/community_benchmark.py --model qwen4
 ```
 
-On a 128 GB Mac with Flash-Next, start `tokspur --model flash-next serve --speed-preset --drafter dflash2 --shared-prefix-cache` and pass `--model flash-next`.
+For Flash-Next on a Mac with 128 GB or more, use these commands instead and pass `--model flash-next` to the benchmark script.
 
-The script talks exclusively to `127.0.0.1`, verifies the returned Python syntax tree on every pass, and reports time to first text and full completion across initial and repeated requests. Nothing leaves your Mac.
+```sh
+tokspur --model flash-next pull --dflash2
+tokspur --model flash-next serve --speed-preset --drafter dflash2 --shared-prefix-cache
+```
+
+The script calls `127.0.0.1`, checks each edit against the expected Python syntax tree and reports the time to first text and the full reply. To check repeatability, keep the settings fixed, restart the server and run the same test again.
 
 ## Compare another local runtime
 
-Test `llama.cpp` or MLX on the exact same prompts, power state and context window. Stop the first server, launch the other runtime on your chosen port with thinking disabled, and run:
+Test `llama.cpp` or MLX on the exact same prompts, power state and context window. Stop the first server, launch the other runtime on your chosen port with thinking disabled and run these commands.
 
 ```sh
 python3.12 scripts/community_benchmark.py --model qwen4 --runtime llama.cpp --port 8080 --model-id qwen4
@@ -38,7 +43,7 @@ Set `BENCH_API_KEY` in your shell if the target server requires authentication. 
 
 ## Reproduce the #1 Anubis Qwen4 result
 
-Start a fresh Qwen4 server on tokspur 0.13.0 with Q4_K weights, the BF16 DFlash2 drafter and the speed preset:
+Start a fresh Qwen4 server on tokspur 0.13.0 with Q4_K weights, the BF16 DFlash2 drafter and the speed preset.
 
 ```sh
 tokspur --model qwen4 serve --speed-preset

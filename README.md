@@ -5,13 +5,13 @@
 
 # Run Qwen on your Mac
 
-Use Qwen with Claude Code, Codex CLI or your editor. Give several agents the same codebase, or check a contract against your policies and open the proposed changes in Word. tokspur runs the model on Apple silicon. There’s no charge per token.
+Use Qwen in Claude Code, Codex CLI or your editor. Ask about your codebase. Check a contract against your policies and open the edits in Word. The model runs on your Mac with no charge per token.
 
-**tokspur ranked first on [Anubis for Qwen4-35B-A3B](https://devpadapp.com/leaderboard.html#q=qwen4-35b-a3b).** Our 128 GB M5 Max generated **194.26 tokens/s** on the submitted run. It still led all 21 matching entries when we checked on 17th December 2026.
+**Qwen4 runs on Macs with 32 GB.** On a 128 GB M5 Max it reached **194.26 tokens/s** in [Anubis](#coding-on-a-128-gb-m5-max), the fastest of 21 Qwen4-35B-A3B entries on 19th December 2026.
 
-**The full 177B Flash-Next model fits on a 128 GB Mac.** Our 17th December test build finished the [million-token benchmark](#how-fast-is-it) in **24m 24s**, down from **55m 10s** with v0.12.0. Cached follow-ups took **435 ms** at the median on a 128 GB M5 Max.
+**The full 177B Flash-Next model fits on a 128 GB Mac.** In our [million-token test](#flash-next-with-a-million-tokens) on a 128 GB M5 Max, the v0.13.0 candidate answered 208 questions in **24m 24s**, down from **55m 10s** in v0.12.0. It got **14 more answers right**.
 
-[Install](#install-in-seconds) | [Check my Mac](https://tokspur.com/guides/choose-a-model/) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it)
+[Install v0.13.0](#install-in-seconds) | [Choose a model](#choose-a-model) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it)
 
 ## Choose a model
 
@@ -33,7 +33,9 @@ tokspur --version
 tokspur doctor
 ```
 
-The installer downloads a signed, notarised release. Run `tokspur verify-build` to check the files. After downloading the model, you can run it offline. Check which online services your editor or agent uses separately. [Privacy and update settings](https://tokspur.com/privacy/)
+Already installed? Run `tokspur update` and restart your server. Use `tokspur verify-build` to check the [signed release](https://github.com/san-digital/tokspur/releases/tag/v0.13.0).
+
+Once you’ve downloaded the model, you can run it offline. Your editor or agent may use its own online services. [Privacy and update settings](https://tokspur.com/privacy/)
 
 ## Run Qwen4
 
@@ -63,7 +65,9 @@ tokspur remembers the active drafter variant automatically. Pass `--dflash2-vari
 <details>
 <summary>Million-token contexts, multi-agent serving and SSD checkpoints</summary>
 
-Qwen4 scales from 65,536 tokens on 32 GB and 36 GB Macs up to 131,072 tokens on 48 GB Macs, 262,144 tokens on 64 GB Macs, 524,288 tokens on 96 GB Macs and 1,048,576 tokens on 128 GB Macs with DFlash2.
+With DFlash2, Qwen4 supports 65,536 tokens on 32 GB and 36 GB Macs, 131,072 on 48 GB, 262,144 on 64 GB, 524,288 on 96 GB and 1,048,576 on 128 GB.
+
+On M5 with Metal 4, Qwen4 and DFlash2 now share a 50 MiB workspace. In our [long-prompt test](https://tokspur.com/results/#qwen4-context), a 65,447-token prompt and a 3-token answer fitted within a 25 GiB worker budget on a 128 GB M5 Max.
 
 For agents that start with the same files, add `--agents 4` or `--agents 8` to the speed preset. The server stores the shared prefix once. Each agent can ask a different question. [Memory limits and batching](https://tokspur.com/docs/configuration/#qwen4)
 
@@ -145,14 +149,14 @@ tokspur review --resume "$PWD/policy-review" --document revised.docx --corpus ./
 
 ### Flash-Next with a million tokens
 
-We asked 208 questions about 2 archives on a 128 GB M5 Max. Each archive held just over a million tokens. Both runs used DFlash2 and shared memory for the common prompt. The clock includes reading both archives and answering every question. It excludes server startup.
+We asked Flash-Next to find records and apply rules in two synthetic archives of just over a million tokens each. Both runs used DFlash2 on a 128 GB M5 Max. We timed each request through to the last token. The total includes both initial reads and excludes server startup.
 
 | Flash-Next | All 208 requests | Median of 206 cached follow-ups | Exact answers |
 | --- | ---: | ---: | ---: |
 | [v0.12.0](https://github.com/san-digital/tokspur/releases/tag/v0.12.0) | 55m 10s | 931 ms | 122/208 |
-| [17th December 2026 test build](https://github.com/san-digital/tokspur/pull/42) | **24m 24s** | **435 ms** | **136/208** |
+| [v0.13.0 candidate, 17th December 2026](https://github.com/san-digital/tokspur/pull/42) | **24m 24s** | **435 ms** | **136/208** |
 
-That’s **56% less time** on this test. The first question on each archive took about 11 minutes on the newer build. It corrected 16 of v0.12.0’s mistakes and missed 2 questions that v0.12.0 answered correctly. The questions test retrieval and rule following on synthetic records.
+The candidate took about 11 minutes to read each archive and answer the first question. With the text cached, the next 206 replies took **435 ms** at the median. The candidate corrected 16 mistakes and missed 2 questions that v0.12.0 got right. [Test method](https://tokspur.com/results/methodology/#archives)
 
 ### Coding on a 128 GB M5 Max
 
@@ -167,9 +171,13 @@ On a physical 64 GB M1 Max running Metal 3.2, Qwen4 matched all `3,872/3,872` re
 
 [Full benchmarks and methodology](https://tokspur.com/results/) | [Benchmark your own Mac](COMMUNITY.md)
 
+### Do the answers repeat?
+
+We fixed a timing issue that could change replies at temperature zero. We ran the signed release twice from a fresh start on a 128 GB M5 Max. With the DFlash2 speed preset, [both models repeated all 50 replies](https://tokspur.com/results/#repeatability) byte for byte.
+
 ## Manage tokspur
 
-Check live servers with `tokspur status`, stop them cleanly with `tokspur stop`, and upgrade to the latest signed release with `tokspur update`. [Releases](https://tokspur.com/releases/)
+Check running servers with `tokspur status` and stop them with `tokspur stop`. [Updates and releases](https://tokspur.com/releases/)
 
 ## Need a custom deployment?
 
