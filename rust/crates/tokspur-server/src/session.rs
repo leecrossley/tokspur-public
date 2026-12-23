@@ -7,7 +7,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tokspur_json::{Json, JsonError, Kind};
-use tokspur_text::chat::RenderedChat;
+use tokspur_text::chat::{RenderedChat, generation_prompt_segments};
 use tokspur_text::response::{
     ResponseKind, ResponseLimits, ResponseParser, ResponseRecord, ResponseStatus,
 };
@@ -28,7 +28,7 @@ use crate::protocols::{
     build_messages_response, build_responses_response,
 };
 use crate::request_timing::PhaseStamps;
-use tokspur_wire::worker::WorkerError;
+use tokspur_wire::worker::{LivePrefillPlan, WorkerError};
 
 #[cfg(feature = "verify8")]
 use tokspur_wire::verify8::{Verify8Context, Verify8Error, Verify8Reply};
@@ -155,7 +155,7 @@ impl fmt::Debug for ServeCodec {
 
 /// The token-event callback a target receives.
 pub type TokenCallback<'a> = &'a mut dyn FnMut(&Json) -> Result<()>;
-/// `ServeTarget`: submits one worker command and returns its completion.
+/// Submits a worker command or a local live-dispatch query and returns its reply.
 pub type ServeTarget<'a> = &'a mut dyn FnMut(&Json, TokenCallback<'_>) -> Result<Json>;
 
 /// Receives one trace event (`ServeSink::prefix_trace`).
@@ -233,10 +233,57 @@ struct ParkedReasoning {
     seed: u64,
 }
 
+// A one-shot binding owned by the dispatch. Only the registry knows the
+// public handle. Neither the callback nor the trusted IDs enter Debug.
+struct LiveBinding {
+    slot: usize,
+    epoch: u64,
+    generation: u64,
+    role: LiveRole,
+}
+
+enum LiveRole {
+    Parent(Box<dyn FnOnce(Arc<[u32]>) -> Result<()> + Send>),
+    Child { cut: usize, prompt: Vec<u32> },
+}
+
+impl LiveBinding {
+    fn root(&self, assistant_cut: Option<usize>) -> Result<Json> {
+        let assistant_cut =
+            assistant_cut.ok_or(AdmissionError::Refused("missing live prompt cut"))?;
+        let cut = match &self.role {
+            LiveRole::Parent(_) => assistant_cut,
+            LiveRole::Child { cut, .. } => {
+                require(
+                    *cut > 0 && *cut < assistant_cut,
+                    "invalid inherited live prefix",
+                )?;
+                *cut
+            }
+        };
+        require(
+            self.slot < 4 && self.epoch > 0 && self.generation > 0,
+            "invalid live root identity",
+        )?;
+        Ok(Json::new_object([
+            ("slot", Json::integer(self.slot as u64)),
+            ("epoch", Json::integer(self.epoch)),
+            ("generation", Json::integer(self.generation)),
+            ("cut", Json::integer(cut as u64)),
+        ]))
+    }
+}
+
 pub struct ServeSession {
     codec: ServeCodec,
     alias: Vec<u8>,
     qwen4: bool,
+    live_forks: bool,
+    live_preemption: bool,
+    retain_live_prompt: bool,
+    live_binding: Option<LiveBinding>,
+    live_latest_interest: Option<Box<dyn Fn() -> bool + Send>>,
+    live_latest_complete: bool,
     prompt_lookup: bool,
     stack_execution: String,
     tool_enums: ToolEnumValidation,
@@ -294,6 +341,14 @@ struct RequestCheckpointTelemetry {
     reuse: Option<&'static str>,
     restored_tokens: u64,
     replayed_tokens: u64,
+    live_copy: Option<LiveCopy>,
+}
+
+#[derive(Clone, Copy)]
+struct LiveCopy {
+    inherited: u64,
+    target_bytes: u64,
+    draft_bytes: u64,
 }
 
 impl fmt::Debug for ServeSession {
@@ -462,6 +517,12 @@ impl ServeSession {
             codec,
             alias: options.alias,
             qwen4: options.qwen4,
+            live_forks: false,
+            live_preemption: false,
+            retain_live_prompt: false,
+            live_binding: None,
+            live_latest_interest: None,
+            live_latest_complete: false,
             prompt_lookup: options.prompt_lookup,
             stack_execution: options.stack_execution,
             tool_enums: options.tool_enums,
@@ -616,6 +677,128 @@ impl ServeSession {
         self.phase_stamps = PhaseStamps::default();
     }
 
+    /// Startup policy for this worker. Every prompt has the same cut whether
+    /// or not the caller asks to retain a fork handle.
+    pub(crate) fn set_live_forks(&mut self, enabled: bool) {
+        self.live_forks = enabled;
+        self.live_preemption = false;
+        self.set_live_prompt_retention(false);
+    }
+
+    /// One session stays with each resident GPU slot. Reset the prompt at
+    /// dispatch, but keep the worker's packet ancestry and generation ID.
+    pub(crate) fn set_live_preemption(&mut self, enabled: bool) {
+        self.live_preemption = self.live_forks && enabled;
+        if self.live_preemption {
+            self.reusable = false;
+        }
+    }
+
+    fn can_park(&self) -> bool {
+        self.lane_parking && !self.live_preemption
+    }
+
+    /// Rebound on every dispatch, including ordinary jobs after a retained one.
+    pub(crate) fn set_live_prompt_retention(&mut self, retain: bool) {
+        self.retain_live_prompt = self.live_forks && retain;
+        self.live_binding = None;
+        self.live_latest_interest = None;
+        self.live_latest_complete = false;
+    }
+
+    /// Publish the exact pre-header spelling only once the worker has
+    /// acknowledged the entire retained prompt and released its grant.
+    pub(crate) fn set_live_parent(
+        &mut self,
+        slot: usize,
+        epoch: u64,
+        generation: u64,
+        ready: impl FnOnce(Arc<[u32]>) -> Result<()> + Send + 'static,
+    ) {
+        self.live_latest_interest = None;
+        self.live_latest_complete = false;
+        self.live_binding = Some(LiveBinding {
+            slot,
+            epoch,
+            generation,
+            role: LiveRole::Parent(Box::new(ready)),
+        });
+    }
+
+    /// One dispatch only. Interest may arrive after the first content delta.
+    pub(crate) fn set_live_latest_interest(&mut self, needed: impl Fn() -> bool + Send + 'static) {
+        self.live_latest_interest = Some(Box::new(needed));
+    }
+
+    /// Includes an actual stop ID when present. The dispatcher must also
+    /// confirm successful delivery of the response before exposing the point.
+    pub(crate) fn live_completed_ids(&self) -> Option<&[u32]> {
+        self.live_latest_complete.then_some(&self.committed)
+    }
+
+    /// The trusted registry appends the rendered suffix directly to the
+    /// parent's IDs. Never round-trip them through text or repair history.
+    pub(crate) fn set_live_child(
+        &mut self,
+        slot: usize,
+        epoch: u64,
+        generation: u64,
+        cut: usize,
+        prompt: Vec<u32>,
+    ) {
+        self.live_latest_interest = None;
+        self.live_latest_complete = false;
+        self.live_binding = Some(LiveBinding {
+            slot,
+            epoch,
+            generation,
+            role: LiveRole::Child { cut, prompt },
+        });
+    }
+
+    /// Find the cut on the selected token spelling, after lane selection and
+    /// history repair. The pinned encoder maps the trusted opener to one ID.
+    /// Decode only the bounded header to guard against a missing generation
+    /// prompt accidentally selecting an earlier role in the conversation.
+    fn live_prompt_cut(&self, prompt: &[u32]) -> Result<Option<usize>> {
+        if !self.live_forks {
+            return Ok(None);
+        }
+        require(
+            self.mtp && self.broker_epoch == 0,
+            "live forks require the unbrokered MTP input path",
+        )?;
+        if self.live_preemption {
+            require(
+                field(&self.mtp_ready, "native_mtp_carry_scope")?.string()?
+                    == b"http-generation-v2"
+                    && !self.ssd_checkpoint_enabled(),
+                "live preemption requires generation V2 without SSD restore",
+            )?;
+            require(
+                !self.overlap_prefill
+                    && self.mtp_ready.find("live_prefill_plan_v2")? == Some(&Json::Bool(true))
+                    && tokspur_wire::mtp_wire::mtp_final_input_logits(&self.mtp_ready)?,
+                "live preemption requires native prefill plans and final-input logits without overlap",
+            )?;
+        }
+        let header = generation_prompt_segments(self.qwen4, false);
+        let max_tokens: usize = header.iter().map(|part| part.len()).sum();
+        let cut = prompt
+            .iter()
+            .rposition(|&id| id == self.codec.admission.im_start)
+            .filter(|&at| at > 0 && prompt.len() - at <= max_tokens)
+            .ok_or(AdmissionError::Refused(
+                "missing assistant generation header",
+            ))?;
+        let bytes = (self.codec.decode)(&prompt[cut..])?;
+        require(
+            bytes.iter().eq(header.iter().copied().flatten()),
+            "invalid assistant generation header",
+        )?;
+        Ok(Some(cut))
+    }
+
     fn ssd_checkpoint_enabled(&self) -> bool {
         self.mtp
             && self
@@ -630,7 +813,7 @@ impl ServeSession {
     // Only the one-shot, forced verifier tool can forgo parking. A draft,
     // repair or ordinarily sampled tool call may have a later continuation.
     fn transient_verifier(&self, request: &AdmittedChat) -> Result<bool> {
-        Ok(self.lane_parking
+        Ok(self.can_park()
             && !request.stream
             && !request.thinking
             // Admission normalises a zero budget to disabled thinking.
@@ -652,7 +835,7 @@ impl ServeSession {
     fn can_retry_prompt(&self, temperature: f64) -> Result<bool> {
         // The depth-seven worker restores the DFlash2 window as well as target logits.
         // Leave the Flash-Next MTP sidecar and sampled requests on their normal path.
-        Ok(self.lane_parking
+        Ok(self.can_park()
             && (temperature == 0.0 || (self.qwen4 && self.sampled_prompt_retry))
             && (self.qwen4 || tokspur_wire::mtp_wire::mtp_depth(&self.mtp_ready)? == 7)
             && self
@@ -702,6 +885,8 @@ impl ServeSession {
                     has_restored = true;
                     out.push((key.clone(), Json::integer(tel.restored_tokens)));
                 }
+                b"live_inherited" | b"live_target_copy_bytes" | b"live_draft_copy_bytes"
+                    if tel.live_copy.is_some() => {}
                 b"replayed_input_tokens" => {
                     has_replayed = true;
                     out.push((key.clone(), Json::integer(tel.replayed_tokens)));
@@ -727,6 +912,19 @@ impl ServeSession {
                 Json::integer(tel.replayed_tokens),
             ));
         }
+        if let Some(copy) = tel.live_copy {
+            out.extend([
+                (b"live_inherited".to_vec(), Json::integer(copy.inherited)),
+                (
+                    b"live_target_copy_bytes".to_vec(),
+                    Json::integer(copy.target_bytes),
+                ),
+                (
+                    b"live_draft_copy_bytes".to_vec(),
+                    Json::integer(copy.draft_bytes),
+                ),
+            ]);
+        }
         Json::Object(out)
     }
 
@@ -745,6 +943,7 @@ impl ServeSession {
 
     /// Drops reusable state after any failure.
     pub fn invalidate(&mut self) {
+        self.set_live_prompt_retention(false);
         self.saved_reasoning.clear();
         self.parked_reasoning.clear();
         self.committed.clear();
@@ -762,6 +961,65 @@ impl ServeSession {
         {
             self.verify_resync = true;
         }
+    }
+
+    /// Reconcile a cancelled unbound lane with its owned worker's validated
+    /// last reply after abort has drained. The next job still needs a reset.
+    /// A cancelled packet may have committed before delivery, so the session
+    /// cannot supply either the generation ID or the lifetime counters.
+    pub(crate) fn reconcile_live_lane(&mut self, reply: &Json) -> Result<()> {
+        self.invalidate();
+        require(
+            self.live_preemption
+                && self.mtp
+                && self.broker_epoch == 0
+                && field(&self.mtp_ready, "native_mtp_carry_scope")?.string()?
+                    == b"http-generation-v2",
+            "reconciliation requires a live resident V2 lane",
+        )?;
+        match field(reply, "event")?.string()? {
+            b"ready" => require(reply == &self.mtp_ready, "live ready identity changed")?,
+            b"done" => {
+                worker_execution(reply, &self.stack_execution)?;
+                require(
+                    field(reply, "committed_prefix")?.unsigned_integer()?
+                        <= u64::from(self.context_length),
+                    "live lane prefix exceeds context",
+                )?;
+            }
+            _ => return Err(AdmissionError::Refused("invalid live lane response").into()),
+        }
+        let generation = field(reply, "native_mtp_generation")?;
+        let id = field(generation, "id")?.unsigned_integer()?;
+        require(
+            id < u64::MAX
+                && !field(generation, "active")?.boolean()?
+                && !field(generation, "pending")?.boolean()?
+                && field(generation, "remaining")?.unsigned_integer()? == 0,
+            "live generation has not drained",
+        )?;
+        // An unused lane has no V2 overflow metadata yet.
+        for key in ["overflow", "remaining_compute"] {
+            if let Some(value) = generation.find(key)? {
+                require(
+                    value.unsigned_integer()? == 0,
+                    "live generation has not drained",
+                )?;
+            }
+        }
+        self.mtp_previous.clone_from(reply);
+        self.mtp_generation_id = id;
+        self.mtp_resync = false;
+        Ok(())
+    }
+
+    /// Use only after the owned worker has acknowledged releasing a bound
+    /// slot and reset its ancestry. A bare cancellation still needs resync.
+    pub(crate) fn reset_released_live_slot(&mut self) {
+        self.invalidate();
+        self.mtp_previous.clone_from(&self.mtp_ready);
+        self.mtp_generation_id = 0;
+        self.mtp_resync = false;
     }
 
     pub fn committed_tokens(&self) -> usize {
@@ -803,7 +1061,7 @@ impl ServeSession {
     }
 
     fn park_active_reasoning(&mut self) {
-        if !self.lane_parking || !self.reusable || self.committed.is_empty() {
+        if !self.can_park() || !self.reusable || self.committed.is_empty() {
             return;
         }
         let committed = self.committed.clone();
@@ -962,8 +1220,9 @@ impl ServeSession {
     /// Only deterministic, bounded, buffered chat can yield. A quantum
     /// always closes an MTP generation including its speculative carry.
     pub(crate) fn can_slice(&self, request: &AdmittedChat) -> bool {
-        self.mtp
-            && self.lane_parking
+        !self.live_forks
+            && self.mtp
+            && self.can_park()
             && (self.qwen4
                 || self
                     .mtp_ready
@@ -1148,14 +1407,43 @@ impl ServeSession {
         named_chunk: &mut Option<EventChunkSink<'_>>,
         mut turn: Option<&mut AgentTurn>,
     ) -> Result<Option<Json>> {
+        self.live_latest_complete = false;
+        let live_latest_interest = self.live_latest_interest.take();
+        let mut live_binding = self.live_binding.take();
+        let retain_live_prompt = std::mem::take(&mut self.retain_live_prompt);
         crate::admission::validate_calibrated_sampling(&request.sampling, &self.mtp_ready)?;
+        if live_latest_interest.is_some() {
+            require(
+                matches!(
+                    live_binding.as_ref().map(|b| &b.role),
+                    Some(LiveRole::Parent(_))
+                ) && self.mtp_ready.find("live_latest_forks_v1")? == Some(&Json::Bool(true)),
+                "latest requires a negotiated live parent",
+            )?;
+        }
+        if live_binding.is_some() {
+            require(
+                self.live_preemption
+                    && !self.reusable
+                    && self.mtp_ready.find("live_prompt_forks_v1")? == Some(&Json::Bool(true))
+                    && protocol == ApiProtocol::ChatCompletions
+                    && turn.is_none()
+                    && !request.thinking
+                    && request.names.is_empty()
+                    && request.stop_sequences.is_empty()
+                    && number(field(&request.sampling, "temperature")?, 0.0, 100.0)? == 0.0,
+                "live prompt binding requires a negotiated independent greedy chat",
+            )?;
+        }
         if !self.mtp && self.verify8_mode() {
             require(
                 number(field(&request.sampling, "temperature")?, 0.0, 100.0)? == 0.0,
                 "private HTTP V8 is greedy-only; nonzero temperature is explicitly refused",
             )?;
         }
-        let context_cap = self.context_length as usize;
+        // A live singleton evaluates two physical rows and commits only the anchor.
+        // Keep the padding row available even on the final generation step.
+        let context_cap = self.context_length as usize - usize::from(self.live_forks);
         let policy = request.sampling.dump()?;
         let compatible_sampling =
             self.sampling == policy && request.seed.is_none_or(|seed| seed == self.seed);
@@ -1164,14 +1452,24 @@ impl ServeSession {
         let in_batch = turn
             .as_ref()
             .is_some_and(|t| t.batch.is_some() || t.batch_start.is_some());
-        let base_prompt = if resume || in_batch {
+        let child = match live_binding.as_mut().map(|binding| &mut binding.role) {
+            Some(LiveRole::Child { prompt, .. }) => {
+                require(
+                    !self.mtp_resync,
+                    "live child requires a synchronized worker slot",
+                )?;
+                Some(std::mem::take(prompt))
+            }
+            _ => None,
+        };
+        let base_prompt = if resume || in_batch || child.is_some() {
             Vec::new()
         } else {
             (self.codec.encode)(&(self.codec.render)(&request.render)?)?
         };
         let mut prompt = match turn.as_deref_mut() {
             Some(t) if resume || in_batch => std::mem::take(&mut t.tokens),
-            _ => base_prompt.clone(),
+            _ => child.unwrap_or_else(|| base_prompt.clone()),
         };
         let mut restored_reasoning: Option<Vec<(usize, Vec<u8>)>> = None;
         let mut restored_lane_idx: Option<usize> = None;
@@ -1206,7 +1504,7 @@ impl ServeSession {
         }
         if !resume
             && !in_batch
-            && self.lane_parking
+            && self.can_park()
             && (!self.reusable || !compatible_sampling || !prompt.starts_with(&self.committed))
             && !self.parked_reasoning.is_empty()
         {
@@ -1295,6 +1593,7 @@ impl ServeSession {
                 "rendered token outside vocabulary",
             )?;
         }
+        let live_prompt_cut = self.live_prompt_cut(&prompt)?;
         let created = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(AdmissionError::Clock)?
@@ -1302,10 +1601,20 @@ impl ServeSession {
         let repeat_batch = turn.as_ref().is_some_and(|t| t.batch.is_some())
             && self.mtp_previous.find("agent_batch")?.is_some()
             && prompt == self.committed;
+        // A reset carries the full lane IDs. Keep a live append only if the
+        // final packet will contain the entire verified assistant opener.
+        let append_fits = if live_prompt_cut.is_some() {
+            let cap = tokspur_wire::mtp_wire::mtp_input_packet(&self.mtp_ready)? as usize;
+            prompt.len().saturating_sub(self.committed.len()) <= cap
+        } else {
+            true
+        };
         let append = !resume
+            && append_fits
             && (!in_batch || repeat_batch)
             && self.reusable
             && compatible_sampling
+            && live_prompt_cut.is_none_or(|cut| self.committed.len() <= cut)
             && prompt.len() >= self.committed.len()
             && prompt.starts_with(&self.committed);
         let cached_prefix = if append { self.committed.len() } else { 0 };
@@ -1362,6 +1671,12 @@ impl ServeSession {
             request,
             protocol,
             prompt: &prompt,
+            live_prompt_cut,
+            retain_live_prompt: live_binding.as_ref().map_or(retain_live_prompt, |binding| {
+                matches!(binding.role, LiveRole::Parent(_))
+            }),
+            live_binding,
+            live_latest_interest,
             policy: &policy,
             seed,
             created,
@@ -1397,6 +1712,7 @@ impl ServeSession {
                 reuse: completion.counters.checkpoint_reuse,
                 restored_tokens: completion.counters.restored_input_tokens,
                 replayed_tokens: completion.counters.replayed_input_tokens,
+                live_copy: completion.counters.live_copy,
             });
         }
         if self.phase_stamps_enabled {
@@ -1430,6 +1746,7 @@ struct Counters {
     input_batches: u64,
     restored_input_tokens: u64,
     replayed_input_tokens: u64,
+    live_copy: Option<LiveCopy>,
     ssd_restored: bool,
     checkpoint_reuse: Option<&'static str>,
     output_batches: u64,
@@ -1556,6 +1873,10 @@ struct Completion<'r> {
     request: &'r AdmittedChat,
     protocol: ApiProtocol,
     prompt: &'r [u32],
+    live_prompt_cut: Option<usize>,
+    retain_live_prompt: bool,
+    live_binding: Option<LiveBinding>,
+    live_latest_interest: Option<Box<dyn Fn() -> bool + Send>>,
     policy: &'r [u8],
     seed: u64,
     created: u64,
@@ -1590,6 +1911,127 @@ fn cancelled(sink: &mut ServeSink<'_>) -> Result<()> {
         !(sink.cancelled)(),
         "request cancelled or deadline expired",
     )?)
+}
+
+/// Reserve the last eight compute tokens for the foreground. The preceding
+/// eight allow only a final child's first output on a separate publication.
+pub(crate) const LIVE_PROTECTED_TAIL: u64 = 8;
+
+/// Ask the dispatcher whether to publish committed overflow separately.
+/// This local query consumes no worker command or MTP generation state.
+fn live_publication_probe(
+    target: ServeTarget<'_>,
+    sink: &mut ServeSink<'_>,
+    remaining_compute: u64,
+) -> Result<bool> {
+    cancelled(sink)?;
+    let request = Json::new_object([("live_publication_probe", Json::integer(remaining_compute))]);
+    let mut stray_event = false;
+    let reply = target(&request, &mut |_| {
+        stray_event = true;
+        Err(AdmissionError::Refused("unexpected event during live publication probe").into())
+    })?;
+    cancelled(sink)?;
+    require(
+        !stray_event && reply.object()?.len() == 1,
+        "invalid live publication probe reply",
+    )?;
+    Ok(field(&reply, "drain")?.boolean()?)
+}
+
+/// Local dispatcher control only. A stale request may decline the seal.
+/// The dispatcher sends just the point identity to the owned worker.
+fn live_publish_latest(
+    target: ServeTarget<'_>,
+    sink: &mut ServeSink<'_>,
+    ids: &[u32],
+) -> Result<()> {
+    cancelled(sink)?;
+    let ids = ids.iter().map(|&id| Json::integer(u64::from(id))).collect();
+    let request = Json::new_object([("live_publish_latest", Json::Array(ids))]);
+    let mut stray_event = false;
+    let reply = target(&request, &mut |_| {
+        stray_event = true;
+        Err(AdmissionError::Refused("unexpected event during live publication").into())
+    })?;
+    cancelled(sink)?;
+    require(
+        !stray_event
+            && reply.object()?.len() == 1
+            && matches!(reply.find("sealed")?, Some(Json::Bool(_))),
+        "invalid live latest publication reply",
+    )?;
+    Ok(())
+}
+
+/// Ask the native planner for the original GPU launches. Planning consumes
+/// no tokens and must leave the MTP previous response and counters intact.
+/// Validate the entire partition before submitting the first token.
+fn live_prefill_plan(
+    target: ServeTarget<'_>,
+    sink: &mut ServeSink<'_>,
+    prompt: &[u32],
+    input_packet: usize,
+    retain: bool,
+    root: Option<&Json>,
+    page_cut: Option<usize>,
+) -> Result<LivePrefillPlan> {
+    require(
+        (1..=32_766).contains(&prompt.len()) && input_packet > 0,
+        "invalid live prefill length or input packet",
+    )?;
+    cancelled(sink)?;
+    let ids = prompt
+        .iter()
+        .map(|&id| Json::integer(u64::from(id)))
+        .collect();
+    let mut fields = vec![
+        ("live_prefill_plan", Json::Array(ids)),
+        ("retain_live_prompt", Json::Bool(retain)),
+    ];
+    if let Some(root) = root {
+        fields.push(("live_root", root.clone()));
+    }
+    let request = Json::new_object(fields);
+    let mut stray_event = false;
+    let plan = target(&request, &mut |_| {
+        stray_event = true;
+        Err(AdmissionError::Refused("unexpected event during live prefill planning").into())
+    })?;
+    cancelled(sink)?;
+    require(!stray_event, "unexpected live prefill event")?;
+    // The owned worker also checks the exact slot against its active binding.
+    Ok(match (root, page_cut) {
+        (Some(root), _) => {
+            LivePrefillPlan::parse_root(&plan, prompt.len(), input_packet, retain, root)?
+        }
+        (None, Some(cut)) if !retain => {
+            LivePrefillPlan::parse_with_page_restore(&plan, prompt.len(), input_packet, cut)?
+        }
+        _ => LivePrefillPlan::parse(&plan, prompt.len(), input_packet, retain)?,
+    })
+}
+
+/// MTP validates the packet's restored/replayed pair and physical frontier.
+/// Live lanes additionally require the exact hit promised for this reset.
+/// A parked lane or SSD may never substitute for the validated prompt.
+fn check_live_restore(done: &Json, planned: u64, restored: u64, lane_prefix: u32) -> Result<()> {
+    let reuse = done
+        .find("checkpoint_reuse")?
+        .map(Json::string)
+        .transpose()?;
+    require(
+        restored == planned
+            && lane_prefix == 0
+            && matches!(
+                done.find("checkpoint_ssd_restored")?,
+                None | Some(Json::Bool(false))
+            )
+            && !matches!(reuse, Some(b"ssd_restored"))
+            && (reuse == Some(b"restored")) == (planned != 0),
+        "worker diverged from live prefill restore",
+    )?;
+    Ok(())
 }
 
 impl Completion<'_> {
@@ -2051,18 +2493,23 @@ impl Completion<'_> {
         Ok(done)
     }
 
+    // Keep one validated packet in the session. Borrow its ancestry through
+    // wire admission and publish the new packet only after every check passes.
     fn run_mtp(
         &mut self,
         session: &mut ServeSession,
         target: &mut ServeTarget<'_>,
         sink: &mut ServeSink<'_>,
         job: Json,
-    ) -> Result<Json> {
+        planned_restore: u64,
+    ) -> Result<()> {
         cancelled(sink)?;
-        let ready = session.mtp_ready.clone();
-        let previous = session.mtp_previous.clone();
-        let mut reply =
-            tokspur_wire::mtp_wire::MtpWireReply::new(&ready, &previous, &job, session.mtp_resync)?;
+        let mut reply = tokspur_wire::mtp_wire::MtpWireReply::new(
+            &session.mtp_ready,
+            &session.mtp_previous,
+            &job,
+            session.mtp_resync,
+        )?;
         let done = target(&job, &mut |event: &Json| {
             reply.event(event)?;
             Ok(())
@@ -2074,6 +2521,24 @@ impl Completion<'_> {
         let seed = reply.lane_seed()?.unwrap_or(self.seed);
         self.sampling_matches(&done, committed_prefix as usize, seed)?;
         let inputs = field(&job, "tokens")?.array()?;
+        // A replay is valid only on its negotiated input, never on a
+        // subsequent generation packet, even if its counters are zero.
+        if session.live_preemption {
+            check_live_restore(
+                &done,
+                planned_restore,
+                u64::from(reply.restored_input_tokens()?),
+                reply.lane_restored_prefix()?,
+            )?;
+            if planned_restore != 0 && job.find("prefill_final")? == Some(&Json::Bool(false)) {
+                require(
+                    inputs.len() as u64 == planned_restore
+                        && done.find("logits_available")? == Some(&Json::Bool(false))
+                        && done.find("exact_prompt_logits")?.is_none(),
+                    "live page restore published final logits",
+                )?;
+            }
+        }
         if !inputs.is_empty() {
             let restored_in_pkt = u64::from(reply.restored_input_tokens()?);
             self.counters.restored_input_tokens += restored_in_pkt;
@@ -2105,6 +2570,28 @@ impl Completion<'_> {
                         self.counters.checkpoint_reuse = Some(label);
                     }
                 }
+            }
+            if self.counters.input_batches == 0
+                && let Some(LiveRole::Child { cut, .. }) =
+                    self.live_binding.as_ref().map(|binding| &binding.role)
+            {
+                // Only a validated and uncancelled first suffix DONE permits
+                // publishing the inherited IDs to this session's ancestry.
+                let inherited = field(&done, "live_inherited")?.unsigned_integer()?;
+                require(
+                    inherited == *cut as u64
+                        && self.position == *cut
+                        && committed_prefix == inherited + inputs.len() as u64
+                        && session.committed.is_empty()
+                        && restored_in_pkt == 0,
+                    "worker diverged from inherited live prompt",
+                )?;
+                self.counters.live_copy = Some(LiveCopy {
+                    inherited,
+                    target_bytes: field(&done, "live_target_copy_bytes")?.unsigned_integer()?,
+                    draft_bytes: field(&done, "live_draft_copy_bytes")?.unsigned_integer()?,
+                });
+                session.committed.extend_from_slice(&self.prompt[..*cut]);
             }
             self.counters.input_batches += 1;
             self.counters.input_width = self.counters.input_width.max(inputs.len());
@@ -2156,7 +2643,8 @@ impl Completion<'_> {
                     if let Some(co) = sc.find("consecutive_ordinary_steps")? {
                         ctrl.consecutive_ordinary_steps = co.unsigned_integer()? as u8;
                     }
-                    if let Some(cpd) = sc.find("controller_policy_digest")?
+                    let digest = sc.find("controller_policy_digest")?;
+                    if let Some(cpd) = digest
                         && cpd.kind() == Kind::Array
                     {
                         let arr = cpd.array()?;
@@ -2174,7 +2662,7 @@ impl Completion<'_> {
                         session.mtp_ready.find("native_controller_policy_digest")?
                     {
                         require(
-                            sc.find("controller_policy_digest")? == Some(expected),
+                            digest == Some(expected),
                             "controller policy differs from startup negotiation",
                         )?;
                     }
@@ -2184,9 +2672,9 @@ impl Completion<'_> {
         }
         self.seed = seed;
         self.position = committed_prefix as usize;
-        session.mtp_previous = done.clone();
+        session.mtp_previous = done;
         session.mtp_resync = false;
-        Ok(done)
+        Ok(())
     }
 
     fn abort_mtp_generation(
@@ -2233,11 +2721,9 @@ impl Completion<'_> {
                 ]),
             ),
         ]);
-        let ready = session.mtp_ready.clone();
-        let previous = session.mtp_previous.clone();
         let mut reply = tokspur_wire::mtp_wire::MtpWireReply::new(
-            &ready,
-            &previous,
+            &session.mtp_ready,
+            &session.mtp_previous,
             &abort_job,
             session.mtp_resync,
         )?;
@@ -2341,15 +2827,11 @@ impl Completion<'_> {
 
     fn build_mtp_generation_field(
         session: &ServeSession,
+        is_v2: bool,
         begin: bool,
         remaining: u64,
         total_budget: u64,
     ) -> Result<Json> {
-        let is_v2 = if let Some(scope) = session.mtp_ready.find("native_mtp_carry_scope")? {
-            scope.string()? == b"http-generation-v2"
-        } else {
-            false
-        };
         if is_v2 {
             let committed = session.mtp_committed;
             let emitted = session.mtp_emitted;
@@ -2371,7 +2853,7 @@ impl Completion<'_> {
                     .iter()
                     .map(|&b| Json::integer(b as u64))
                     .collect();
-                let ctrl_obj = Json::new_object([
+                let mut ctrl_obj = Json::new_object([
                     ("ewma_alpha1", real(ctrl.ewma_alpha1)?),
                     ("current_mode", Json::integer(ctrl.current_mode as u64)),
                     (
@@ -2380,13 +2862,9 @@ impl Completion<'_> {
                     ),
                     ("controller_policy_digest", Json::Array(digest_arr)),
                 ]);
-                let ctrl_obj = if let Some(measured) = ctrl.measured {
-                    let mut object = ctrl_obj.object()?.to_vec();
+                if let (Some(measured), Json::Object(object)) = (ctrl.measured, &mut ctrl_obj) {
                     object.push((b"measured".to_vec(), measured.json()?));
-                    Json::Object(object)
-                } else {
-                    ctrl_obj
-                };
+                }
                 fields.push(("stage_a_controller", ctrl_obj));
             }
             Ok(Json::new_object(fields))
@@ -2431,6 +2909,38 @@ impl Completion<'_> {
         false
     }
 
+    fn latest_requested(&self) -> bool {
+        self.request.stream
+            && self
+                .live_latest_interest
+                .as_ref()
+                .is_some_and(|needed| needed())
+    }
+
+    // The physical position can lead the output stream. The parser can also
+    // withhold a partial scalar or consume a control frame. Neither frontier
+    // can be inherited until the entire generated body is visible verbatim.
+    fn visible_live_frontier(&self, session: &ServeSession, visible: &[u8], active: bool) -> bool {
+        !self.early_halt
+            && !self.must_invalidate_session
+            && self.matched_stop.is_none()
+            && !session.mtp_resync
+            && session.mtp_pending == 0
+            && session.mtp_committed == session.mtp_emitted
+            && session.committed.len() == self.position
+            && session.committed.strip_prefix(self.prompt) == Some(self.generated.as_slice())
+            && !self.parser.in_thinking()
+            && !self.parser.has_incomplete_utf8()
+            && self.streamed_thinking.is_empty()
+            && !visible.is_empty()
+            && visible == self.bytes
+            && std::str::from_utf8(visible).is_ok()
+            && field(&session.mtp_previous, "native_mtp_generation").is_ok_and(|generation| {
+                field(generation, "active").is_ok_and(|v| v == &Json::Bool(active))
+                    && field(generation, "overflow").is_ok_and(|v| v.unsigned_integer() == Ok(0))
+            })
+    }
+
     fn run_generation_phase(
         &mut self,
         session: &mut ServeSession,
@@ -2466,15 +2976,43 @@ impl Completion<'_> {
             }
             let output_packet =
                 tokspur_wire::mtp_wire::mtp_output_packet(&session.mtp_ready)? as usize;
+            let is_v2 = scoped_carry
+                && field(&session.mtp_ready, "native_mtp_carry_scope")?.string()?
+                    == b"http-generation-v2";
             let mut phase_emitted = 0usize;
             while phase_emitted < phase_budget {
+                let remaining = phase_budget - phase_emitted;
+                // V2 bounds publication separately from speculative compute.
+                // Normally publish the overflow plus one fresh token. At a
+                // background handoff, allow the dispatcher to request just
+                // the overflow so it reaches the stream before more compute.
                 let packet_cap = match session.mtp_first_output_packet {
+                    _ if session.live_preemption => {
+                        let pending = session.mtp_pending;
+                        let remaining_compute =
+                            (phase_budget as u64).saturating_sub(session.mtp_committed);
+                        if is_v2
+                            && pending > 0
+                            && pending < remaining as u64
+                            && pending < output_packet as u64
+                            // Latest can drain exactly the already committed
+                            // tokens even in the protected tail. This starts
+                            // no new verification round.
+                            && (self.latest_requested()
+                                || (remaining_compute > LIVE_PROTECTED_TAIL
+                                    && live_publication_probe(*target, sink, remaining_compute)?))
+                        {
+                            pending as usize
+                        } else {
+                            output_packet.min(pending.saturating_add(1) as usize)
+                        }
+                    }
                     Some(first_pkt) if self.generated.is_empty() => {
                         (first_pkt as usize).min(output_packet)
                     }
                     _ => output_packet,
                 };
-                let n = packet_cap.min(phase_budget - phase_emitted);
+                let n = packet_cap.min(remaining);
                 let mut job = vec![
                     (b"tokens".to_vec(), Json::Array(Vec::new())),
                     (b"generate".to_vec(), Json::integer(n as u64)),
@@ -2484,8 +3022,9 @@ impl Completion<'_> {
                 if scoped_carry {
                     let gen_obj = Self::build_mtp_generation_field(
                         session,
+                        is_v2,
                         phase_emitted == 0,
-                        (phase_budget - phase_emitted) as u64,
+                        remaining as u64,
                         phase_budget as u64,
                     )?;
                     job.push((b"mtp_generation".to_vec(), gen_obj));
@@ -2506,11 +3045,13 @@ impl Completion<'_> {
                         job.push((b"plain_start_frames".to_vec(), Json::Array(ids)));
                     }
                 }
-                let done = self.run_mtp(session, target, sink, Json::Object(job))?;
-                let outputs = field(&done, "generated_ids")?.array()?;
-                let pkt_len = outputs.len();
-                for (idx, token) in outputs.iter().enumerate() {
-                    let id = token.unsigned_integer()? as u32;
+                // run_mtp appends exactly the validated generated_ids. The
+                // physical frontier can also include unpublished V2 overflow.
+                let start = session.committed.len();
+                self.run_mtp(session, target, sink, Json::Object(job), 0)?;
+                let pkt_len = session.committed.len() - start;
+                for idx in 0..pkt_len {
+                    let id = session.committed[start + idx];
                     require(
                         id != admission.im_start && !*stopped,
                         "MTP unexpected generated role/terminal",
@@ -2529,6 +3070,13 @@ impl Completion<'_> {
                 }
                 if *stopped {
                     break;
+                }
+                if phase_emitted < phase_budget
+                    && session.mtp_pending == 0
+                    && self.latest_requested()
+                    && self.visible_live_frontier(session, &self.streamed_content, true)
+                {
+                    live_publish_latest(*target, sink, &session.committed)?;
                 }
             }
         } else if session.verify8_mode() {
@@ -2682,7 +3230,7 @@ impl Completion<'_> {
                         Json::Bool(at + n == inject.len()),
                     ));
                 }
-                self.run_mtp(session, target, sink, Json::Object(job))?;
+                self.run_mtp(session, target, sink, Json::Object(job), 0)?;
                 at += n;
             }
         } else if session.verify8_mode() {
@@ -2890,24 +3438,75 @@ impl Completion<'_> {
                 ("reset", Json::Bool(false)),
                 ("agent_batch", plan.clone()),
             ]);
-            let done = self.run_mtp(session, target, sink, request)?;
-            result = Some(field(&done, "agent_batch")?.clone());
+            self.run_mtp(session, target, sink, request, 0)?;
+            result = Some(field(&session.mtp_previous, "agent_batch")?.clone());
         }
         if session.mtp {
+            let input_packet =
+                tokspur_wire::mtp_wire::mtp_input_packet(&session.mtp_ready)? as usize;
+            let final_logits = tokspur_wire::mtp_wire::mtp_final_input_logits(&session.mtp_ready)?;
+            let mut live_plan = if session.live_preemption {
+                require(
+                    !self.append && !began && self.position == 0 && batch.is_none(),
+                    "live prefill requires a fresh independent slot",
+                )?;
+                let root = self
+                    .live_binding
+                    .as_ref()
+                    .map(|binding| binding.root(self.live_prompt_cut))
+                    .transpose()?;
+                let page_cut =
+                    if session.mtp_ready.find("live_page_restore_v1")? == Some(&Json::Bool(true)) {
+                        self.live_prompt_cut
+                    } else {
+                        None
+                    };
+                Some(live_prefill_plan(
+                    *target,
+                    sink,
+                    prompt,
+                    input_packet,
+                    self.retain_live_prompt,
+                    root.as_ref(),
+                    page_cut,
+                )?)
+            } else {
+                None
+            };
+            let inherited = live_plan.as_ref().map_or(0, |plan| plan.inherited as usize);
+            if inherited != 0 {
+                // The plan checked the exact root and partition. The first
+                // suffix packet installs this prefix on the destination slot.
+                self.position = inherited;
+                cached_prefix = inherited;
+            }
             while self.position < prompt.len() {
                 cancelled(sink)?;
-                let input_packet =
-                    tokspur_wire::mtp_wire::mtp_input_packet(&session.mtp_ready)? as usize;
-                let mut n = input_packet.min(prompt.len() - self.position);
-                if session.overlap_prefill && prompt.len() - self.position > 16 {
-                    let bulk_remaining = (prompt.len() - 16) - self.position;
-                    n = n.min(bulk_remaining);
+                let n = if let Some(plan) = &mut live_plan {
+                    plan.chunks
+                        .next()
+                        .ok_or(AdmissionError::Refused("live prefill plan exhausted"))?
+                } else {
+                    let remaining = prompt.len() - self.position;
+                    if session.overlap_prefill && remaining > 16 {
+                        input_packet.min(remaining - 16)
+                    } else {
+                        input_packet.min(remaining)
+                    }
+                };
+                // The trusted cut belongs inside the original scan, even
+                // when its assistant header spans multiple worker commands.
+                if let Some(cut) = self.live_prompt_cut
+                    && (self.position..self.position + n).contains(&cut)
+                    && session.phase_stamps_enabled
+                {
+                    session.phase_stamps.live_prompt_cut = Some(cut as u32);
                 }
                 let ids = prompt[self.position..self.position + n]
                     .iter()
                     .map(|&id| Json::integer(u64::from(id)))
                     .collect();
-                let fresh = !self.append && !began && self.position == 0;
+                let fresh = !self.append && !began && self.position == inherited;
                 let mut job = vec![
                     (b"tokens".to_vec(), Json::Array(ids)),
                     (b"generate".to_vec(), Json::integer(0)),
@@ -2916,11 +3515,16 @@ impl Completion<'_> {
                 if fresh {
                     job.push((b"sampling".to_vec(), request.sampling.clone()));
                     job.push((b"seed".to_vec(), Json::integer(self.seed)));
+                    if inherited != 0 {
+                        job.push((b"live_inherited".to_vec(), Json::integer(inherited as u64)));
+                    }
                 }
                 if session.transient_verifier(request)? {
                     job.push((b"transient_verifier".to_vec(), Json::Bool(true)));
                 } else if fresh
                     && batch.is_none()
+                    // Whole-prompt retry would skip the pre-assistant cut.
+                    && self.live_prompt_cut.is_none()
                     && session.can_retry_prompt(number(
                         field(&request.sampling, "temperature")?,
                         0.0,
@@ -2932,11 +3536,16 @@ impl Completion<'_> {
                         Json::Bool(request.thinking && request.thinking_budget.is_some()),
                     ));
                 }
-                if fresh && session.lane_parking && request.seed.is_none() {
+                if fresh && session.can_park() && request.seed.is_none() {
                     job.push((b"lane_inherit_seed".to_vec(), Json::Bool(true)));
                 }
+                // Long live prompts need all rendered IDs on reset so the
+                // worker can locate the trusted cut before its first scan.
                 let lane_prompt = fresh
-                    && (session.lane_parking || session.ssd_checkpoint_enabled())
+                    && inherited == 0
+                    && (session.live_preemption
+                        || session.lane_parking
+                        || session.ssd_checkpoint_enabled())
                     && n < prompt.len();
                 if lane_prompt {
                     let all = prompt
@@ -2945,23 +3554,52 @@ impl Completion<'_> {
                         .collect();
                     job.push((b"lane_prompt".to_vec(), Json::Array(all)));
                 }
-                if tokspur_wire::mtp_wire::mtp_final_input_logits(&session.mtp_ready)? {
+                if final_logits {
                     job.push((
                         b"prefill_final".to_vec(),
                         Json::Bool(self.position + n == prompt.len()),
                     ));
                 }
                 let packet_end = self.position + n;
+                if packet_end == prompt.len() && self.retain_live_prompt {
+                    require(
+                        self.live_prompt_cut.is_some() && batch.is_none(),
+                        "live prompt retention requires an independent prefill",
+                    )?;
+                    job.push((b"retain_live_prompt".to_vec(), Json::Bool(true)));
+                }
                 let final_batch = batch.filter(|_| packet_end == prompt.len());
                 if let Some(plan) = final_batch {
                     job.push((b"agent_batch".to_vec(), plan.clone()));
                 }
-                let done = self.run_mtp(session, target, sink, Json::Object(job))?;
+                // A hit restores only the reset packet. Still submit the
+                // original IDs and validate every subsequent packet cold.
+                let restored = live_plan
+                    .as_ref()
+                    .filter(|_| fresh)
+                    .map_or(0, |plan| plan.restored);
+                self.run_mtp(session, target, sink, Json::Object(job), restored)?;
+                if let Some(plan) = &live_plan {
+                    require(
+                        self.position == packet_end
+                            && !self.counters.ssd_restored
+                            && self.counters.restored_input_tokens == plan.restored
+                            && self.counters.replayed_input_tokens + plan.restored
+                                == (packet_end - inherited) as u64
+                            && session.committed.len() == packet_end
+                            && plan.chunks.as_slice().is_empty() == (packet_end == prompt.len()),
+                        "worker diverged from live prefill plan",
+                    )?;
+                }
                 if final_batch.is_some() {
-                    result = Some(field(&done, "agent_batch")?.clone());
+                    result = Some(field(&session.mtp_previous, "agent_batch")?.clone());
                 }
                 if lane_prompt && self.position > packet_end {
                     // The worker restored a parked conversation past this packet; its tokens are this prompt's prefix.
+                    require(
+                        self.live_prompt_cut.is_none_or(|cut| self.position <= cut),
+                        "parked-lane restore crossed assistant generation boundary",
+                    )?;
                     require(
                         self.position <= prompt.len() && session.committed.len() == packet_end,
                         "parked-lane restore exceeds the prompt",
@@ -3053,6 +3691,16 @@ impl Completion<'_> {
             "restored input accounting exceeds uncached prompt",
         )?;
         cached_prefix += self.counters.restored_input_tokens as usize;
+        if let Some(binding) = self.live_binding.take() {
+            require(session.committed == prompt, "live prompt identity changed")?;
+            if let LiveRole::Parent(ready) = binding.role {
+                let cut = self
+                    .live_prompt_cut
+                    .ok_or(AdmissionError::Refused("missing live prompt cut"))?;
+                cancelled(sink)?;
+                ready(Arc::from(&session.committed[..cut]))?;
+            }
+        }
         Ok((cached_prefix, result))
     }
 
@@ -3617,7 +4265,7 @@ impl Completion<'_> {
         } else if completed.is_none() {
             session.sampling = self.policy.to_vec();
             session.seed = self.seed;
-            session.reusable = true;
+            session.reusable = !session.live_preemption;
             if !self.append {
                 session.saved_reasoning = self.restored_reasoning.take().unwrap_or_default();
             }
@@ -3716,6 +4364,12 @@ impl Completion<'_> {
         if let Some(buffered) = protocol_buffered {
             return Ok(Some(buffered));
         }
+        // Buffered responses have no published intermediate frontier. Check
+        // the final parsed body, including any bytes held until finish.
+        let latest_complete = self.live_latest_interest.is_some()
+            && thinking.is_empty()
+            && chat_calls.is_empty()
+            && self.visible_live_frontier(session, &content, false);
         let mut message = vec![
             (b"role".to_vec(), Json::from("assistant")),
             (b"content".to_vec(), Json::String(content)),
@@ -3771,6 +4425,7 @@ impl Completion<'_> {
             }
         }
         let result = self.private_details(session, result)?;
+        session.live_latest_complete = latest_complete;
         Ok(Some(Json::Object(result)))
     }
 
@@ -3929,6 +4584,8 @@ impl Completion<'_> {
 mod tests {
     use super::*;
     use crate::admission::admit_chat_with_policies;
+
+    mod live_stream;
 
     fn codec() -> ServeCodec {
         ServeCodec {
@@ -4535,6 +5192,175 @@ mod tests {
         assert_eq!(shared_boundary(&[a.clone(), b]), None);
         assert_eq!(shared_boundary(&[a, vec![9; 4096]]), None);
         assert_eq!(shared_boundary(&[vec![], vec![]]), None);
+    }
+
+    #[test]
+    fn live_prefill_reserves_the_last_physical_row() {
+        let input = tokspur_json::parse_json(
+            br#"{"model":"tokspur","seed":42,"max_tokens":1,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"hello"}]}"#,
+        ).unwrap();
+        let mut text = parked_reasoning_codec();
+        text.encode = Box::new(|_| Ok(vec![MERGED; 8_191]));
+        let mut session = ServeSession::new(
+            text,
+            SessionOptions {
+                context_length: 8_192,
+                mtp_ready: parked_mtp_ready(),
+                lane_parking: true,
+                ..SessionOptions::default()
+            },
+        )
+        .unwrap();
+        session.set_live_forks(true);
+        let mut target = |_job: &Json, _event: TokenCallback<'_>| -> Result<Json> {
+            panic!("no space for a padded singleton")
+        };
+        let mut sink = ServeSink {
+            chunk: None,
+            cancelled: &mut || false,
+            new_seed: &mut || 42,
+            prefix_trace: None,
+        };
+        let err = session
+            .complete(&input, b"floor", &mut target, &mut sink)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "request leaves no generation space in the 8K context"
+        );
+    }
+
+    #[test]
+    fn live_prefill_preserves_packet_sizes_across_the_assistant_header() {
+        let input = tokspur_json::parse_json(
+            br#"{"model":"tokspur","seed":42,"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"hello"}]}"#,
+        ).unwrap();
+        for qwen4 in [false, true] {
+            for (cut, restore) in [
+                (40, None),
+                (510, None),
+                (512, None),
+                (600, Some(580)),
+                (600, Some(600)),
+                (600, Some(601)),
+            ] {
+                let mut ready = parked_mtp_ready();
+                if let Json::Object(fields) = &mut ready {
+                    fields.push((b"prompt_retry_v1".to_vec(), Json::Bool(true)));
+                }
+                let mut text = parked_reasoning_codec();
+                // Encode the trusted role marker as one ID. A historical
+                // marker and arbitrary committed token spellings precede it.
+                let mut ids = vec![MERGED; cut];
+                ids[1] = text.admission.im_start;
+                ids.push(text.admission.im_start);
+                let suffix = if qwen4 {
+                    b"assistant\n<think></think>".as_slice()
+                } else {
+                    b"assistant\n<think>\n\n</think>\n\n"
+                };
+                ids.extend(suffix.iter().map(|&x| u32::from(x) + 4));
+                let supplied = ids.clone();
+                text.encode = Box::new(move |_| Ok(supplied.clone()));
+                let mut session = ServeSession::new(
+                    text,
+                    SessionOptions {
+                        mtp_ready: ready.clone(),
+                        lane_parking: true,
+                        qwen4,
+                        ..SessionOptions::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(session.live_prompt_cut(&ids).unwrap(), None);
+                session.set_live_forks(true);
+                session.set_phase_stamps(true);
+                assert!(session.live_prompt_cut(&ids[..cut]).is_err());
+                assert!(session.live_prompt_cut(&ids[..ids.len() - 1]).is_err());
+                if cut == 40 {
+                    // A matching live lane can end at the cut. One token
+                    // further into the header must force a fresh packet.
+                    session.reusable = true;
+                    session.seed = 42;
+                    session.sampling = sampling_policy_bytes(Some(42), "0");
+                    session.committed.extend_from_slice(&ids[..cut]);
+                    let trace = trace_without_worker(&mut session, &input);
+                    assert!(field(&trace, "append").unwrap().boolean().unwrap());
+                    session.committed.push(ids[cut]);
+                }
+                let mut position = 0;
+                let mut primes = 0;
+                let mut target = |job: &Json, _: TokenCallback<'_>| -> Result<Json> {
+                    let tokens = field(job, "tokens")?.array()?;
+                    assert_eq!(tokens.len(), (ids.len() - position).min(512));
+                    if (position..position + tokens.len()).contains(&cut) {
+                        assert_eq!(tokens[cut - position].unsigned_integer()?, 3);
+                        return Err(AdmissionError::Refused("header reached").into());
+                    }
+                    assert!(position + tokens.len() <= cut);
+                    assert!(job.find("retry_prompt")?.is_none());
+                    let reset = field(job, "reset")?.boolean()?;
+                    assert_eq!(reset, position == 0);
+                    let restored = restore.filter(|_| reset);
+                    if reset {
+                        assert_eq!(field(job, "lane_prompt")?.array()?.len(), ids.len());
+                    }
+                    position = restored.unwrap_or(position + tokens.len());
+                    primes += tokens.len() - usize::from(reset);
+                    let mut fields = ready.object()?.clone();
+                    let sampling = Json::new_object([
+                        ("valid", Json::Bool(true)),
+                        ("seed", Json::integer(42)),
+                        ("temperature", Json::integer(0)),
+                        ("top_k", Json::integer(0)),
+                        ("top_p", Json::integer(1)),
+                        ("min_p", Json::integer(0)),
+                        ("entropy_prefix", Json::integer(position as u64)),
+                        ("entropy_words", Json::integer(0)),
+                    ]);
+                    for (key, value) in [
+                        ("event", Json::from("done")),
+                        ("status", Json::from("prefilled")),
+                        ("sampling", sampling),
+                        ("generated_ids", Json::Array(Vec::new())),
+                        ("committed_prefix", Json::integer(position as u64)),
+                        ("continuation_allowed", Json::Bool(restored.is_none())),
+                        ("native_mtp_prime_calls", Json::integer(primes as u64)),
+                    ] {
+                        fields.retain(|(k, _)| k != key.as_bytes());
+                        fields.push((key.as_bytes().to_vec(), value));
+                    }
+                    if let Some(n) = restored {
+                        fields.push((b"lane_restored_prefix".to_vec(), Json::integer(n as u64)));
+                        fields.push((
+                            b"checkpoint_restored_tokens".to_vec(),
+                            Json::integer(tokens.len() as u64),
+                        ));
+                        fields.push((b"replayed_input_tokens".to_vec(), Json::integer(0)));
+                    }
+                    Ok(Json::Object(fields))
+                };
+                let mut sink = ServeSink {
+                    chunk: None,
+                    cancelled: &mut || false,
+                    new_seed: &mut || 42,
+                    prefix_trace: None,
+                };
+                let err = session
+                    .complete(&input, b"cut", &mut target, &mut sink)
+                    .unwrap_err();
+                if restore.is_some_and(|length| length > cut) {
+                    assert_eq!(
+                        err.to_string(),
+                        "parked-lane restore crossed assistant generation boundary"
+                    );
+                    assert_eq!(session.phase_stamps().live_prompt_cut, None);
+                } else {
+                    assert_eq!(err.to_string(), "header reached");
+                    assert_eq!(session.phase_stamps().live_prompt_cut, Some(cut as u32));
+                }
+            }
+        }
     }
 
     #[test]
@@ -5241,6 +6067,7 @@ mod tests {
             reuse: Some("ssd_restored"),
             restored_tokens: 61440,
             replayed_tokens: 12291,
+            live_copy: None,
         });
         let enriched = session.apply_request_telemetry(&gen_done);
         assert!(
@@ -5721,6 +6548,7 @@ mod tests {
             reuse: Some("ssd_restored"),
             restored_tokens: 4096,
             replayed_tokens: 154,
+            live_copy: None,
         });
         for (idx, (peer, mut peer_turn)) in [(&peer_a, turns.remove(0)), (&peer_b, turns.remove(0))]
             .into_iter()

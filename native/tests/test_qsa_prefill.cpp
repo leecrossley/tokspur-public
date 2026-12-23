@@ -722,6 +722,36 @@ void compact_prefill_metal32_and_long(MetalGraph& g) {
     }
 }
 
+void index_checkpoint(MetalGraph& g) {
+    // Start partway into a pool. Cover an inherited partial sum, aligned
+    // cuts and all three possible tail lengths after completed pools.
+    Fixture f{g};
+    constexpr uint32_t base=5, width=128, stride=width+4, rows=13;
+    const auto data=f.data(rows*stride), prior=f.data(width);
+    const auto raw=f.floats(data), accepted=f.floats(prior);
+    const auto pools=f.floats(f.data((rows/4)*width),false);
+    const auto before=g.read(pools);
+    const auto full=f.zero(pools.bytes), candidate=f.zero(width*4), checkpoint=f.zero(width*4);
+    for(uint32_t n=1;n<rows;++n){
+        const uint32_t groups=(base+n)/4-base/4;
+        f.fill(checkpoint);
+        g.begin();
+        g.qsa_prefill_dispatch(QsaPrefillOp::index_pool,std::array{raw,accepted,full,candidate},
+                               {n,width,base,stride,width,groups,4});
+        g.qsa_prefill_dispatch(QsaPrefillOp::index_pool,std::array{raw,accepted,pools,checkpoint},
+                               {n,width,base,stride,width,groups,4,1});
+        need(g.submit().dispatches==2,"unexpected index checkpoint dispatch count");
+        need(g.read(checkpoint)==g.read(candidate),"index checkpoint differs from full pool sum");
+        need(g.read(pools)==before,"index checkpoint rewrote a completed pool");
+        auto expected=prior;
+        for(uint32_t row=0;row<n;++row){
+            for(uint32_t c=0;c<width;++c)expected[c]+=data[row*stride+c];
+            if((base+row+1)%4==0)std::fill(expected.begin(),expected.end(),0.0f);
+        }
+        need(read<float>(g,checkpoint)==expected,"wrong incomplete index block");
+    }
+}
+
 void reference_gain(MetalGraph& g) {
     // Compare per-row gain with two independent batches using fixed weights.
     // The mask straddles a 32-bit boundary and two partial index blocks.
@@ -1094,6 +1124,7 @@ int main(int argc,char** argv){try{
              "radix selection scratch");
     }
     MetalGraph g(argv[1],512ull<<20);g.prepare_qsa_prefill();g.prepare_gdn_chunk();
+    index_checkpoint(g);
     four_head_index_scores(g);
     indexers(g);
     if (g.supports_metal4()) {

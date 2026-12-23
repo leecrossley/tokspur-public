@@ -23,7 +23,8 @@ inline constexpr std::array qsa_prefill_operations{QsaPrefillOp::bf16_project, Q
 // split_gate: N,H,D,packing,input_stride,query_stride,gate_stride. Buffers: packed,Q,gate.
 // rope_rows: N,H,D,pairs,first_position,position_step,input_stride,output_stride,pair_mode. Buffers: X,freq,Y.
 // store_bf16: N,C,input_stride,output_stride_u16. Buffers: FP32 X,BF16 Y.
-// index_pool: N,D,base,raw_stride,pool_stride,pool_count,compression. Buffers: raw,accepted_sum,pools,candidate_sum.
+// index_pool: N,D,base,raw_stride,pool_stride,pool_count,compression,tail_only.
+// Buffers: raw,accepted_sum,pools,candidate_sum. tail_only skips every completed pool.
 // index_scores: stripe_N,stripe_base,H,D,score_stride,query_stride,budget. Buffers: Q,BF16 pools,scores.
 // select_sort: stripe_N,stripe_base,score_stride,slot_stride,budget. Buffers: scores,sorted_scores,sorted_ids.
 // select_merge: stripe_N,stripe_base,slot_stride,budget,span,merge_top512. Buffers: in_scores,in_ids,out_scores,out_ids.

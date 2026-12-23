@@ -50,6 +50,9 @@ GdnChunkSpec gdn_chunk_spec(const GdnChunkDispatch& d) {
     case GdnChunkOp::prepare:return {"gdn_chunk_prepare",1,14,{ceildiv(uint64_t(p.rows)*p.heads,4),1,1}};
     case GdnChunkOp::gates:return {"gdn_chunk_gates",15,48,{ceildiv(uint64_t(p.rows)*p.heads,128),1,1}};
     case GdnChunkOp::fused:return {"gdn_chunk_fused",63,320,{ceildiv(uint64_t(p.heads)*((uint64_t(p.value_width)+3u)/4u),4),1,1}};
+    case GdnChunkOp::fused_checkpoint:
+        return {"gdn_chunk_fused_checkpoint", 63, 320 | (1u << 9),
+                {ceildiv(uint64_t(p.heads) * (p.rows >= 8 ? 16u : 32u), 4), 1, 1}};
     case GdnChunkOp::rms_gate:return {"gdn_chunk_rms_gate",7,8,{ceildiv(uint64_t(p.rows)*p.heads,4),1,1}};
     case GdnChunkOp::rms_rows:need(p.value_width!=0,"zero GDN RMS width");return {"gdn_chunk_rms_rows",3,4,{ceildiv(uint64_t(p.rows)*p.columns/p.value_width,4),1,1}};
     case GdnChunkOp::prefix64:return {"gdn_chunk_prefix64",1,2,{ceildiv(p.heads,128),1,1}};
@@ -103,6 +106,11 @@ void validate_gdn_chunk_dispatch(const GdnChunkDispatch& d, bool allow_nax_2k, b
             exact(0,uint64_t(raw_cols)*12);rows(1,raw_cols,p.input_stride);exact(2,uint64_t(raw_cols)*16);exact(3,uint64_t(raw_cols)*12);rows(4,qk_out,p.output_stride);rows(5,qk_out,p.output_stride);rows(6,v,p.auxiliary_stride);break;}
         case GdnChunkOp::gates:
             rows(0,p.heads,p.gate_stride);rows(1,p.heads,p.gate_stride);exact(2,uint64_t(p.heads)*4);exact(3,uint64_t(p.heads)*4);rows(4,p.heads,p.gate_stride);rows(5,p.heads,p.gate_stride);break;
+        case GdnChunkOp::fused_checkpoint:
+            need(p.value_width == 128 && !p.offset && p.count > 0 && p.count < p.rows,
+                 "GDN checkpoint requires an interior cut and 128-wide state");
+            exact(9, state);
+            [[fallthrough]];
         case GdnChunkOp::fused:{
             need(p.mode<=1 && (!p.mode || (p.key_heads && p.heads%p.key_heads==0 && p.key_heads<=p.heads)),"GDN chunk fused QK mode");
             const uint32_t qk_in=(p.mode?p.key_heads:p.heads)*128;

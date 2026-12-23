@@ -1,4 +1,5 @@
 #include "tokspur/prefill_attention.hpp"
+#include "tokspur/qsa_prefill_ops.hpp"
 #if defined(TOKSPUR_PRIVATE_GROUPED_MM_F32) && defined(TOKSPUR_PRIVATE_VERIFY_EIGHT)
 #include "tokspur/verify_nax.hpp"
 #endif
@@ -85,8 +86,10 @@ void prepare_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,Atte
     g.prepare_qsa_prefill();for(auto layout:{l.query_gate,l.key,l.value,l.output})g.prepare_dense_mm_q8(layout);
     prepare_moe_mm_many(g,w.ffn,shape.moe,l.moe);
 }
-uint64_t attention_prefill_dispatches(const MetalGraph& g,const AttentionLayerWeights& w,AttentionLayerShape shape,uint32_t base,uint32_t n){
+uint64_t attention_prefill_dispatches(const MetalGraph& g,const AttentionLayerWeights& w,AttentionLayerShape shape,uint32_t base,uint32_t n,
+    uint32_t checkpoint_rows){
     geometry(g,shape,base,n);
+    need(checkpoint_rows<n,"attention checkpoint must be inside the prefill");
     const auto l=attention_prefill_layouts(g,w);
     const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
     const bool allow_2k = g.prefill_dense_nax(), nax_qsa = g.nax_qsa_attention_supported(shape.attention), fused_prep = g.qsa_prefill_fused_enabled();
@@ -94,7 +97,7 @@ uint64_t attention_prefill_dispatches(const MetalGraph& g,const AttentionLayerWe
     const uint32_t q_width = shape.attention.query_heads * shape.attention.head_width;
     const uint64_t extra_q8 = (g.dense_mm_q8_dispatches(shape.attention.channels) - 1) +
         (g.dense_mm_q8_dispatches(q_width) - 1);
-    uint64_t qsa_total = 0;
+    uint64_t qsa_total = checkpoint_rows ? 1ull : 0ull;
     for (uint32_t offset = 0; offset < n; offset += slice_cap) {
         const uint32_t chunk = std::min(slice_cap, n - offset);
         const uint64_t qkv_saved = g.can_dense_mm_q8_multiseg({l.query_gate,l.key,l.value}, chunk) ? 2ull : 0ull;
@@ -222,7 +225,8 @@ GpuRowsF32 encode_sequences(MetalGraph& g, const QsaWeights& w, const QsaPrefill
 void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const PrefillLayerScratch& layer,const QsaPrefillScratch& qsa,
     const MoeMmManyScratch& moe,const QsaCache& cache,GpuView accepted,GpuView candidate,GpuRowsF32 input,GpuRowsF32 output,
     uint32_t base,AttentionLayerShape shape,QsaPolicy policy,RouterMode mode,bool normalise,AttentionPrefillLayouts l,GpuView work_sum,
-    std::span<const AttentionSequence> sequences,bool attn_prenormed,const NextLayerHcPrenorm* next_prenorm){
+    std::span<const AttentionSequence> sequences,bool attn_prenormed,const NextLayerHcPrenorm* next_prenorm,
+    uint32_t checkpoint_rows,GpuView checkpoint_sum){
     try{
         const auto n=input.rows;geometry(g,shape,sequences.empty()?base:0,n);validate_qsa_policy(policy);need(uint32_t(mode)<=1,"attention prefill router mode");
         const uint32_t slice_cap = prefill_nax_2k(g) ? 2048u : 512u;
@@ -237,9 +241,23 @@ void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const
         const auto protected_views=weight_views(w);std::array<GpuView,32> protected_all{input.view,accepted,cache.keys,cache.values,cache.index_keys};
         std::copy(protected_views.begin(),protected_views.end(),protected_all.begin()+5);
         const auto lv=layer.views();const auto qv=qsa.views();const auto mv=moe.views();
-        std::array<GpuView,50> destinations{output.view,candidate};auto at=std::copy(lv.begin(),lv.end(),destinations.begin()+2);
+        std::array<GpuView,51> destinations{output.view,candidate};auto at=std::copy(lv.begin(),lv.end(),destinations.begin()+2);
         at=std::copy(qv.begin(),qv.end(),at);at=std::copy(mv.begin(),mv.end(),at);
         if(num_slices>1)*at++=work_sum;
+        if(checkpoint_rows){
+            need(sequences.empty() && checkpoint_rows<n,"attention checkpoint requires one contiguous prefill and an interior cut");
+            need(checkpoint_sum.owner && checkpoint_sum.offset%4==0 && checkpoint_sum.bytes==uint64_t(shape.attention.index_width)*4,
+                 "attention checkpoint index sum extent mismatch");
+            *at++=checkpoint_sum;
+            if(num_slices==1 && work_sum.owner)
+                g.validate_disjoint(std::array{work_sum},std::array{checkpoint_sum});
+            if(next_prenorm)
+                g.validate_disjoint(std::array{next_prenorm->gains,next_prenorm->inject_weights,next_prenorm->normalized,next_prenorm->inject_out},
+                                    std::array{checkpoint_sum});
+        }else{
+            need(!checkpoint_sum.owner && !checkpoint_sum.slot && !checkpoint_sum.offset && !checkpoint_sum.bytes,
+                 "attention checkpoint destination without a cut");
+        }
         g.validate_disjoint(protected_all,std::span(destinations).first(size_t(at-destinations.begin())));
         const auto all_weights=weight_views(w);g.validate_disjoint(std::span(all_weights).first(27),cache.views());
         const std::array cache_protected{input.view,accepted};g.validate_disjoint(cache_protected,cache.views());
@@ -274,6 +292,14 @@ void encode_attention_prefill(MetalGraph& g,const AttentionLayerWeights& w,const
             }
             encode_qsa_prefill_indexers(g,w.attention,qsa,x,shape.attention);
             TOKSPUR_OPERATOR_CHECKPOINT(g,"qsa","bf16_indexers",{chunk,x.columns,shape.attention.index_heads,shape.attention.index_width});
+            if(checkpoint_rows>offset && checkpoint_rows<=offset+chunk){
+                // Keep the full projection partition. The checkpoint reads at most
+                // three already projected rows before the slice workspace is reused.
+                const uint32_t start=base+offset,count=checkpoint_rows-offset,d=shape.attention.index_width;
+                const uint32_t complete=(start+count)/4-start/4;
+                g.qsa_prefill_dispatch(QsaPrefillOp::index_pool,std::array{p.index_key.view,in_sum,qsa.pools,checkpoint_sum},
+                    {count,d,start,uint32_t(p.index_key.stride_bytes/4),d,complete,4,1});
+            }
             const uint32_t q_width = shape.attention.query_heads * shape.attention.head_width;
             const bool emit_qsa_gated_bf16 = sequences.empty() && g.nax_qsa_attention_supported(shape.attention) &&
                 g.can_emit_gdn_gated_bf16(q_width, chunk) && g.dense_mm_q8_dispatches(q_width) == 2u;

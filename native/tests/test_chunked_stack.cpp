@@ -82,8 +82,26 @@ void tiled_prefill_case(MetalGraph& g, const StackWeights& weights, StackShape s
     }
 }
 #endif
-void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false) {
-    const StackShape shape{{2,256,32},{256,1,2,128,32,4},{256,4,2,32,2,32,32,4,16,1024},{256,64,16,10},{2,256,4,4,3},13,1};
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+void live_page_layout_case() {
+    static_assert(TextStack::live_page_capacity(1024) == 1024);
+    static_assert(TextStack::live_page_capacity(32768) == 8192);
+    QsaShape q{256,4,2,32,2,32,32,4,16,32768};
+    const auto partial = TextStack::live_page_layout(q, 19);
+    require(partial.kv_bytes == 19 * 128 && partial.index_bytes == 4 * 64 &&
+            partial.layer_bytes == 2 * 19 * 128 + 4 * 64, "live page partial index layout");
+    const auto full = TextStack::live_page_layout(q, 8192);
+    require(full.layer_bytes == 2 * 8192 * 128 + 2048 * 64, "live page capped layout");
+    reject([&] { (void)TextStack::live_page_layout(q, 0); });
+    reject([&] { (void)TextStack::live_page_layout(q, 8193); });
+    q.capacity = 1024;
+    reject([&] { (void)TextStack::live_page_layout(q, 1025); });
+    q.head_width = q.kv_heads = UINT32_MAX;
+    reject([&] { (void)TextStack::live_page_layout(q, 1024); });
+}
+#endif
+void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false, bool point = false) {
+    const StackShape shape{{2,256,32},{256,1,2,128,point ? 128u : 32u,4},{256,4,2,32,2,32,32,4,16,1024},{256,64,16,10},{2,256,4,4,3},13,1};
     const NgramSpec spec{3,2,1,13,11,12,{3,5,7},{0,7,18,31},{7,11,13,17}};
     const StackPolicy policy{{0.08838835f,1e-6f,L2Mode::add_squared_epsilon,1e-6f},{QueryPacking::head_query_gate,RotaryPairs::split_half,1e-6f},RouterMode::softmax,true,{HashOrder::newest_first,NgramBoundary(0),true}};
     Assets a{g,std::mt19937(44),{},{},{}}; const std::array<uint32_t,2> attention_layers{1,2}; auto f=fixture(a,shape,3,attention_layers);
@@ -94,7 +112,7 @@ void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false) {
         if (g.raw_decode_enabled()) { m.gate=stack_raw_routed(a,12,256,64,16);m.up=stack_raw_routed(a,12,256,64,16);m.down=stack_raw_routed(a,7,64,256,16); }
 #endif
         m.shared_gate=stack_q8(a,256,64);m.shared_up=stack_q8(a,256,64);m.shared_down=stack_q8(a,64,256);
-        if constexpr(std::is_same_v<std::decay_t<decltype(w)>,RecurrentWeights>){w.attention.qkv=stack_q8(a,256,uint32_t(gdn_qkv_count(shape.recurrent)));w.attention.gate=stack_q8(a,256,64);w.attention.output=stack_q8(a,64,256);}
+        if constexpr(std::is_same_v<std::decay_t<decltype(w)>,RecurrentWeights>){w.attention.qkv=stack_q8(a,256,uint32_t(gdn_qkv_count(shape.recurrent)));const auto width=shape.recurrent.value_heads*shape.recurrent.value_width;w.attention.gate=stack_q8(a,256,width);w.attention.output=stack_q8(a,width,256);}
         else{auto& q=w.attention;q.query_gate=stack_q8(a,256,256);q.key=stack_q8(a,256,64);q.value=stack_q8(a,256,64);q.output=stack_q8(a,128,256);q.index_query=stack_bf16(a,q.index_query);q.index_key=stack_bf16(a,q.index_key);}
     },layer);
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
@@ -135,6 +153,639 @@ void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false) {
 #else
         const float inf=INFINITY;std::memcpy(bad.data(),&inf,4);
 #endif
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+        if (point) {
+            const auto charge = candidate.prefill_point_bytes();
+            const auto before = g.memory().live_bytes;
+            reject([&] { candidate.prepare_prefill_point(charge - 1); });
+            const auto prior = candidate.chunked_prefill_bytes();
+            candidate.prepare_prefill_point(charge + (1ull << 20));
+            const auto actual = g.memory().live_bytes - before;
+            require(actual >= charge && candidate.chunked_prefill_bytes() == prior + actual, "prefill point charge");
+            const auto capture = [&](uint32_t base, uint32_t n, uint32_t cut) {
+                return candidate.step_known_capture(std::span(tokens).subspan(base, n),
+                    std::span(rows).subspan(base * 256, n * 256), std::span(memory).subspan(base * 4, n * 4),
+                    true, &timing, cut);
+            };
+            reject([&] { capture(0, 8, 0); });
+            reject([&] { capture(0, 8, 8); });
+            const auto pristine = candidate.accepted_snapshot();
+            const auto caches = candidate.chunked_cache_snapshot();
+            g.write(f.weights.output.view, bad);
+            reject([&] { capture(0, 8, 3); });
+            g.write(f.weights.output.view, original_head);
+            reject([&] { candidate.restore_prefill_point(); });
+            require(candidate.accepted_snapshot() == pristine && candidate.chunked_cache_snapshot() == caches,
+                    "failed capture published a partial transaction");
+            for (uint32_t base : {0u, 3u}) for (uint32_t cut : {1u, 2u, 3u, 4u, 5u, 8u, 10u, 12u}) {
+                constexpr uint32_t n = 17;
+                const auto prime = [&] {
+                    candidate.reset();
+                    if (base) run(0, base);
+                };
+                prime();
+                const auto control = run(base, n);
+                const auto state = candidate.accepted_snapshot();
+                const auto full = candidate.last_final_hc_rows();
+                std::vector<float> hc(full.begin() + (cut - 1) * 512, full.begin() + cut * 512);
+                const auto expected_history = candidate.lookups(std::span(tokens).subspan(base + n, 1));
+                prime();
+                const auto history_at_cut = candidate.lookups(std::span(tokens).subspan(base, cut)).back().next;
+                const auto allocs = g.memory().allocations;
+                const auto parent = capture(base, n, cut);
+                require(parent.logits == control.logits && candidate.accepted_snapshot() == state &&
+                        g.memory().allocations == allocs, "interior capture changed parent");
+                require(candidate.lookup(tokens[base + n]).next == expected_history.front().next,
+                        "interior capture changed parent history");
+                require(candidate.restore_prefill_point() == base + cut &&
+                        candidate.last_final_hc_count() == 1 &&
+                        std::ranges::equal(hc, candidate.last_final_hc_rows()), "wrong prefill point row");
+                const auto expected_next = ngram_step(spec, policy.ngram, history_at_cut, tokens[base + cut]);
+                require(candidate.lookup(tokens[base + cut]).rows == expected_next.rows,
+                        "wrong prefill point token ancestry");
+                reject([&] { candidate.restore_prefill_point(); });
+                const auto point_state = candidate.accepted_snapshot();
+                const auto child = run(base + cut, 3);
+                const auto resumed = candidate.accepted_snapshot();
+                // Change every suffix embedding without changing the prefill
+                // dimensions. The saved point and its continuation must agree.
+                prime();
+                auto suffix = std::span(rows).subspan((base + cut) * 256, (n - cut) * 256);
+                for (float& x : suffix) x = -x;
+                capture(base, n, cut);
+                for (float& x : suffix) x = -x;
+                candidate.restore_prefill_point();
+                require(candidate.accepted_snapshot() == point_state, "suffix leaked into prefill point");
+                require(run(base + cut, 3).logits == child.logits && candidate.accepted_snapshot() == resumed,
+                        "prefill point continuation changed");
+            }
+            candidate.reset();
+            run(0, 8);
+            const auto saved = candidate.accepted_snapshot();
+            const auto last = candidate.last_final_hc_residual();
+            std::vector<float> expected_hc(last.begin(), last.end());
+            require(!candidate.live_repeat_point_position(), "non-live stack exposed a repeat point");
+            reject([&] { candidate.capture_live_repeat_point(); });
+            reject([&] { candidate.restore_live_repeat_point(); });
+            candidate.capture_current_prefill_point();
+            const auto after = run(8, 3);
+            run(11, 5);
+            require(candidate.prefill_point_position() == 8 && candidate.restore_prefill_point() == 8,
+                    "boundary point lost across appends");
+            require(candidate.accepted_snapshot() == saved &&
+                    std::ranges::equal(expected_hc, candidate.last_final_hc_residual()),
+                    "boundary capture changed the prior target state");
+            require(run(8, 3).logits == after.logits, "boundary restore changed continuation");
+            candidate.capture_current_prefill_point();
+            candidate.discard_prefill_point();
+            run(11, 3);
+            reject([&] { candidate.restore_prefill_point(); });
+            candidate.reset();
+            capture(0, 8, 3);
+            candidate.reset();
+            reject([&] { candidate.restore_prefill_point(); });
+
+            // Publish just before, on and just after a pooled QSA index boundary.
+            // The accepted snapshot covers history, the partial sum and all visible KV/index rows.
+            const auto row = [&](uint32_t t) { return std::span(rows).subspan(t * 256, 256); };
+            const auto ple = [&](uint32_t t) { return std::span(memory).subspan(t * 4, 4); };
+            const auto ordinary = [&](uint32_t t) { return candidate.step(tokens[t], row(t), ple(t)); };
+            const uint32_t boundary = 2 * shape.attention.compression;
+            for (uint32_t t : {boundary - 2, boundary - 1, boundary}) {
+                const auto prime = [&] { candidate.reset(); run(0, t); };
+                prime();
+                const auto expected = ordinary(t);
+                const auto state = candidate.accepted_snapshot();
+                const auto tap = candidate.last_final_hc_rows();
+                const std::vector<float> hc(tap.begin(), tap.end());
+                const auto next = ordinary(t + 1);
+                const auto continued = candidate.accepted_snapshot();
+                for (uint32_t pad : {t, t + 1}) {
+                    prime();
+                    const auto allocations = g.memory().allocations;
+                    const auto before_step = candidate.accepted_snapshot();
+                    reject([&] { candidate.step_masked_pair(tokens[t], row(t), ple(t), row(pad), ple(pad).first(3)); });
+                    require(candidate.accepted_snapshot() == before_step, "invalid padding changed accepted state");
+                    const auto result = candidate.step_masked_pair(tokens[t], row(t), ple(t), row(pad), ple(pad));
+                    require(result.position == t && candidate.position() == t + 1 && result.logits == expected.logits &&
+                            candidate.accepted_snapshot() == state && candidate.last_final_hc_count() == 1 &&
+                            std::ranges::equal(hc, candidate.last_final_hc_rows()), "masked row changed active result");
+                    require(result.batch.dispatches > expected.batch.dispatches && g.memory().allocations == allocations,
+                            "masked pair skipped the physical second row or allocated scratch");
+                    require(ordinary(t + 1).logits == next.logits && candidate.accepted_snapshot() == continued,
+                            "masked row changed continuation");
+                }
+            }
+
+            // Compare against isolated runs before any slot banks exist. Vary
+            // token ancestry, the partial pool and the saved interior cut.
+            struct Reference {
+                uint32_t at, n, cut;
+                std::vector<float> logits, next, child;
+                std::vector<std::byte> state, continued, point, resumed;
+            };
+            std::array<Reference, 4> refs{};
+            for (uint32_t i = 0; i < refs.size(); ++i) {
+                auto& ref = refs[i];
+                ref.at = 19 * i; ref.n = 11 + i; ref.cut = 3 + i;
+                candidate.reset();
+                ref.logits = capture(ref.at, ref.n, ref.cut).logits;
+                ref.state = candidate.accepted_snapshot();
+                ref.next = ordinary(ref.at + ref.n).logits;
+                ref.continued = candidate.accepted_snapshot();
+                candidate.restore_prefill_point();
+                ref.point = candidate.accepted_snapshot();
+                ref.child = run(ref.at + ref.cut, 3).logits;
+                ref.resumed = candidate.accepted_snapshot();
+            }
+            // Two document cuts at rows 499 and 505 leave seven rows
+            // before the 512-row packet boundary. Place the header inside
+            // the next packet so the checkpoint includes both fragments.
+            constexpr uint32_t document_end = 528, opener = 523, suffix_at = 817;
+            const auto prefill_document = [&](bool retain, auto pause) {
+                candidate.reset();
+                uint32_t at = 0;
+                for (uint32_t n : {499u, 6u, 7u}) {
+                    const auto part = candidate.step_known(std::span(tokens).subspan(at, n),
+                        std::span(rows).subspan(at * 256, n * 256), std::span(memory).subspan(at * 4, n * 4),
+                        false, &timing);
+                    at += n;
+                    require(candidate.position() == at && !part.logits_available && part.logits.empty(),
+                            "document fragment published logits or lost rows");
+                    if (at == 499 || at == 512) pause(at);
+                }
+                return retain ? capture(at, document_end - at, opener - at) : run(at, document_end - at);
+            };
+            const auto uninterrupted = [](uint32_t) {};
+            Reference doc{};
+            doc.logits = prefill_document(false, uninterrupted).logits;
+            doc.state = candidate.accepted_snapshot();
+            doc.next = ordinary(document_end).logits;
+            doc.continued = candidate.accepted_snapshot();
+            // Restore the interior point of the full packet in isolation.
+            // Shortening that packet to 11 rows would change its reductions.
+            require(prefill_document(true, uninterrupted).logits == doc.logits && candidate.accepted_snapshot() == doc.state,
+                    "document capture changed the isolated parent");
+            require(candidate.restore_prefill_point() == opener, "wrong isolated document point");
+            doc.point = candidate.accepted_snapshot();
+            doc.child = run(suffix_at, 3).logits;
+            doc.resumed = candidate.accepted_snapshot();
+            const auto needed = candidate.live_lane_bytes(4);
+            reject([&] { candidate.capture_live_latest_point(); });
+            reject([&] { (void)candidate.prepare_live_lanes(4, needed); });
+            candidate.reset();
+            const auto empty = candidate.accepted_snapshot();
+            const auto single = g.memory();
+            reject([&] { (void)candidate.live_lane_bytes(1); });
+            reject([&] { (void)candidate.live_lane_bytes(5); });
+            reject([&] { candidate.select_live_lane(0); });
+            reject([&] { (void)candidate.prepare_live_lanes(4, needed - 1); });
+            require(g.memory().allocations == single.allocations && g.memory().live_bytes == single.live_bytes &&
+                    candidate.accepted_snapshot() == empty, "underfunded lane preparation changed the stack");
+            const auto charged = candidate.prepare_live_lanes(4, needed);
+            const auto prepared = g.memory();
+            // Three additional lanes, the independent page and all four
+            // decode checkpoints packed into one allocation.
+            require(charged == needed && charged > prepared.live_bytes - single.live_bytes &&
+                    prepared.allocations == single.allocations + 5 &&
+                    prepared.live_bytes > single.live_bytes && candidate.live_lane_bytes(4) == charged,
+                    "live lane bank or metadata charge changed");
+            reject([&] { candidate.capture_live_latest_point(); });
+            reject([&] { (void)candidate.prepare_live_lanes(2, needed); });
+            const auto select = [&](uint32_t slot) {
+#ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH
+                const auto dispatches = g.lifetime_dispatches(), commands = g.lifetime_command_buffers();
+#endif
+                // Treat every populated slot as paused. The other slots
+                // must still reproduce their solo logits and KV snapshots.
+                candidate.select_live_lane(slot, candidate.position() != 0);
+#ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH
+                require(g.lifetime_dispatches() == dispatches && g.lifetime_command_buffers() == commands,
+                        "live switch submitted GPU work");
+#endif
+                require(g.memory().allocations == prepared.allocations && g.memory().live_bytes == prepared.live_bytes,
+                        "live switch changed GPU charges");
+            };
+            for (uint32_t i = 0; i < refs.size(); ++i) {
+                const auto& ref = refs[i];
+                select(i);
+                require(candidate.accepted_snapshot() == empty && !candidate.last_final_hc_count(),
+                        "fresh live lane inherited state or output");
+                require(capture(ref.at, ref.n, ref.cut).logits == ref.logits, "live prefill changed logits");
+                select(i);
+                reject([&] { candidate.select_live_lane(4); });
+                require(candidate.accepted_snapshot() == ref.state && candidate.last_final_hc_count() == ref.n,
+                        "reselection or invalid slot disturbed the current lane");
+            }
+            for (uint32_t i : {1u, 3u, 0u, 2u}) {
+                const auto& ref = refs[i];
+                select(i);
+                require(!candidate.last_final_hc_count() && candidate.prefill_point_position() == ref.cut &&
+                        candidate.accepted_snapshot() == ref.state, "live lane lost state or retained a stale tap");
+                require(ordinary(ref.at + ref.n).logits == ref.next && candidate.accepted_snapshot() == ref.continued,
+                        "switched lane continuation differs from solo");
+                candidate.capture_live_latest_point();
+            }
+            for (uint32_t i : {0u, 2u, 3u, 1u}) {
+                const auto& ref = refs[i];
+                select(i);
+                require(candidate.live_latest_point_position() == ref.n + 1 &&
+                        candidate.accepted_snapshot() == ref.continued && candidate.restore_prefill_point() == ref.cut &&
+                        candidate.accepted_snapshot() == ref.point, "switched live prompt point differs from solo");
+                require(run(ref.at + ref.cut, 3).logits == ref.child && candidate.accepted_snapshot() == ref.resumed,
+                        "switched prompt continuation differs from solo");
+                candidate.reset();
+                if (!i) {
+                    // All three saved decode points must still be independent,
+                    // even though their owners share one packed allocation.
+                    for (uint32_t source : {2u, 3u, 1u}) {
+                        require(candidate.inherit_live_prompt(source, refs[source].n + 1, true) &&
+                                candidate.accepted_snapshot() == refs[source].continued,
+                                "another slot overwrote the decode point");
+                        require(!candidate.release_live_lane() && !candidate.live_prompt_children(source),
+                                "empty tails moved KV or leaked a reference");
+                    }
+                }
+            }
+            select(0);
+            const auto switched = prefill_document(true, [&](uint32_t at) {
+                select(3);
+                const auto& peer = refs[3];
+                if (at == 499) {
+                    require(capture(peer.at, peer.n, peer.cut).logits == peer.logits, "document disturbed peer input");
+                } else {
+                    require(ordinary(peer.at + peer.n).logits == peer.next, "document disturbed peer continuation");
+                }
+                select(0);
+                require(candidate.position() == at, "document resumed at the wrong frontier");
+            });
+            require(switched.logits == doc.logits && candidate.accepted_snapshot() == doc.state &&
+                    candidate.prefill_point_position() == opener, "switched document differs from plain solo");
+            select(1);
+            require(candidate.inherit_live_prompt(0, opener) && candidate.live_prompt_children(0) == 1 &&
+                    candidate.accepted_snapshot() == doc.point, "document child inherited the wrong state");
+            require(run(suffix_at, 3).logits == doc.child && candidate.accepted_snapshot() == doc.resumed,
+                    "inherited document suffix differs from isolated replay");
+            candidate.select_live_lane(0);
+            require(candidate.accepted_snapshot() == doc.state && ordinary(document_end).logits == doc.next &&
+                    candidate.accepted_snapshot() == doc.continued, "document child changed parent continuation");
+            candidate.select_live_lane(1);
+            require(candidate.accepted_snapshot() == doc.resumed, "parent decode overwrote document child");
+            (void)candidate.release_live_lane();
+            require(!candidate.live_prompt_children(0) && candidate.accepted_snapshot() == empty,
+                    "document release leaked child state or reference");
+            select(0);
+            require(candidate.accepted_snapshot() == doc.continued && candidate.restore_prefill_point() == opener &&
+                    candidate.accepted_snapshot() == doc.point, "document release changed parent or checkpoint");
+            candidate.reset();
+            select(3);
+            require(candidate.accepted_snapshot() == refs[3].continued, "document child disturbed peer state");
+            candidate.reset();
+            // Keep each complete prompt in its own slot. Exercise an immediate
+            // repeat, then repeated hits after other lanes have written KV.
+            const auto repeat = [&](const Reference& ref) {
+                const auto physical = candidate.chunked_cache_snapshot();
+#ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH
+                const auto dispatches = g.lifetime_dispatches(), commands = g.lifetime_command_buffers();
+#endif
+                require(candidate.restore_live_repeat_point() == ref.n, "wrong live repeat frontier");
+#ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH
+                // PLE history, one matrix/convolution pair and two partial pools.
+                require(g.lifetime_dispatches() == dispatches + 5 && g.lifetime_command_buffers() == commands + 1,
+                        "live repeat moved more than the packed state");
+#endif
+                require(candidate.live_repeat_point_position() == ref.n && !candidate.prefill_point_position() &&
+                        !candidate.last_final_hc_count() && candidate.accepted_snapshot() == ref.state &&
+                        candidate.chunked_cache_snapshot() == physical, "live repeat changed prompt, cache or taps");
+                require(ordinary(ref.at + ref.n).logits == ref.next && candidate.accepted_snapshot() == ref.continued,
+                        "live repeat changed continuation");
+            };
+            for (uint32_t i = 0; i < refs.size(); ++i) {
+                const auto& ref = refs[i];
+                select(i);
+                reject([&] { candidate.capture_live_repeat_point(); });
+                require(capture(ref.at, ref.n, ref.cut).logits == ref.logits, "repeat prefill changed logits");
+                reject([&] { candidate.capture_live_repeat_point(); });
+                reject([&] { candidate.restore_live_repeat_point(); });
+                candidate.discard_prefill_point();
+                candidate.capture_live_repeat_point();
+                reject([&] { candidate.capture_live_latest_point(); });
+                require(candidate.live_repeat_point_position() == ref.n && !candidate.prefill_point_position() &&
+                        candidate.last_final_hc_count() == ref.n && candidate.accepted_snapshot() == ref.state,
+                        "repeat capture disturbed the live prompt");
+                reject([&] { candidate.capture_live_repeat_point(); });
+                reject([&] { candidate.capture_current_prefill_point(); });
+                reject([&] { capture(ref.at + ref.n, 8, 3); });
+                repeat(ref);
+                reject([&] { candidate.restore_prefill_point(); });
+            }
+            for (uint32_t i : {1u, 3u, 0u, 2u, 0u, 2u, 3u, 1u}) {
+                const auto& ref = refs[i];
+                select(i);
+                require(candidate.accepted_snapshot() == ref.continued, "repeat changed another slot's reply");
+                run(ref.at + ref.n + 1, 4 + i);
+                repeat(ref);
+            }
+            for (uint32_t i = 0; i < refs.size(); ++i) {
+                select(i);
+                if (i % 2) candidate.discard_prefill_point();
+                else candidate.reset();
+                require(!candidate.live_repeat_point_position(), "retired repeat point still visible");
+                reject([&] { candidate.restore_live_repeat_point(); });
+            }
+            // Replay the exact parent cuts in isolation before attaching
+            // three siblings. Vary the parent bank, partial pool position,
+            // tail lengths and the direction of the longest transfer.
+            const auto siblings = [&](uint32_t owner, bool latest) {
+                const auto& ref = refs[owner];
+                const auto cut = latest ? ref.n : ref.cut;
+                const auto& inherited = latest ? ref.state : ref.point;
+                for (uint32_t i = 0; i < 4; ++i) {
+                    select(i);
+                    candidate.reset();
+                    require(!candidate.live_latest_point_position(), "reset kept a decode checkpoint");
+                }
+                select(owner);
+                std::array<std::vector<std::byte>, 4> branches;
+                std::array<std::vector<float>, 4> answers;
+                const auto suffix = [&](uint32_t i) { return run(127 + i * 29, 2 + i * 5); };
+                for (uint32_t i = 0; i < 4; ++i) if (i != owner) {
+                    candidate.reset();
+                    capture(ref.at, ref.n, ref.cut);
+                    if (latest) candidate.discard_prefill_point();
+                    else candidate.restore_prefill_point();
+                    answers[i] = suffix(i).logits;
+                    branches[i] = candidate.accepted_snapshot();
+                }
+                candidate.reset();
+                capture(ref.at, ref.n, ref.cut);
+                const auto tap = candidate.last_final_hc_rows();
+                const std::vector<float> hc(tap.begin(), tap.end());
+                candidate.capture_live_latest_point();
+                require(candidate.accepted_snapshot() == ref.state && candidate.live_latest_point_position() == ref.n &&
+                        candidate.prefill_point_position() == ref.cut && std::ranges::equal(hc, candidate.last_final_hc_rows()),
+                        "decode checkpoint changed parent state or output");
+                reject([&] { (void)candidate.inherit_live_prompt(owner, ref.cut); });
+                uint32_t children = 0;
+                for (uint32_t i = 0; i < 4; ++i) if (i != owner) {
+                    candidate.select_live_lane(i);
+                    reject([&] { (void)candidate.inherit_live_prompt(owner, ref.cut + 1); });
+                    reject([&] { (void)candidate.inherit_live_prompt(4, ref.cut); });
+                    reject([&] { (void)candidate.inherit_live_prompt(owner, cut, !latest); });
+                    if (children)
+                        reject([&] { (void)candidate.inherit_live_prompt(owner, latest ? ref.cut : ref.n, !latest); });
+                    require(candidate.accepted_snapshot() == empty && candidate.live_prompt_children(owner) == children,
+                            "refused inheritance leaked state");
+                    require(candidate.inherit_live_prompt(owner, cut, latest) &&
+                            candidate.live_prompt_children(owner) == ++children &&
+                            candidate.accepted_snapshot() == inherited && !candidate.last_final_hc_count(),
+                            "borrowed prompt differs from isolated restore");
+                    reject([&] { (void)candidate.inherit_live_prompt(owner, ref.cut); });
+                    reject([&] { candidate.truncate_shared_kv(0); });
+                    require(suffix(i).logits == answers[i] && candidate.accepted_snapshot() == branches[i],
+                            "private sibling suffix differs from solo");
+                }
+                require(candidate.select_live_lane(owner) && candidate.accepted_snapshot() == ref.state,
+                        "prompt child changed parent state");
+                reject([&] { candidate.reset(); });
+                reject([&] { candidate.discard_prefill_point(); });
+                reject([&] { candidate.restore_prefill_point(); });
+                require(ordinary(ref.at + ref.n).logits == ref.next && candidate.accepted_snapshot() == ref.continued,
+                        "parent continuation changed with children");
+                reject([&] { candidate.capture_live_latest_point(); });
+                require(candidate.live_latest_point_position() == ref.n, "pinned checkpoint replaced");
+                for (uint32_t i : {0u, 2u, 1u, 3u, 0u, 1u, 2u, 3u}) {
+                    candidate.select_live_lane(i);
+                    require(candidate.accepted_snapshot() == (i == owner ? ref.continued : branches[i]),
+                            "shared bank lost the private tail or partial index");
+                }
+                for (uint32_t i : {3u, 1u, 2u, 0u}) if (i != owner) {
+                    candidate.select_live_lane(i);
+                    require(candidate.accepted_snapshot() == branches[i], "release changed a sibling");
+                    candidate.reset();
+                    require(candidate.live_prompt_children(owner) == --children && candidate.accepted_snapshot() == empty,
+                            "borrower leaked after release");
+                    run(291 + i * 8, 8);
+                    candidate.select_live_lane(owner);
+                    require(candidate.accepted_snapshot() == ref.continued, "recycled slot overwrote its former root");
+                }
+                candidate.capture_live_latest_point();
+                require(candidate.live_latest_point_position() == ref.n + 1, "drained checkpoint did not advance");
+                const auto peer = (owner + 1) % 4;
+                select(peer);
+                candidate.reset();
+                reject([&] { (void)candidate.inherit_live_prompt(owner, ref.n, true); });
+                require(candidate.inherit_live_prompt(owner, ref.n + 1, true) &&
+                        candidate.accepted_snapshot() == ref.continued, "replacement point differs from parent");
+                (void)candidate.release_live_lane();
+                require(candidate.inherit_live_prompt(owner, ref.cut) && candidate.accepted_snapshot() == ref.point,
+                        "decode point displaced prompt after drain");
+                (void)candidate.release_live_lane();
+                select(owner);
+                require(!children && !candidate.live_prompt_children(owner) && candidate.restore_prefill_point() == ref.cut &&
+                        !candidate.live_latest_point_position() &&
+                        candidate.accepted_snapshot() == ref.point && g.memory().allocations == prepared.allocations &&
+                        g.memory().live_bytes == prepared.live_bytes, "live branch charge or owner checkpoint leaked");
+            };
+            for (uint32_t owner = 0; owner < refs.size(); ++owner) {
+                siblings(owner, false);
+                siblings(owner, true);
+            }
+            // A partial pool, its running sum, all complete index rows and the
+            // exact KV must survive the original slot's reuse and truncation.
+            select(1);
+            candidate.reset();
+            reject([&] { candidate.capture_live_page(); });
+            reject([&] { candidate.restore_live_page(); });
+            run(115, 19);
+            const auto document = candidate.accepted_snapshot();
+            candidate.capture_live_page();
+            reject([&] { candidate.capture_live_page(); });
+            const auto tail_logits = capture(134, 12, 6).logits;
+            const auto complete = candidate.accepted_snapshot();
+            candidate.discard_prefill_point();
+            candidate.capture_live_repeat_point();
+            const auto replay_document = [&] {
+                require(candidate.live_page_position() == 19 && candidate.restore_live_page() == 19 &&
+                        candidate.accepted_snapshot() == document && !candidate.live_repeat_point_position() &&
+                        !candidate.prefill_point_position() && !candidate.last_final_hc_count(),
+                        "page restore kept stale state or lost document rows");
+                require(capture(134, 12, 6).logits == tail_logits && candidate.accepted_snapshot() == complete,
+                        "page restore changed suffix logits or KV");
+            };
+            select(0);
+            candidate.reset();
+            run(211, 20);
+            reject([&] { candidate.capture_live_page(); });
+            candidate.capture_live_repeat_point();
+            replay_document();
+            // Restoring into either end of an active explicit borrow is unsafe.
+            select(2);
+            candidate.reset();
+            require(candidate.inherit_live_prompt(0, 25) != 0, "missing document suffix prompt");
+            reject([&] { candidate.restore_live_page(); });
+            candidate.select_live_lane(0);
+            reject([&] { candidate.restore_live_page(); });
+            candidate.select_live_lane(2);
+            (void)candidate.release_live_lane();
+            select(1);
+            require(candidate.restore_live_repeat_point() == 31 && candidate.accepted_snapshot() == complete,
+                    "foreign document restore displaced the original slot");
+            candidate.reset();
+            run(145, 25);
+            const auto replacement = candidate.accepted_snapshot();
+            reject([&] { candidate.capture_live_page(); });
+            select(3);
+            candidate.reset();
+            replay_document();
+            select(1);
+            require(candidate.accepted_snapshot() == replacement, "page restore altered the replacement request");
+            candidate.truncate_shared_kv(12);
+            select(0);
+            replay_document();
+            select(1);
+            replay_document();
+            candidate.discard_live_page();
+            select(3);
+            require(!candidate.live_page_position(), "discarded document still visible");
+            reject([&] { candidate.restore_live_page(); });
+            candidate.reset();
+            run(211, 3);
+            const auto short_document = candidate.accepted_snapshot();
+            candidate.capture_live_page();
+            select(1);
+            require(candidate.restore_live_page() == 3 && candidate.accepted_snapshot() == short_document,
+                    "page without a complete index pool was not restored");
+            candidate.discard_live_page();
+            candidate.reset();
+            require(g.memory().allocations == prepared.allocations && g.memory().live_bytes == prepared.live_bytes,
+                    "page replacement changed live GPU charges");
+            // The cut and the parent's first decode both straddle a partial
+            // QSA pool. Three groups pause after GDN and after only one of
+            // the two QSA layers has written its private suffix rows.
+            constexpr uint32_t owner = 1, child = 0, sentinel = 2;
+            const auto& root = refs[0];
+            const auto& guard = refs[sentinel];
+            for (uint32_t slot : {owner, child, sentinel}) {
+                select(slot);
+                candidate.reset();
+            }
+            capture(guard.at, guard.n, guard.cut);
+            select(owner);
+            capture(root.at, root.n, root.cut);
+            const auto decode = [&](uint32_t index) {
+                const auto t = root.at + root.n + index;
+                return candidate.step_masked_pair(tokens[t], row(t), ple(t), row(t + 233), ple(t + 233));
+            };
+            std::array<std::vector<float>, 3> parent_logits;
+            std::array<std::vector<std::byte>, 4> parent_state;
+            parent_state[0] = root.state;
+            for (uint32_t i = 0; i < parent_logits.size(); ++i) {
+                parent_logits[i] = decode(i).logits;
+                parent_state[i + 1] = candidate.accepted_snapshot();
+            }
+            const auto interrupted = [&](uint32_t n, uint32_t groups, uint32_t cancel_after,
+                                         bool fail_last = false, bool latest = false) {
+                constexpr uint32_t at = 387;
+                const uint32_t marker = n > 4 ? n - 4 : 1;
+                const uint32_t cut = latest ? root.n + 1 : root.cut;
+                const auto& inherited = latest ? parent_state[1] : root.point;
+                // Preserve both prefill cuts and the full physical packet width in the replay.
+                candidate.reset();
+                capture(root.at, root.n, root.cut);
+                if (latest) {
+                    decode(0);
+                    candidate.discard_prefill_point();
+                } else candidate.restore_prefill_point();
+                const auto solo = capture(at, n, marker);
+                const auto state = candidate.accepted_snapshot();
+                const auto tap = candidate.last_final_hc_rows();
+                const std::vector<float> hc(tap.begin(), tap.end());
+                candidate.reset();
+                capture(root.at, root.n, root.cut);
+                if (latest) {
+                    decode(0);
+                    candidate.capture_live_latest_point();
+                }
+                select(child);
+                require(candidate.inherit_live_prompt(owner, cut, latest) && candidate.live_prompt_children(owner) == 1 &&
+                        candidate.accepted_snapshot() == inherited, "interrupted suffix inherited wrong point");
+                const auto ids = std::span(tokens).subspan(at, n);
+                uint32_t decoded = latest ? 1 : 0;
+                for (uint32_t group = 0; group < groups; ++group) {
+                    if (fail_last && group + 1 == groups) {
+                        // Fail only after the other lane has decoded and the last layer has written KV.
+                        g.write(f.weights.output.view, bad);
+                        reject([&] { (void)candidate.step_live_suffix(ids, {}, {}, groups, marker); });
+                        g.write(f.weights.output.view, original_head);
+                        require(candidate.position() == cut && candidate.accepted_snapshot() == inherited &&
+                                !candidate.prefill_point_position() && !candidate.last_final_hc_count(),
+                                "failed final group published child output");
+                        require(capture(at, n, marker).logits == solo.logits && candidate.accepted_snapshot() == state,
+                                "failed child packet could not retry from its inherited position");
+                        break;
+                    }
+                    const auto done = group ? candidate.step_live_suffix(ids, {}, {}, groups, marker)
+                        : candidate.step_live_suffix(ids, std::span(rows).subspan(at * 256, n * 256),
+                            std::span(memory).subspan(at * 4, n * 4), groups, marker);
+                    if (group + 1 == groups) {
+                        require(done && !cancel_after && done->position == cut && done->logits_available &&
+                                done->batch.dispatches == solo.batch.dispatches && done->logits == solo.logits &&
+                                candidate.position() == cut + n && candidate.accepted_snapshot() == state &&
+                                candidate.prefill_point_position() == cut + marker &&
+                                std::ranges::equal(hc, candidate.last_final_hc_rows()),
+                                "resumed child differs from isolated full-width capture");
+                        break;
+                    }
+                    require(!done && candidate.position() == cut && candidate.accepted_snapshot() == inherited &&
+                            !candidate.prefill_point_position() && !candidate.last_final_hc_count(),
+                            "partial suffix published state, marker or tap");
+                    reject([&] { (void)candidate.step_live_suffix(std::span(tokens).subspan(at + 1, n),
+                                                                 {}, {}, groups, marker); });
+                    reject([&] { (void)candidate.step_live_suffix(ids, {}, {}, groups, marker + 1); });
+                    reject([&] { (void)candidate.step(tokens[at], row(at), ple(at)); });
+                    // A latest child can yield before either tail has any
+                    // attention rows. That switch legitimately copies zero.
+                    const auto moved = candidate.select_live_lane(owner);
+                    require((latest || moved) && candidate.accepted_snapshot() == parent_state[decoded],
+                            "paused child changed the parent's accepted state");
+                    reject([&] { candidate.capture_live_latest_point(); });
+                    reject([&] { (void)run(730, 5); });
+                    require(decode(decoded).logits == parent_logits[decoded] &&
+                            candidate.accepted_snapshot() == parent_state[decoded + 1],
+                            "parent decode during a paused suffix differs from solo");
+                    ++decoded;
+                    require(candidate.select_live_lane(child, true) && candidate.position() == cut &&
+                            candidate.accepted_snapshot() == inherited, "parent decode disturbed paused suffix");
+                    if (group + 1 == cancel_after) break;
+                }
+                require(candidate.release_live_lane() && !candidate.live_prompt_children(owner) &&
+                        !candidate.prefill_point_position() && candidate.accepted_snapshot() == empty,
+                        "interrupted child release leaked state or reference");
+                select(sentinel);
+                require(candidate.accepted_snapshot() == guard.state && candidate.prefill_point_position() == guard.cut,
+                        "interrupted child disturbed an unrelated lane");
+                select(owner);
+                require(candidate.accepted_snapshot() == parent_state[decoded] &&
+                        candidate.live_latest_point_position() == (latest ? cut : 0) &&
+                        candidate.restore_prefill_point() == root.cut && candidate.accepted_snapshot() == root.point,
+                        "child release changed parent continuation or checkpoint");
+            };
+            interrupted(2, 2, 0);
+            interrupted(25, 3, 1);
+            interrupted(25, 3, 2);
+            interrupted(25, 3, 0);
+            interrupted(32, 2, 0);
+            interrupted(29, 3, 0, true);
+            interrupted(25, 3, 0, false, true);
+            interrupted(25, 3, 2, false, true);
+            interrupted(29, 3, 0, true, true);
+            require(g.memory().allocations == prepared.allocations && g.memory().live_bytes == prepared.live_bytes,
+                    "paused or aborted child changed live GPU accounting");
+            // Leave a nonzero slot selected for the enclosing resource-leak check.
+        } else
+#endif
+        {
         for(uint32_t at:{0u,512u}){
             const uint32_t n=at?37:512;const auto accepted=candidate.accepted_snapshot(),physical=candidate.chunked_cache_snapshot();g.write(f.weights.output.view,bad);
             reject([&]{static_cast<void>(run(at,n));});require(candidate.position()==at&&candidate.accepted_snapshot()==accepted,"failed chunked stack published state/history");
@@ -236,9 +887,10 @@ void chunked_case(MetalGraph& g, GdnChunkMode mode, bool legacy_order = false) {
         }
 
 #endif
+        }
     }
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
-    if (mode == GdnChunkMode::fused && !legacy_order && std::get<RecurrentWeights>(f.weights.layers.front()).ffn.gate.encoding == 8)
+    if (!point && mode == GdnChunkMode::fused && !legacy_order && std::get<RecurrentWeights>(f.weights.layers.front()).ffn.gate.encoding == 8)
         tiled_prefill_case(g, f.weights, shape, policy, spec);
 #endif
     require(g.memory().live_bytes==base,"chunked stack resource leak");
@@ -1074,6 +1726,21 @@ void qwen4_chunked_prefill_case(const char* library) {
 #endif
 }
 int main(int argc,char**argv){try{
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+    if (argc == 2 && std::string(argv[1]) == "live-page-layout") {
+        live_page_layout_case();
+        std::cout << "Live document page layout checks passed\n";
+        return 0;
+    }
+    if (argc == 3 && std::string(argv[2]) == "prefill-point") {
+        live_page_layout_case();
+        MetalGraph g(argv[1], 512ull << 20);
+        g.configure_small_gemv(16); g.configure_block_gemv(3);
+        chunked_case(g, GdnChunkMode::fused, false, true);
+        std::cout << "Generated prefill point checks passed, 16 cuts and continuations, four live lanes, 12 prompt children, 6 interrupted suffix cases, crossed document continuation\n";
+        return 0;
+    }
+#endif
 #if defined(TOKSPUR_PRIVATE_PREFILL_HC_DOWN_F32) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
 #ifdef TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS
 #ifdef TOKSPUR_PRIVATE_DENSE_Q8_STAGED

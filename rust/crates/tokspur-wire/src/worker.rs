@@ -8,6 +8,7 @@ use std::fmt;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokspur_json::{Json, JsonError, JsonLimits, Kind, from_chars_f64, parse_json_limited};
@@ -301,6 +302,8 @@ pub struct WorkerOptions {
     pub shards: Vec<PathBuf>,
     /// Selected from the target GGUF metadata by the serving process.
     pub qwen4: bool,
+    /// Validated template marker in a dedicated, process-local live fork session.
+    pub live_prompt_marker: Option<u32>,
     /// Startup only: `direct` or `recurrent-replay`.
     pub stack_execution: String,
     pub checkpoint_slots: u32,
@@ -416,6 +419,7 @@ impl Default for WorkerOptions {
             library: PathBuf::new(),
             shards: Vec::new(),
             qwen4: false,
+            live_prompt_marker: None,
             stack_execution: "direct".to_owned(),
             checkpoint_slots: 0,
             checkpoint_budget_bytes: 0,
@@ -686,11 +690,17 @@ fn host_pressure_refusal(value: &Json, context_length: u32) -> Result<bool> {
 }
 
 fn worker_keys(value: &Json, allowed: &[&str]) -> Result<()> {
+    worker_key_groups(value, &[allowed])
+}
+
+fn worker_key_groups(value: &Json, groups: &[&[&str]]) -> Result<()> {
     for (name, _) in value.object()? {
         require(
-            allowed
-                .iter()
-                .any(|candidate| candidate.as_bytes() == name.as_slice()),
+            groups.iter().any(|allowed| {
+                allowed
+                    .iter()
+                    .any(|candidate| candidate.as_bytes() == name.as_slice())
+            }),
             "unsupported owned broker command field",
         )?;
     }
@@ -905,13 +915,12 @@ impl Io {
             };
             if standard_output && !discard {
                 self.pending.extend_from_slice(&data[..n]);
-                let line = self
-                    .pending
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .unwrap_or(self.pending.len());
+                // A partial read below the line limit cannot violate framing.
+                // At the limit, a newline at exactly line_limit is still valid.
                 require(
-                    line <= self.line_limit && self.pending.len() <= self.line_limit + 65536,
+                    self.pending.len() <= self.line_limit + 65536
+                        && (self.pending.len() <= self.line_limit
+                            || self.pending[..=self.line_limit].contains(&b'\n')),
                     "owned worker output framing limit exceeded",
                 )?;
             } else if !standard_output {
@@ -1058,9 +1067,14 @@ impl Io {
                     newline != 0 && newline <= self.line_limit,
                     "owned worker emitted an empty/oversized line",
                 )?;
-                let line: Vec<u8> = self.pending.drain(..=newline).take(newline).collect();
-                return parse_json_limited(&line, JsonLimits::new(self.line_limit, 300_000, 12))
-                    .map_err(WorkerError::MalformedReply);
+                // Parsing produces owned JSON. Consume exactly this line, including
+                // on a parse error, without first copying its entire byte buffer.
+                let parsed = parse_json_limited(
+                    &self.pending[..newline],
+                    JsonLimits::new(self.line_limit, 300_000, 12),
+                );
+                drop(self.pending.drain(..=newline));
+                return parsed.map_err(WorkerError::MalformedReply);
             }
             require(
                 !self.out_eof && !self.worker_exited && !self.status_eof,
@@ -1192,27 +1206,38 @@ fn best_effort_kill(pid: i32) {
     }
 }
 
-/// `OwnedWorker`.
-pub struct OwnedWorker {
-    io: Io,
-    options: WorkerOptions,
-    pacing: Option<BurstPacing>,
-    ready_value: Json,
-    last_response: Json,
+mod live_lanes;
+pub use live_lanes::LivePrefillPlan;
+
+/// All reply-dependent admission state belongs to the selected native lane.
+/// The worker lifetime, memory pressure and pacing debt span every lane.
+#[derive(Clone, Default)]
+struct LaneState {
+    last_response: Arc<Json>,
     needs_reset: bool,
-    resync_after_pressure: bool,
-    broker_epoch: u64,
-    broker_command: u64,
-    broker_lease: u64,
-    broker_position: u32,
     #[cfg(feature = "verify8")]
-    verify_previous: Json,
+    verify_previous: Arc<Json>,
     #[cfg(feature = "verify8")]
     verify_sampling: Json,
     #[cfg(feature = "verify8")]
     verify_seed: u64,
     #[cfg(feature = "verify8")]
     verify_position: u32,
+}
+
+/// `OwnedWorker`.
+pub struct OwnedWorker {
+    io: Io,
+    options: WorkerOptions,
+    pacing: Option<BurstPacing>,
+    ready_value: Arc<Json>,
+    lane: LaneState,
+    live_lanes: Option<live_lanes::LiveLanes>,
+    resync_after_pressure: bool,
+    broker_epoch: u64,
+    broker_command: u64,
+    broker_lease: u64,
+    broker_position: u32,
 }
 
 impl fmt::Debug for OwnedWorker {
@@ -1376,22 +1401,14 @@ impl OwnedWorker {
             io,
             pacing: options.burst_pacing.then(BurstPacing::default),
             options,
-            ready_value: Json::Null,
-            last_response: Json::Null,
-            needs_reset: false,
+            ready_value: Arc::new(Json::Null),
+            lane: LaneState::default(),
+            live_lanes: None,
             resync_after_pressure: false,
             broker_epoch: 0,
             broker_command: 0,
             broker_lease: 0,
             broker_position: 0,
-            #[cfg(feature = "verify8")]
-            verify_previous: Json::Null,
-            #[cfg(feature = "verify8")]
-            verify_sampling: Json::Null,
-            #[cfg(feature = "verify8")]
-            verify_seed: 0,
-            #[cfg(feature = "verify8")]
-            verify_position: 0,
         };
         match worker.start() {
             Ok(()) => Ok(worker),
@@ -1616,6 +1633,9 @@ impl OwnedWorker {
                 words.push(b"--checkpoint-ssd-dir".to_vec());
                 words.push(path(&o.checkpoint_ssd_dir));
             }
+        }
+        if let Some(token) = o.live_prompt_marker {
+            text(&mut words, &["--live-prompt-marker", &token.to_string()]);
         }
         if o.overlap_prefill {
             text(&mut words, &["--overlap-prefill", "on"]);
@@ -2001,6 +2021,18 @@ impl OwnedWorker {
                 && (o.checkpoint_slots == 0 || o.stack_execution == "direct"),
             "owned broker requires paired bounded direct preparation",
         )?;
+        if let Some(marker) = o.live_prompt_marker {
+            require(
+                marker < 248_320
+                    && o.scalar_channel
+                    && !o.dflash2_dir.as_os_str().is_empty()
+                    && o.mtp_request_carry
+                    && o.prefill_input512
+                    && o.prefill_final_logits
+                    && o.checkpoint_slots == 0,
+                "live prompt marker requires direct DFlash2 final-input prefill",
+            )?;
+        }
         let executable = fixed_file(&o.executable)?;
         self.options.executable = executable;
         let o = &self.options;
@@ -2203,11 +2235,16 @@ impl OwnedWorker {
             self.io.pump(deadline, false, POLL_SLICE_MS)?;
         }
         self.io.send_control(b'E', deadline)?;
-        self.ready_value = self.io.next(deadline)?;
+        self.ready_value = Arc::new(self.io.next(deadline)?);
         require(
             self.ready_value.kind() == Kind::Object && event_is(&self.ready_value, "ready")?,
             "owned target did not emit a single ready event",
         )?;
+        crate::mtp_wire::validate_live_prompt_points(
+            &self.ready_value,
+            self.options.live_prompt_marker.is_some(),
+        )
+        .map_err(WorkerError::MtpReady)?;
         require(
             self.ready_value
                 .find("flash_reference_gain")?
@@ -2251,7 +2288,7 @@ impl OwnedWorker {
             if branch8 {
                 #[cfg(feature = "branch8")]
                 crate::verify8::validate_branch8_ready(&self.ready_value)?;
-                self.verify_previous = self.ready_value.clone();
+                self.lane.verify_previous = Arc::clone(&self.ready_value);
             } else {
                 crate::verify8::validate_verify8_ready(&self.ready_value)?;
             }
@@ -2356,7 +2393,7 @@ impl OwnedWorker {
                     )?;
                 }
             }
-            self.last_response = self.ready_value.clone();
+            self.lane.last_response = Arc::clone(&self.ready_value);
         }
         if let Some(concurrent) = self.options.concurrent_dispatch {
             require(
@@ -2553,7 +2590,10 @@ impl OwnedWorker {
     /// `invalidate()`: fail, require a reset, close the lifetime endpoint and drain. Shutdown failures are swallowed, as in the C++.
     fn invalidate(&mut self) {
         self.io.failed = true;
-        self.needs_reset = true;
+        if self.live_lanes.take().is_some() {
+            self.lane = LaneState::default();
+        }
+        self.lane.needs_reset = true;
         self.io.control = None;
         if self.io.shutdown().is_err() {
             // The guardian remains responsible; admission is already failed.
@@ -2583,7 +2623,7 @@ impl OwnedWorker {
     }
 
     pub fn last_response(&self) -> &Json {
-        &self.last_response
+        &self.lane.last_response
     }
 
     pub fn worker_pid(&self) -> Option<u32> {
@@ -2606,7 +2646,7 @@ impl OwnedWorker {
         if self.io.failed || self.io.closed || self.resync_after_pressure {
             return Ok(());
         }
-        let generation = match self.last_response.find("native_mtp_generation") {
+        let generation = match self.lane.last_response.find("native_mtp_generation") {
             Ok(Some(g)) => g,
             _ => return Ok(()),
         };
@@ -2634,7 +2674,7 @@ impl OwnedWorker {
             }
             return Err(error);
         }
-        self.needs_reset = true;
+        self.lane.needs_reset = true;
         Ok(())
     }
 
@@ -2669,7 +2709,7 @@ impl OwnedWorker {
             admitted.control || admitted.input_count != 0 || admitted.output_count != 0
         });
         if cancelled_before_submit(pacing, deadline, &mut cancelled)? {
-            self.needs_reset = true;
+            self.lane.needs_reset = true;
             return Err(WorkerError::Cancelled(
                 "owned request cancelled before submission",
             ));
@@ -2688,20 +2728,24 @@ impl OwnedWorker {
             let policy = if admitted.reset {
                 worker_field(body, "sampling")?.clone()
             } else {
-                self.verify_sampling.clone()
+                self.lane.verify_sampling.clone()
             };
             let seed = if admitted.reset {
                 worker_integer(body, "seed")?
             } else {
-                self.verify_seed
+                self.lane.verify_seed
             };
             Some((policy, seed))
         } else {
             None
         };
-        // The gate reads the readiness and previous reply; snapshots keep it independent of the worker state the command updates.
+        // Validators pin immutable snapshots while submit publishes the next
+        // reply. A packet need not deep-copy readiness or its entire predecessor.
         let mtp_snapshots = if has_speculative(&self.options) {
-            Some((self.ready_value.clone(), self.last_response.clone()))
+            Some((
+                Arc::clone(&self.ready_value),
+                Arc::clone(&self.lane.last_response),
+            ))
         } else {
             None
         };
@@ -2718,9 +2762,12 @@ impl OwnedWorker {
             None => None,
         };
         #[cfg(feature = "verify8")]
-        let snapshots = verify_inputs
-            .as_ref()
-            .map(|_| (self.ready_value.clone(), self.verify_previous.clone()));
+        let snapshots = verify_inputs.as_ref().map(|_| {
+            (
+                Arc::clone(&self.ready_value),
+                Arc::clone(&self.lane.verify_previous),
+            )
+        });
         #[cfg(feature = "verify8")]
         let mut verify = match (&verify_inputs, &snapshots) {
             (Some((policy, seed)), Some((ready, previous))) => {
@@ -2732,7 +2779,7 @@ impl OwnedWorker {
                     ready,
                     previous,
                     job: body,
-                    before: self.verify_position,
+                    before: self.lane.verify_position,
                     policy,
                     seed: *seed,
                     reset_resync: false,
@@ -2741,8 +2788,8 @@ impl OwnedWorker {
             }
             _ => None,
         };
-        let mut wire = body.clone();
-        if self.broker_epoch != 0 {
+        let envelope;
+        let wire = if self.broker_epoch != 0 {
             require(command < u64::MAX, "owned broker command space exhausted")?;
             command += 1;
             if admitted.begin || admitted.reset {
@@ -2762,8 +2809,11 @@ impl OwnedWorker {
                 fields.push((b"broker_protocol".to_vec(), Json::from("branch8-v1")));
                 fields.push((b"broker_batch_width".to_vec(), Json::integer(8)));
             }
-            wire = Json::Object(fields);
-        }
+            envelope = Json::Object(fields);
+            &envelope
+        } else {
+            body
+        };
         let mut bytes = wire.dump_limited(self.io.line_limit - 1)?;
         bytes.push(b'\n');
         let submission = Submission {
@@ -2789,7 +2839,13 @@ impl OwnedWorker {
         }
         match outcome {
             Ok(value) => Ok(value),
-            Err(CommandError::HostMemoryPressure) => Err(WorkerError::HostMemoryPressure),
+            Err(CommandError::HostMemoryPressure) => {
+                // A native pressure reset retires the entire set of GPU bindings.
+                if self.live_lanes.is_some() {
+                    self.invalidate();
+                }
+                Err(WorkerError::HostMemoryPressure)
+            }
             Err(CommandError::Cancelled(reason)) => Err(WorkerError::Cancelled(reason)),
             Err(CommandError::Cause(cause)) => {
                 self.invalidate();
@@ -2934,7 +2990,11 @@ impl OwnedWorker {
                         .ready_value
                         .find("checkpoint_ssd_enabled")?
                         .is_some_and(|v| v.boolean().is_ok_and(|b| b));
-                    let lane = if self.options.parked_lanes_mib > 0 {
+                    let lane = if self.live_lanes.is_some() {
+                        // Prompt identity is still required across prefill packets.
+                        // Restore, transient verification and batching use different layouts.
+                        &["lane_prompt", "plain_start_frames", "live_inherited"][..]
+                    } else if self.options.parked_lanes_mib > 0 {
                         &[
                             "lane_prompt",
                             "lane_inherit_seed",
@@ -2963,7 +3023,8 @@ impl OwnedWorker {
                             "tokens", "generate", "reset", "stop_ids", "sampling", "seed",
                         ]
                     };
-                    let batch = if self.options.parked_lanes_mib > 0
+                    let batch = if self.live_lanes.is_none()
+                        && self.options.parked_lanes_mib > 0
                         && self.options.mtp_request_carry
                         && self
                             .ready_value
@@ -2974,7 +3035,12 @@ impl OwnedWorker {
                     } else {
                         &[][..]
                     };
-                    worker_keys(body, &[base, lane, batch].concat())?;
+                    let live = if self.options.live_prompt_marker.is_some() {
+                        &["retain_live_prompt"][..]
+                    } else {
+                        &[][..]
+                    };
+                    worker_key_groups(body, &[base, lane, batch, live])?;
                 }
             } else if mtp_abort {
                 require(
@@ -3033,7 +3099,7 @@ impl OwnedWorker {
             "host memory pressure requires a fresh input with reset",
         )?;
         require(
-            !self.needs_reset
+            !self.lane.needs_reset
                 || admitted.reset
                 || (admitted.begin && !admitted.allow_restore)
                 || admitted.mtp_abort,
@@ -3043,6 +3109,9 @@ impl OwnedWorker {
             self.broker_epoch == 0 || admitted.begin || admitted.reset || self.broker_lease != 0,
             "owned broker requires an initial reset or begin",
         )?;
+        if let Some(lanes) = &self.live_lanes {
+            lanes.admit_packet(body, &admitted)?;
+        }
         Ok(admitted)
     }
 
@@ -3136,13 +3205,13 @@ impl OwnedWorker {
                             match cancelled.as_mut().map(|probe| probe()) {
                                 Some(Ok(true)) => {
                                     if sent == 0 {
-                                        self.needs_reset = true;
+                                        self.lane.needs_reset = true;
                                         return Err(CommandError::Cancelled(
                                             "owned request cancelled before submission",
                                         ));
                                     }
                                     write_cancelled = true;
-                                    self.needs_reset = true;
+                                    self.lane.needs_reset = true;
                                     write_deadline = write_deadline
                                         .min(Instant::now() + self.options.drain_timeout);
                                 }
@@ -3151,7 +3220,7 @@ impl OwnedWorker {
                                         return Err(CommandError::from(probe_err));
                                     }
                                     consumer_failure = true;
-                                    self.needs_reset = true;
+                                    self.lane.needs_reset = true;
                                     write_deadline = write_deadline
                                         .min(Instant::now() + self.options.drain_timeout);
                                 }
@@ -3173,7 +3242,7 @@ impl OwnedWorker {
             cancellation = true;
         }
         if cancellation || consumer_failure {
-            self.needs_reset = true;
+            self.lane.needs_reset = true;
             drain_deadline = deadline.max(Instant::now() + self.options.drain_timeout);
         }
         if self.broker_epoch != 0 {
@@ -3192,7 +3261,7 @@ impl OwnedWorker {
                 }
                 timed_out = Instant::now() >= deadline;
                 if cancellation || timed_out || consumer_failure {
-                    self.needs_reset = true;
+                    self.lane.needs_reset = true;
                     drain_deadline = deadline.max(Instant::now() + self.options.drain_timeout);
                 }
             }
@@ -3290,7 +3359,7 @@ impl OwnedWorker {
                     && sink(&value).is_err()
                 {
                     consumer_failure = true;
-                    self.needs_reset = true;
+                    self.lane.needs_reset = true;
                     drain_deadline = deadline.max(Instant::now() + self.options.drain_timeout);
                 }
             } else if event_is(
@@ -3301,27 +3370,52 @@ impl OwnedWorker {
                     "done"
                 },
             )? {
+                if let Some(round) = value.find("live_round")? {
+                    require(
+                        self.live_lanes.is_some()
+                            && mtp_reply.is_some()
+                            && admitted.output_count != 0
+                            && round.boolean()?
+                            && worker_field(
+                                worker_field(&value, "native_mtp_generation")?,
+                                "active",
+                            )?
+                            .boolean()?,
+                        "unexpected compact live generation reply",
+                    )?;
+                }
                 let mtp_events = match mtp_reply.as_deref_mut() {
                     Some(reply) => {
                         reply.finish(&value)?;
-                        Some(reply.events().to_vec())
+                        if admitted.mtp_abort && self.live_lanes.is_some() {
+                            live_lanes::validate_abort(body, &value)?;
+                        }
+                        Some(reply.events())
                     }
                     None => None,
                 };
+                // Preserve the physical frontier even if a later cancellation
+                // suppresses publication. Abort and lane switches depend on it.
                 if self.options.scalar_channel {
-                    self.last_response = value.clone();
+                    if admitted.input_count != 0
+                        && let Some(lanes) = &mut self.live_lanes
+                    {
+                        lanes.commit_input(&value)?;
+                    }
+                    self.lane.last_response = Arc::new(value.clone());
                 }
                 #[cfg(feature = "verify8")]
                 let admitted_events = match verify.as_deref_mut() {
                     Some(reply) => {
                         reply.finish(&value)?;
-                        let events = reply.events()?.to_vec();
-                        self.verify_previous = value.clone();
+                        let events = reply.events()?;
+                        self.lane.verify_previous = Arc::new(value.clone());
                         if let Some((policy, seed)) = verify_inputs {
-                            self.verify_sampling = policy.clone();
-                            self.verify_seed = *seed;
+                            self.lane.verify_sampling = policy.clone();
+                            self.lane.verify_seed = *seed;
                         }
-                        self.verify_position = worker_integer(&value, "committed_prefix")? as u32;
+                        self.lane.verify_position =
+                            worker_integer(&value, "committed_prefix")? as u32;
                         Some(events)
                     }
                     None => None,
@@ -3347,7 +3441,7 @@ impl OwnedWorker {
                         if verified {
                             #[cfg(feature = "verify8")]
                             require(
-                                position == u64::from(self.verify_position),
+                                position == u64::from(self.lane.verify_position),
                                 "owned branch8 verified prefix mismatch",
                             )?;
                         } else {
@@ -3385,32 +3479,32 @@ impl OwnedWorker {
                     return Err(CommandError::Cause(None));
                 }
                 if let (Some(events), Some(sink)) = (mtp_events, on_token.as_mut()) {
-                    for event in &events {
+                    for event in events {
                         let stop = match cancelled.as_mut().map(|probe| probe()) {
                             Some(Ok(value)) => value,
                             Some(Err(error)) => return Err(CommandError::from(error)),
                             None => false,
                         };
                         if stop {
-                            self.needs_reset = true;
+                            self.lane.needs_reset = true;
                             return Err(CommandError::Cancelled(
                                 "MTP cancelled after admitted drain; reset required",
                             ));
                         }
-                        self.needs_reset = true;
+                        self.lane.needs_reset = true;
                         sink(event)?;
                     }
                 }
                 #[cfg(feature = "verify8")]
                 if let (Some(events), Some(sink)) = (admitted_events, on_token.as_mut()) {
-                    for event in &events {
+                    for event in events {
                         let stop = match cancelled.as_mut().map(|probe| probe()) {
                             Some(Ok(value)) => value,
                             Some(Err(error)) => return Err(CommandError::from(error)),
                             None => false,
                         };
                         if stop {
-                            self.needs_reset = true;
+                            self.lane.needs_reset = true;
                             return Err(CommandError::Cancelled(
                                 "private V8 cancelled after admitted drain; reset required",
                             ));
@@ -3419,9 +3513,11 @@ impl OwnedWorker {
                         sink(event)?;
                     }
                 }
-                self.needs_reset = false;
+                self.lane.needs_reset = false;
                 self.resync_after_pressure = false;
-                self.last_response = value.clone();
+                if !self.options.scalar_channel {
+                    self.lane.last_response = Arc::new(value.clone());
+                }
                 return Ok(value);
             } else {
                 return Err(CommandError::Cause(None));
@@ -3443,16 +3539,16 @@ impl OwnedWorker {
         if self.options.branch8 {
             crate::verify8::validate_branch8_control(
                 &self.ready_value,
-                &self.verify_previous,
+                &self.lane.verify_previous,
                 body,
                 value,
                 false,
             )?;
-            self.verify_previous = value.clone();
-            self.verify_position = position as u32;
+            self.lane.verify_previous = Arc::new(value.clone());
+            self.lane.verify_position = position as u32;
             if admitted.begin {
-                self.verify_sampling = worker_field(body, "sampling")?.clone();
-                self.verify_seed = worker_integer(body, "seed")?;
+                self.lane.verify_sampling = worker_field(body, "sampling")?.clone();
+                self.lane.verify_seed = worker_integer(body, "seed")?;
             }
         }
         let generated = worker_field(value, "generated_ids")?.array()?;
@@ -3612,6 +3708,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reply_framing_keeps_the_exact_limit_and_consumes_one_line_at_a_time() {
+        use std::io::Write;
+
+        let pipe = |data: &[u8]| {
+            let (output, writer) = sysfd::pipe_pair().unwrap();
+            std::fs::File::from(writer).write_all(data).unwrap();
+            Io {
+                output: Some(output),
+                line_limit: 4,
+                ..Default::default()
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut io = pipe(b"null\n!\ntrue\n");
+        io.read_stream(true, false).unwrap();
+        assert_eq!(io.next(deadline).unwrap(), Json::Null);
+        assert!(matches!(
+            io.next(deadline),
+            Err(WorkerError::MalformedReply(_))
+        ));
+        assert_eq!(io.next(deadline).unwrap(), Json::Bool(true));
+        assert!(io.pending.is_empty());
+        for oversized in [b"false".as_slice(), b"false\n"] {
+            assert!(pipe(oversized).read_stream(true, false).is_err());
+        }
+    }
+
+    #[test]
     fn only_a_pending_submission_polls_for_write_space() {
         let (input, _peer) = sysfd::socket_pair().unwrap();
         let io = Io {
@@ -3640,32 +3764,25 @@ mod tests {
                 ..Default::default()
             },
             pacing: None,
-            ready_value: Json::Object(Vec::new()),
-            last_response: Json::Null,
-            needs_reset: false,
+            ready_value: Arc::new(Json::Object(Vec::new())),
+            lane: LaneState::default(),
+            live_lanes: None,
             resync_after_pressure: false,
             broker_epoch: 0,
             broker_command: 0,
             broker_lease: 0,
             broker_position: 0,
-            #[cfg(feature = "verify8")]
-            verify_previous: Json::Null,
-            #[cfg(feature = "verify8")]
-            verify_sampling: Json::Null,
-            #[cfg(feature = "verify8")]
-            verify_seed: 0,
-            #[cfg(feature = "verify8")]
-            verify_position: 0,
         };
         let job = parse_json(br#"{"tokens":[42],"generate":0,"reset":true,"seed":7,"sampling":{"temperature":1,"top_k":20,"top_p":0.9,"min_p":0},"lane_inherit_seed":true}"#).unwrap();
         let ssd_prompt_job = parse_json(br#"{"tokens":[42],"lane_prompt":[42,43],"generate":0,"reset":true,"seed":7,"sampling":{"temperature":0,"top_k":0,"top_p":1,"min_p":0}}"#).unwrap();
         for carry in [false, true] {
             worker.options.mtp_request_carry = carry;
             worker.options.parked_lanes_mib = 0;
-            worker.ready_value = Json::Object(Vec::new());
+            worker.ready_value = Arc::new(Json::Object(Vec::new()));
             assert!(worker.admit(&job).is_err());
             assert!(worker.admit(&ssd_prompt_job).is_err());
-            worker.ready_value = parse_json(br#"{"checkpoint_ssd_enabled":true}"#).unwrap();
+            worker.ready_value =
+                Arc::new(parse_json(br#"{"checkpoint_ssd_enabled":true}"#).unwrap());
             assert!(worker.admit(&job).is_err());
             let ssd_admitted = worker.admit(&ssd_prompt_job).unwrap();
             assert!(ssd_admitted.reset);
@@ -3673,7 +3790,7 @@ mod tests {
                 (ssd_admitted.input_count, ssd_admitted.output_count),
                 (1, 0)
             );
-            worker.ready_value = Json::Object(Vec::new());
+            worker.ready_value = Arc::new(Json::Object(Vec::new()));
             worker.options.parked_lanes_mib = 4096;
             let admitted = worker.admit(&job).unwrap();
             assert!(admitted.reset);
@@ -3777,22 +3894,14 @@ mod tests {
             },
             options,
             pacing: None,
-            ready_value: Json::Object(Vec::new()),
-            last_response: Json::Null,
-            needs_reset: false,
+            ready_value: Arc::new(Json::Object(Vec::new())),
+            lane: LaneState::default(),
+            live_lanes: None,
             resync_after_pressure: false,
             broker_epoch: 0,
             broker_command: 0,
             broker_lease: 0,
             broker_position: 0,
-            #[cfg(feature = "verify8")]
-            verify_previous: Json::Null,
-            #[cfg(feature = "verify8")]
-            verify_sampling: Json::Null,
-            #[cfg(feature = "verify8")]
-            verify_seed: 0,
-            #[cfg(feature = "verify8")]
-            verify_position: 0,
         };
         let to_strings = |words: Vec<Vec<u8>>| {
             words
@@ -3967,22 +4076,17 @@ mod tests {
                     ..Default::default()
                 },
                 pacing: None,
-                ready_value: ready.clone(),
-                last_response: ready.clone(),
-                needs_reset: false,
+                ready_value: Arc::new(ready.clone()),
+                lane: LaneState {
+                    last_response: Arc::new(ready.clone()),
+                    ..Default::default()
+                },
+                live_lanes: None,
                 resync_after_pressure: false,
                 broker_epoch: 0,
                 broker_command: 0,
                 broker_lease: 0,
                 broker_position: 0,
-                #[cfg(feature = "verify8")]
-                verify_previous: Json::Null,
-                #[cfg(feature = "verify8")]
-                verify_sampling: Json::Null,
-                #[cfg(feature = "verify8")]
-                verify_seed: 0,
-                #[cfg(feature = "verify8")]
-                verify_position: 0,
             };
             (worker, peer_in, _peer_out, _peer_err, _peer_status)
         };
@@ -4129,22 +4233,14 @@ mod tests {
                 ..Default::default()
             },
             pacing: None,
-            ready_value: Json::Object(Vec::new()),
-            last_response: Json::Null,
-            needs_reset: false,
+            ready_value: Arc::new(Json::Object(Vec::new())),
+            lane: LaneState::default(),
+            live_lanes: None,
             resync_after_pressure: false,
             broker_epoch: 0,
             broker_command: 0,
             broker_lease: 0,
             broker_position: 0,
-            #[cfg(feature = "verify8")]
-            verify_previous: Json::Null,
-            #[cfg(feature = "verify8")]
-            verify_sampling: Json::Null,
-            #[cfg(feature = "verify8")]
-            verify_seed: 0,
-            #[cfg(feature = "verify8")]
-            verify_position: 0,
         };
         assert!(
             !worker

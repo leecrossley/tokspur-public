@@ -55,7 +55,8 @@ void prepare_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, Recurre
     g.prepare_gdn_chunk(); for (const auto layout : {p.qkv, p.gate, p.output}) g.prepare_dense_mm_q8(layout);
     prepare_moe_mm_many(g, w.ffn, shape.moe, p.ffn);
 }
-uint64_t gdn_prefill_layer_dispatches(const MetalGraph& g, const RecurrentWeights& w, RecurrentShape shape, uint32_t n, GdnChunkMode mode) {
+uint64_t gdn_prefill_layer_dispatches(const MetalGraph& g, const RecurrentWeights& w, RecurrentShape shape, uint32_t n,
+                                      GdnChunkMode mode, uint32_t checkpoint_rows) {
     const uint32_t max_n =
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
         (prefill_nax_2k(g) && g.prefill_nax_4k()) ? 4096u : 2048u;
@@ -74,6 +75,13 @@ uint64_t gdn_prefill_layer_dispatches(const MetalGraph& g, const RecurrentWeight
     const auto qkv_layout = g.prefill_weight_layout(w.attention.qkv.view);
     const auto gate_layout = g.prefill_weight_layout(w.attention.gate.view);
     uint64_t core = 0;
+    if (checkpoint_rows) {
+        need(mode == GdnChunkMode::fused && shape.gdn.value_width == 128 && n <= slice_cap && checkpoint_rows < n,
+             "invalid GDN prefill checkpoint geometry");
+        // The matrix store is part of the scan. Only the convolution
+        // history needs a copy, from two sources for cuts at 1 or 2.
+        core = checkpoint_rows < 3 ? 2 : 1;
+    }
     for (uint32_t offset = 0; offset < n; offset += slice_cap) {
         const uint32_t chunk = std::min(slice_cap, n - offset);
         const uint64_t qkv_gate_saved = (w.attention.qkv.encoding == 8 && w.attention.gate.encoding == 8 &&
@@ -102,7 +110,7 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
     GpuRowsF32 input, GpuRowsF32 output, RecurrentShape shape, GdnPolicy policy,
     RouterMode router, bool normalize, GdnChunkMode mode, GdnPrefillLayouts p, bool legacy_order,
     const GdnState* work_state, GpuRowsF32 mixed_tap, std::span<const GdnSequence> sequences,
-    bool attn_prenormed, const NextLayerHcPrenorm* next_prenorm) {
+    bool attn_prenormed, const NextLayerHcPrenorm* next_prenorm, const GdnSequence* checkpoint) {
     try {
         validate_recurrent_shape(shape); check_layouts(g, w, p); const auto n = input.rows, c = shape.residual.channels, width = shape.residual.branches * c;
         const uint32_t slice_cap =
@@ -122,11 +130,25 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
             "multi-slice GDN prefill requires temporary state workspace");
         std::array<GpuView, 28> reads{input.view, accepted.matrix, accepted.convolution}; const auto wv = weights(w);
         std::copy(wv.begin(), wv.end(), reads.begin() + 3);
-        std::array<GpuView, 46> writes{}; size_t used = 0;
+        std::array<GpuView, 48> writes{}; size_t used = 0;
         const auto append = [&](auto views) { for (auto v : views) if (v.owner) writes[used++] = v; };
         append(s.views()); append(core.views()); append(moe.views()); append(std::array{candidate.matrix, candidate.convolution, output.view});
         if (num_slices > 1) append(std::array{work_state->matrix, work_state->convolution});
         if (mixed_tap.view.owner) writes[used++] = mixed_tap.view;
+        if (checkpoint) {
+            need(num_slices == 1 && n <= slice_cap && mode == GdnChunkMode::fused && !legacy_order && sequences.empty() &&
+                 shape.gdn.value_width == 128 && checkpoint->rows && checkpoint->rows < n,
+                 "GDN checkpoint requires an interior cut in one fused prefill tile");
+            const auto& destination = checkpoint->candidate;
+            need(destination.matrix.owner && destination.matrix.bytes == accepted.matrix.bytes &&
+                 destination.convolution.owner && destination.convolution.bytes == accepted.convolution.bytes,
+                 "invalid GDN checkpoint state");
+            const std::array saved{destination.matrix, destination.convolution};
+            append(saved);
+            if (work_state) g.validate_disjoint(std::array{work_state->matrix, work_state->convolution}, saved);
+            if (next_prenorm) g.validate_disjoint(std::array{next_prenorm->gains, next_prenorm->inject_weights,
+                next_prenorm->normalized, next_prenorm->inject_out}, saved);
+        }
         g.validate_disjoint(reads, std::span(writes).first(used));
         const auto intermediate = rows(s.intermediate_streams, n, width), attention = rows(s.attention_output, n, c), ffn = rows(s.ffn_output, n, c);
         if (attn_prenormed) encode_prefill_residual_prenormed(g, w.attention_read, s.residual, shape.residual, n);
@@ -141,7 +163,8 @@ void encode_gdn_prefill_layer(MetalGraph& g, const RecurrentWeights& w, const Pr
             const GdnState& out_state = (rem % 2 == 1) ? *work_state : candidate;
             const auto in_slice = rows(g.slice(res_in.view, uint64_t(offset) * c * 4, uint64_t(chunk) * c * 4), chunk, c);
             const auto out_slice = rows(g.slice(s.attention_output, uint64_t(offset) * c * 4, uint64_t(chunk) * c * 4), chunk, c);
-            encode_gdn_prefill_chunk(g, w.attention, core, in_state, out_state, in_slice, out_slice, shape.gdn, policy, mode, project, legacy_order, true, sequences);
+            encode_gdn_prefill_chunk(g, w.attention, core, in_state, out_state, in_slice, out_slice, shape.gdn, policy,
+                                     mode, project, legacy_order, true, sequences, checkpoint);
         }
         encode_prefill_residual_write_and_read(g, w.ffn_read, s.residual, input, attention, intermediate, shape.residual, policy.rms_epsilon);
         if (can_fuse_moe_mixture_hc_write(g, shape.moe, shape.residual.branches, shape.residual.channels, n) && moe.capacity >= n) {

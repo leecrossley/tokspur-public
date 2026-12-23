@@ -1,3 +1,8 @@
+// The model-free diagnostic suite also runs in the ordinary CPU build.
+#ifndef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+#define TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC 1
+#endif
+#include "tokspur/carrier_cost_replay.hpp"
 #include "tokspur/carrier_diagnostic.hpp"
 #include "tokspur/json.hpp"
 #include "tokspur/mtp_anchor_state.hpp"
@@ -12,6 +17,70 @@ template<class F> void refuses(F action) {
 }
 int main() {
     using namespace tokspur;
+    static_assert(dflash2_observation_ms(4.5, false) == 4.5);
+    static_assert(dflash2_observation_ms(4.5, true) == 0.0);
+    {
+        CarrierCostReplay replay;
+        if (replay.enabled() || !replay.complete() || replay.observation(3, 9, 4.5) != 4.5) return 1;
+        replay.configure(parse_json(R"({"schema":1,"observations_ms":[1.25,2.5]})"));
+        if (replay.complete() || replay.observation(0, 0, 8) != 1.25 || replay.observation(0, 0, 9) != 2.5 ||
+            !replay.complete()) return 1;
+        refuses([&] { replay.observation(0, 0, 4); });
+        refuses([&] { replay.configure(parse_json(R"({"schema":1,"observations_ms":[3]})")); });
+    }
+    {
+        CarrierCostReplay replay;
+        replay.configure(parse_json(R"({"schema":2,"controller":"dflash2","requests":[
+            {"id":41,"observations":[[200,4],[202,5],[204,6],[208,7],[213,8]]},
+            {"id":42,"observations":[[200,1.25]]},{"id":43,"observations":[]}]})"));
+        refuses([&] { replay.observation(41, 200, 9); });
+        refuses([&] { replay.begin_packet(41, false, false); });
+        refuses([&] { replay.begin_packet(41, true, true); });
+        refuses([&] { replay.begin_packet(0, true, false); });
+        refuses([&] { replay.begin_packet(44, true, false); });
+        replay.begin_packet(41, true, false);
+        refuses([&] { replay.begin_packet(42, true, false); });
+        refuses([&] { replay.observation(42, 200, 9); });
+        refuses([&] { replay.observation(41, 202, 9); });
+        if (replay.observation(41, 200, 90) != 4) return 1;
+        refuses([&] { replay.end_packet(41, true); });
+        replay.end_packet(41, false);
+        replay.begin_packet(42, true, false);
+        if (replay.observation(42, 200, 90) != 1.25) return 1;
+        refuses([&] { replay.observation(42, 202, 90); });
+        refuses([&] { replay.end_packet(41, false); });
+        replay.end_packet(42, true);
+        refuses([&] { replay.begin_packet(42, false, false); });
+        refuses([&] { replay.begin_packet(41, true, false); });
+        replay.begin_packet(41, false, false);
+        if (replay.observation(41, 202, 90) != 5 || replay.observation(41, 204, 90) != 6 ||
+            replay.observation(41, 208, 90) != 7 || replay.observation(41, 213, 90) != 8) return 1;
+        replay.end_packet(41, true);
+        if (replay.complete()) return 1;
+        // A generation containing only an ordinary tail updates no row costs.
+        replay.begin_packet(43, true, false);
+        replay.end_packet(43, true);
+        if (!replay.complete()) return 1;
+    }
+    {
+        CarrierCostReplay replay;
+        replay.configure(parse_json(R"({"schema":2,"controller":"measured","requests":[{"id":9,"observations":[[1,0.125],[2,32]]}]})"));
+        replay.begin_packet(9, true, true);
+        if (replay.observation(9, 1, 90) != 0.125) return 1;
+        replay.end_packet(9, false);
+        replay.begin_packet(9, false, true);
+        if (replay.observation(9, 2, 90) != 32 || replay.complete()) return 1;
+        replay.end_packet(9, true);
+        if (!replay.complete()) return 1;
+    }
+    for (auto bad : {
+        R"({"schema":1,"observations_ms":[1,2,3,4,5]})",
+        R"({"schema":2,"controller":"measured","requests":[]})",
+        R"({"schema":2,"controller":"measured","requests":[{"id":4,"observations":[[1,2],[3,4]]}]})",
+        R"({"schema":2,"controller":"dflash2","requests":[{"id":4,"observations":[[8,2],[8,3]]}]})",
+        R"({"schema":2,"controller":"dflash2","requests":[{"id":4,"observations":[[8,0]]}]})",
+        R"({"schema":2,"controller":"dflash2","requests":[{"id":4,"observations":[]},{"id":4,"observations":[]}]})",
+    }) refuses([&] { CarrierCostReplay replay; replay.configure(parse_json(bad)); });
     for (uint32_t before = 0; before < 4; ++before) {
         if (carrier_single_action_yield(before, before) || !carrier_single_action_yield(before, before + 1)) return 1;
         refuses([&] { carrier_single_action_yield(before, before + 2); });

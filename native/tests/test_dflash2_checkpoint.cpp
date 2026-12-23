@@ -1,4 +1,5 @@
 #include "tokspur/dflash2_checkpoint.hpp"
+#include "tokspur/dflash2_drafter.hpp"
 #include "tokspur/derived_pack.hpp"
 #include "tokspur/shared_prefix_eviction.hpp"
 
@@ -113,6 +114,71 @@ void resident_prefill_checkpoint() {
     check(dflash2_rows_until_capture(2000, 8401, 0, 8401, 9900) == 0, "exact fork incomplete");
     check(dflash2_rows_until_capture(2000, 8700, 0, 8401, 9900) == 1200, "stale fork retained");
     check(dflash2_rows_until_capture(50, 8700, 0, 8401, 9900) == 50, "packet end lost");
+    // Retaining only the packet's last window used to discard 482 live rows.
+    constexpr uint32_t boundary = 59392, end = boundary + 482;
+    for (const uint32_t chunk : {512u, 2048u, 4096u}) {
+        std::array<uint32_t, window> ring{};
+        for (uint32_t base = boundary - window; base < end;) {
+            const auto frontier = std::min(base + chunk, base < boundary ? boundary : end);
+            const auto left = dflash2_rows_until_capture(end - frontier, frontier, 0, 0, 0, boundary);
+            const auto plan = dflash2_context_commit_plan(frontier - base, left, window);
+            for (uint32_t row = base + plan.keep_from; row < frontier; ++row) ring[row % window] = row;
+            if (frontier == boundary || frontier == end) {
+                for (uint32_t row = frontier - window; row < frontier; ++row)
+                    check(ring[row % window] == row, "first prompt lost a live DFlash2 row");
+            }
+            base = frontier;
+        }
+    }
+}
+
+void interior_prefill_point() {
+    constexpr uint32_t window = 2048;
+    bool crossed_packet = false, repaired_full_skip = false;
+    for (uint32_t header : {5u, 7u}) {
+        for (uint32_t cut : {1u, 15u, 16u, 17u, 2041u, 2047u, 2048u, 2049u, 4095u, 8190u, 10383u, 20802u}) {
+            const uint32_t end = cut + header, first = cut - std::min(cut, window);
+            for (uint32_t base : {0u, first, (cut / 2048u) * 2048u, cut}) {
+                for (uint32_t capacity : {16u, 512u, 2048u, 4096u}) {
+                    std::array<uint32_t, window> tags{};
+                    tags.fill(UINT32_MAX);
+                    for (uint32_t i = first; i < base; ++i) tags[i % window] = i;
+                    uint32_t extra = 0;
+                    for (uint32_t at = base; at < end;) {
+                        const uint32_t packet_end = std::min(end, (at / 8192u + 1) * 8192u);
+                        const uint32_t rows = std::min(capacity, packet_end - at);
+                        const auto plan = dflash2_context_commit_plan(rows, packet_end - at - rows, window);
+                        const auto store = [&](uint32_t start, uint32_t count) {
+                            const auto span = dflash2_prefill_span(cut, window, start, count);
+                            check(span.offset <= count && span.count <= count - span.offset,
+                                  "DFlash2 point escaped natural projection");
+                            for (uint32_t i = 0; i < span.count; ++i) {
+                                const uint32_t p = start + span.offset + i;
+                                check(first <= p && p < cut && tags[p % window] == UINT32_MAX,
+                                      "DFlash2 point included a duplicate or non-inherited row");
+                                tags[p % window] = p;
+                            }
+                            return span.count;
+                        };
+                        const auto gap = store(at, plan.keep_from);
+                        extra += gap;
+                        repaired_full_skip |= gap && plan.keep_from == rows;
+                        for (uint32_t offset = plan.keep_from; offset < rows;) {
+                            const auto count = std::min(512u, rows - offset);
+                            store(at + offset, count);
+                            offset += count;
+                        }
+                        crossed_packet |= cut < packet_end && packet_end < end;
+                        at += rows;
+                    }
+                    check(extra <= header, "DFlash2 point recomputed projected rows");
+                    for (uint32_t p = first; p < cut; ++p)
+                        check(tags[p % window] == p, "DFlash2 point lost an inherited row");
+                }
+            }
+        }
+    }
+    check(crossed_packet && repaired_full_skip, "DFlash2 point did not exercise wrap and skipped packets");
 }
 
 void checkpoint_identity() {
@@ -303,6 +369,7 @@ int main() {
             intermediate_prefill_checkpoint(total, chunk, true);
         }
         resident_prefill_checkpoint();
+        interior_prefill_point();
         intermediate_prefill_checkpoint(32768, 2048, false, 8192);
         intermediate_prefill_checkpoint(32768, 2048, true, 8192);
         // F18 retain_window preserves ring history (returns 0 remaining_after) up to 131072, while retaining=false passes through remaining_after past max_prefix_tokens.

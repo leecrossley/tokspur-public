@@ -26,7 +26,7 @@ if (mtp && (mtp_depth == 2 || mtp_depth == 3)) {
         anchor_metrics, mtp_depth, mtp_lookup_mode != MtpLookupMode::off);
     MeasuredRoundObserver measured_observer(
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
-        carrier_mode == CarrierDiagnosticMode::off ? measured_controller.get() : nullptr,
+        carrier_mode == CarrierDiagnosticMode::off ? measured_controller.get() : nullptr, carrier_cost_replay,
 #else
         measured_controller.get(),
 #endif

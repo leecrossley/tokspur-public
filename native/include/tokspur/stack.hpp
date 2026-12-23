@@ -241,6 +241,69 @@ public:
     void prepare_chunked_prefill(GdnChunkMode mode, uint64_t budget_bytes, bool legacy_order = false);
     [[nodiscard]] bool chunked_prefill_enabled() const;
     [[nodiscard]] uint64_t chunked_prefill_bytes() const;
+    // One target-only, same-lineage checkpoint taken inside a fused packet.
+    // The caller owns the draft ring and must restore it independently.
+    // restore_prefill_point consumes the point. Appends preserve it, but replacement,
+    // rollback, explicit discard and reset invalidate the retained lineage.
+    [[nodiscard]] uint64_t prefill_point_bytes() const;
+    void prepare_prefill_point(uint64_t byte_budget);
+    StackResult step_known_capture(std::span<const uint32_t> tokens, std::span<const float> rows,
+        std::span<const float> memory, bool emit_logits, std::optional<CommandTiming>* timing,
+        uint32_t checkpoint_rows);
+    void capture_current_prefill_point();
+    void discard_prefill_point();
+    [[nodiscard]] uint32_t prefill_point_position() const;
+    uint32_t restore_prefill_point();
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+    // Total slots include the existing stack at slot zero. Charge the additional
+    // banks and prefill points, a decode point for every slot, one independent
+    // document page and host metadata.
+    [[nodiscard]] uint64_t live_lane_bytes(uint32_t count) const;
+    [[nodiscard]] uint64_t prepare_live_lanes(uint32_t count, uint64_t byte_budget);
+    // Switch only on a drained graph after consuming the active output taps.
+    // A change of slot invalidates all borrowed taps and verification rows.
+    // A suspended generation may still need its target bank on the next round.
+    // Returns bytes copied between GPU banks. Independent switches copy zero.
+    uint64_t select_live_lane(uint32_t slot, bool suspend_generation = false);
+    // Save the active parent's committed physical frontier without consuming
+    // its retained prompt or output taps. The caller checks publication and
+    // draft alignment. Reset or consuming/discarding the prompt retires both.
+    void capture_live_latest_point();
+    [[nodiscard]] uint32_t live_latest_point_position() const;
+    // The selected, empty lane borrows an inactive parent's exact prompt or
+    // saved decode point until reset. All live siblings must use the same cut.
+    // The parent may append but cannot replace either checkpoint while pinned.
+    // Returns the GPU transfer charge, including state and private tail only.
+    [[nodiscard]] uint64_t inherit_live_prompt(uint32_t parent_slot, uint32_t cut, bool latest = false);
+    // One full-width child packet, split only between layers. Supply rows
+    // and memory once and repeat the same IDs, groups and relative marker.
+    // A pause reserves prefill scratch. Other lanes may decode until the
+    // last group publishes all rows or release_live_lane cancels this child.
+    [[nodiscard]] std::optional<StackResult> step_live_suffix(std::span<const uint32_t> tokens,
+        std::span<const float> rows, std::span<const float> memory, uint32_t groups, uint32_t marker);
+    [[nodiscard]] uint32_t live_prompt_children(uint32_t slot) const;
+    // Drop the active branch after its final packet. Report private KV
+    // bytes transferred back to the parent before relinquishing the lease.
+    [[nodiscard]] uint64_t release_live_lane();
+    // A completed prompt can reuse its slot's prefill storage instead of
+    // retaining an interior cut. Appends leave the prompt KV intact. Repeat
+    // restore invalidates output taps and keeps the point until reset/discard.
+    // The caller owns the matching token IDs, draft ring and final logits.
+    void capture_live_repeat_point();
+    [[nodiscard]] uint32_t live_repeat_point_position() const;
+    uint32_t restore_live_repeat_point();
+    // One immutable worker-wide snapshot, including KV and complete QSA pools.
+    // Any unpinned slot can restore it. Only explicit discard allows replacement.
+    static constexpr uint32_t live_page_capacity(uint32_t capacity) {
+        return capacity < 8192 ? capacity : 8192;
+    }
+    struct LivePageLayout { uint64_t kv_bytes, index_bytes, layer_bytes; };
+    [[nodiscard]] static LivePageLayout live_page_layout(QsaShape shape, uint32_t rows);
+    void capture_live_page();
+    [[nodiscard]] uint32_t live_page_position() const;
+    uint32_t restore_live_page();
+    void discard_live_page();
+#endif
     struct AgentResult {
         std::vector<std::vector<uint32_t>> tokens;
         uint64_t prefill_rows = 0, decode_rows = 0, submissions = 0, dispatches = 0;
@@ -300,6 +363,11 @@ public:
         uint32_t committed_prefix, std::span<const float> committed_logits, uint32_t remaining_outputs,
         std::span<const uint32_t> stop_tokens = {}, StackVerificationCancellation cancellation = {});
 #ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
+    // Two physical rows at the same prefix. Only the first token can advance
+    // history, populate a tap or publish state. The finite padding row uses
+    // independent streams and the same per-row arithmetic as step().
+    StackResult step_masked_pair(uint32_t token, std::span<const float> row, std::span<const float> memory,
+                                 std::span<const float> pad_row, std::span<const float> pad_memory);
     // Explicit depth-one sampled transaction using the existing V8 tapes and
     // optional QSA row kernels. Unlike legacy verifier preparation, this admits
     // an already-prepared known-QSA prefill workspace; allocations stay separate.
@@ -433,8 +501,11 @@ public:
 #endif
 
 private:
+    std::optional<StackResult> step_known_range(std::span<const uint32_t> tokens, std::span<const float> rows,
+        std::span<const float> memory, bool emit_logits, std::optional<CommandTiming>* timing, uint32_t groups);
+    struct MaskedLane;
     StackResult step_with_logits(uint32_t token, std::span<const float> token_row,
-                                 std::span<const float> memory_rows, bool emit_logits);
+                                 std::span<const float> memory_rows, bool emit_logits, const MaskedLane* pad = nullptr);
 #ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
     void prepare_transient_verification8_impl(uint64_t byte_budget
 #ifdef TOKSPUR_PRIVATE_VERIFY_QSA_ROWS
@@ -446,6 +517,7 @@ private:
         uint32_t committed_prefix, StackSampledVerificationSelector selector,
         StackVerificationCancellation cancellation, uint32_t maximum_rows);
 #endif
+    uint64_t reset_state();
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

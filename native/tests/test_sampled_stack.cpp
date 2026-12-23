@@ -287,6 +287,10 @@ void sampled_stack(const char* library, bool reuse, [[maybe_unused]] bool concur
             // Inputs remain finite. The evaluated output projection must reject its NaN/Inf before the selector or state publication.
             reject([&] { static_cast<void>(target.verify_sampled2(in.tokens, in.rows, in.memory, 3, {Select::choose, &selection})); });
             require(selection.calls == 0 && target.position() == 3 && target.accepted_snapshot() == base.state && same_bytes(target.last_final_hc_residual(), base.hc), "nonfinite evaluated output published state, HC or selector input");
+            // Even a direct read of the rejected verification scratch must
+            // refuse the poisoned row, for both copy and host-view modes.
+            std::vector<float> poisoned(shape.vocabulary);
+            reject([&] { target.read_verified_committed_logits(1, poisoned); });
             ++nonfinite_output_refusals;
             graph.write(f.weights.output.view, saved_output);
             const auto retry = target.verify_sampled2(in.tokens, in.rows, in.memory, 3, {Select::choose, &selection});
@@ -699,6 +703,13 @@ void sampled_stack(const char* library, bool reuse, [[maybe_unused]] bool concur
             ++batches;
             require(topk_sel.calls == 1 && out.committed == 2 && out.evaluated.read_logit_row == nullptr,
                 "TopK read_logit_row callback not invoked or not cleared on exit");
+            std::vector<float> materialized(shape.vocabulary);
+            topk_target.read_verified_committed_logits(out.committed, materialized);
+            require(same_bytes(materialized, frames[out.committed - 1].logits),
+                    "retained full logit row differs from ordinary target");
+            reject([&] { topk_target.read_verified_committed_logits(0, materialized); });
+            materialized.pop_back();
+            reject([&] { topk_target.read_verified_committed_logits(out.committed, materialized); });
             const auto now = graph.memory();
             require(now.live_bytes == topk_resident.live_bytes && now.allocations == topk_resident.allocations,
                 "TopK read_logit_row test changed prepared GPU ledger");

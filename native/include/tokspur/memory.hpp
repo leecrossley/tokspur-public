@@ -95,10 +95,11 @@ private:
 };
 // Stateless chunk-wide sorted deduplicated row dequantization with coalesced
 // read-ahead page hints or F_NOCACHE pread; safe on worker threads without mutating an LRU cache.
+// short_child enables extra parallel reads for a live child's first disk-backed PLE gather.
 void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t encoding_type, uint32_t row_width,
                                   uint64_t stored_rows, uint64_t logical_rows, std::span<const uint64_t> ids,
                                   std::span<float> destination, PleGatherScratch& scratch, uint32_t max_threads = 1,
-                                  PreadSource pread_source = {});
+                                  PreadSource pread_source = {}, bool short_child = false);
 void dequantize_row_at(std::span<const std::byte> source, uint32_t encoding_type, uint32_t row_width,
                        uint64_t stored_rows, uint64_t logical_rows, uint64_t row,
                        std::span<float> destination, PreadSource pread_source = {});
@@ -117,6 +118,7 @@ public:
     void record_failure();
     void seed_from_dedup(const PleGatherScratch& scratch, std::span<const float> embeddings);
     void gather(std::span<const uint64_t> rows, std::span<float> destination);
+    [[nodiscard]] bool gather_warm_suffix(std::span<const uint64_t> ids, std::span<float> out);
     void gather_chunk_dedup(std::span<const uint64_t> rows, std::span<float> destination, PleGatherScratch& scratch);
     // Release optional slabs and continue decoding from the immutable source without retaining rows.
     uint64_t reclaim();

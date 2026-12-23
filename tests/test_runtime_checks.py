@@ -392,6 +392,102 @@ def test_dflash_timing_replay_proves_ordinary_tails_and_refuses_truncated_drafts
         checks.timing_tape(trace("truncated.jsonl", 3))
 
 
+def test_dflash_per_request_timing_tape_checks_switches_and_missing_clocks(tmp_path):
+    def packet(generation, remaining):
+        return {
+            "mtp_generation": {
+                "id": generation,
+                "begin": remaining == 12,
+                "remaining": remaining,
+                "committed": 12 - remaining,
+                "emitted": 12 - remaining,
+                "pending": 0,
+                "remaining_compute": remaining,
+                "total_budget": 12,
+                "stage_a_controller": {},
+            }
+        }
+
+    def step(base, ms):
+        return {"event": "mtp_round", "base": base, "count": 2, "round_wall_ms": ms}
+
+    def capture(name, packets):
+        path = tmp_path / name
+        path.write_text(
+            "".join(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "direction": "host" if "mtp_generation" in item else "worker",
+                        "bytes": base64.b64encode(
+                            (json.dumps(item) + "\n").encode()
+                        ).decode(),
+                    }
+                )
+                + "\n"
+                for item in [{"event": "ready", "native_mtp_depth": 7}, *packets]
+            )
+        )
+        return path
+
+    records = [
+        packet(41, 12),
+        step(100, 5),
+        packet(42, 12),
+        step(100, 1 / 3),
+        dict(step(102, 55), head_calls=0),
+        packet(41, 10),
+        step(102, 6),
+        step(104, 7),
+        step(106, 8),
+        step(108, 9),
+        {"event": "token", "committed_prefix": 111, "round_wall_ms": 0.5},
+        {"event": "token", "committed_prefix": 112},
+    ]
+    path = capture("two-requests", records)
+    tape = checks.timing_tape(path)
+    assert tape == {
+        "schema": 2,
+        "reference_exchange_sha256": checks.digest(path),
+        "controller": "dflash2",
+        "requests": [
+            {
+                "id": 41,
+                "observations": [
+                    [100, 5],
+                    [102, 6],
+                    [104, 7],
+                    [106, 8],
+                    [108, 9],
+                    [110, 0.5],
+                ],
+            },
+            {"id": 42, "observations": [[100, 1 / 3]]},
+        ],
+    }
+    for name, packets, error in (
+        ("wrong", [packet(41, 10)], "unbound"),
+        ("duplicate", [packet(41, 12), packet(41, 12)], "duplicate"),
+        ("out-of-order", records[:5] + [step(100, 10)], "frontier"),
+        ("missing", [packet(41, 12), step(100, None)], "incomplete"),
+        ("negative", [packet(41, 12), step(100, -3)], "incomplete"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            checks.timing_tape(capture(name, packets))
+    output = tmp_path / "times.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/runtime_checks.py"),
+            "timing-tape",
+            str(path),
+            str(output),
+        ],
+        check=True,
+    )
+    assert json.loads(output.read_bytes()) == tape
+
+
 def test_measured_tape_keeps_middle_actions_from_normal_output_packets(tmp_path):
     def trace(name, first=1, times=None):
         times = times if times is not None else [1 / 3, 71.12345678901234]
@@ -458,7 +554,13 @@ def test_measured_tape_keeps_middle_actions_from_normal_output_packets(tmp_path)
         )
         return path
 
-    tape = checks.timing_tape(trace("complete"))
+    path = trace("complete")
+    tape = checks.timing_tape(path)
+    indexed = checks.timing_tape(path, per_request=True)
+    assert indexed["controller"] == "measured"
+    assert indexed["requests"] == [
+        {"id": 44, "observations": [[1, 1 / 3], [2, 71.12345678901234]]}
+    ]
     assert [struct.pack("<d", value) for value in tape["observations_ms"]] == [
         struct.pack("<d", 1 / 3),
         struct.pack("<d", 71.12345678901234),

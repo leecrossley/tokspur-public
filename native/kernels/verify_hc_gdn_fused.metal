@@ -1582,6 +1582,30 @@ kernel void prefill_exact_shared_logit_f32_batch(
         return;
     }
 
+    // Each 160-column split leaves five terms per lane in the original reduction order.
+    if (a.columns == 2560u && a.splits == 16u) {
+        const uint tok = group * 8u + uint(sg);
+        if (tok >= a.tokens) return;
+        device const float* x_row = reinterpret_cast<device const float*>(input_bytes + ulong(tok) * a.input_stride_bytes);
+        device float* y_row = reinterpret_cast<device float*>(output_bytes + ulong(tok) * a.output_stride_bytes);
+        float total = 0.0f;
+        #pragma unroll 4
+        for (uint sp = 0u; sp < 16u; ++sp) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 5u; ++i) {
+                const uint k = sp * 160u + i * 32u + uint(lane);
+                sum += weights[k] * x_row[k];
+            }
+            const float part = simd_sum(sum);
+            if (!lane) {
+                if (!isfinite(part)) verify_fused_detail::flag_nonfinite(error);
+                total += part;
+            }
+        }
+        if (!lane) verify_fused_detail::checked_write(y_row, 0u, total, error);
+        return;
+    }
     for (uint k = uint(tid); k < a.columns; k += 256u) {
         sw[k] = weights[k];
     }
@@ -1623,10 +1647,37 @@ kernel void prefill_exact_shared_logit_f32_batch(
 
 kernel void nax_grouped_tasks_indirect(device const uint* counts [[buffer(0)]], device uint* tasks [[buffer(1)]],
     constant uint4& s [[buffer(2)]], device uint* indirect [[buffer(3)]], constant uint2& grid_x [[buffer(4)]],
-    device atomic_uint* error [[buffer(7)]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup uint offsets[513];
-    threadgroup uint offsets64[513];
-    threadgroup uint offsets96[513];
+    device atomic_uint* error [[buffer(7)]], ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    // One 128-thread group. Each lane owns four consecutive experts in the
+    // original order. Scan the three tile counts and the route total together.
+    threadgroup uint4 totals[4];
+    if (!s.x || s.x > 512u || s.w != 32u) {
+        if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        if (tid < 48u) indirect[tid] = 0u;
+        return;
+    }
+    const uint first = (uint(sg) * 32u + lane) * 4u;
+    uint3 tiles[4];
+    uint4 local_sum = 0u;
+    for (uint j = 0; j < 4u; ++j) {
+        const uint n = first + j < s.x ? counts[first + j] : 0u;
+        if (n > s.z) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        const uint c = min(n, s.z);
+        tiles[j] = uint3((c + 31u) / 32u, (c + 63u) / 64u, (c + 95u) / 96u);
+        local_sum += uint4(tiles[j], n);
+    }
+    const uint4 prefix = uint4(simd_prefix_exclusive_sum(local_sum.x), simd_prefix_exclusive_sum(local_sum.y),
+                              simd_prefix_exclusive_sum(local_sum.z), simd_prefix_exclusive_sum(local_sum.w));
+    if (lane == 31u) totals[sg] = prefix + local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint3 offset = prefix.xyz;
+    uint4 sum = 0u;
+    for (uint i = 0; i < 4u; ++i) {
+        if (i < sg) offset += totals[i].xyz;
+        sum += totals[i];
+    }
+    const uint total = sum.x, total64 = sum.y, total96 = sum.z, routes = sum.w;
     const uint bound = s.z * s.y / s.w + s.x;
     const uint step64 = 2u * s.w;
     const uint step96 = 3u * s.w;
@@ -1635,21 +1686,6 @@ kernel void nax_grouped_tasks_indirect(device const uint* counts [[buffer(0)]], 
     device uint* tasks64 = indirect + 64u;
     device uint* tasks96 = indirect + 4096u;
     if (!tid) {
-        uint total = 0, total64 = 0, total96 = 0, routes = 0;
-        for (uint e = 0; e < s.x; ++e) {
-            offsets[e] = total;
-            offsets64[e] = total64;
-            offsets96[e] = total96;
-            if (counts[e] > s.z) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
-            const uint c = min(counts[e], s.z);
-            total += (c + s.w - 1u) / s.w;
-            total64 += (c + step64 - 1u) / step64;
-            total96 += (c + step96 - 1u) / step96;
-            routes += counts[e];
-        }
-        offsets[s.x] = total;
-        offsets64[s.x] = total64;
-        offsets96[s.x] = total96;
         const uint live_tiles = min(total, bound);
         const uint live_tiles64 = min(total64, bound64);
         const uint live_tiles96 = min(total96, bound96);
@@ -1675,29 +1711,26 @@ kernel void nax_grouped_tasks_indirect(device const uint* counts [[buffer(0)]], 
         indirect[40] = grid_x.x; indirect[41] = live_tiles64; indirect[42] = 1; indirect[43] = 0;
         indirect[44] = grid_x.x; indirect[45] = live_tiles96; indirect[46] = 1; indirect[47] = 0;
     }
-    for (uint i = tid; i < bound; i += 128) { tasks[2 + 2 * i] = UINT_MAX; tasks[3 + 2 * i] = UINT_MAX; }
-    for (uint i = tid; i < bound64; i += 128) { tasks64[2 + 2 * i] = UINT_MAX; tasks64[3 + 2 * i] = UINT_MAX; }
-    for (uint i = tid; i < bound96; i += 128) { tasks96[2 + 2 * i] = UINT_MAX; tasks96[3 + 2 * i] = UINT_MAX; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < s.x; e += 128) {
-        const uint c = min(counts[e], s.z);
-        const uint n = (c + s.w - 1u) / s.w;
-        for (uint i = 0; i < n; ++i) if (offsets[e] + i < bound) {
-            tasks[2 + 2 * (offsets[e] + i)] = e;
-            tasks[3 + 2 * (offsets[e] + i)] = i * s.w;
+    // Clear only the unused slots. The writers below own disjoint spans.
+    for (uint i = total + tid; i < bound; i += 128u) { tasks[2 + 2 * i] = UINT_MAX; tasks[3 + 2 * i] = UINT_MAX; }
+    for (uint i = total64 + tid; i < bound64; i += 128u) { tasks64[2 + 2 * i] = UINT_MAX; tasks64[3 + 2 * i] = UINT_MAX; }
+    for (uint i = total96 + tid; i < bound96; i += 128u) { tasks96[2 + 2 * i] = UINT_MAX; tasks96[3 + 2 * i] = UINT_MAX; }
+    for (uint j = 0; j < 4u; ++j) {
+        const uint e = first + j;
+        const uint3 n = tiles[j];
+        for (uint i = 0; i < n.x && offset.x + i < bound; ++i) {
+            tasks[2 + 2 * (offset.x + i)] = e;
+            tasks[3 + 2 * (offset.x + i)] = i * s.w;
         }
-        const uint n64 = (c + step64 - 1u) / step64;
-        for (uint j = 0; j < n64; ++j) if (offsets64[e] + j < bound64) {
-            const uint base_t32 = offsets[e] + 2u * j;
-            tasks64[2 + 2 * (offsets64[e] + j)] = (base_t32 << 16u) | (e & 0xffffu);
-            tasks64[3 + 2 * (offsets64[e] + j)] = j * step64;
+        for (uint i = 0; i < n.y && offset.y + i < bound64; ++i) {
+            tasks64[2 + 2 * (offset.y + i)] = ((offset.x + 2u * i) << 16u) | e;
+            tasks64[3 + 2 * (offset.y + i)] = i * step64;
         }
-        const uint n96 = (c + step96 - 1u) / step96;
-        for (uint j = 0; j < n96; ++j) if (offsets96[e] + j < bound96) {
-            const uint base_t32 = offsets[e] + 3u * j;
-            tasks96[2 + 2 * (offsets96[e] + j)] = (base_t32 << 16u) | (e & 0xffffu);
-            tasks96[3 + 2 * (offsets96[e] + j)] = j * step96;
+        for (uint i = 0; i < n.z && offset.z + i < bound96; ++i) {
+            tasks96[2 + 2 * (offset.z + i)] = ((offset.x + 3u * i) << 16u) | e;
+            tasks96[3 + 2 * (offset.z + i)] = i * step96;
         }
+        offset += n;
     }
 }
 

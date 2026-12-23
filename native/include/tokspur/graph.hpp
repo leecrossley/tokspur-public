@@ -122,6 +122,14 @@ enum class QsaPrefillOp : uint32_t;
 struct QsaBranches {
     uint32_t root = 0, count = 0;
     std::array<uint32_t, 8> end{}, shift{};
+
+    // Committed private rows in a contiguous bank. Only complete pools are
+    // present in index_keys. The running sum of a partial pool is lane state.
+    struct Tail { uint32_t first, rows, first_pool, pools; };
+    static Tail tail(uint32_t cut, uint32_t position, uint32_t compression) {
+        if (position < cut || !compression) throw FormatError("invalid QSA private tail");
+        return {cut, position - cut, cut / compression, position / compression - cut / compression};
+    }
 };
 struct GdnChunkDispatch;
 struct GdnSequence;
@@ -550,6 +558,12 @@ public:
     // In-encoder copy of packed KV words. No floating-point conversion.
     void copy_words(GpuView source, GpuView destination);
     void release(GpuView full_buffer);
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    // Idle only. Partition GPU write history by allocation before interleaving lanes.
+    void prepare_live_write_spans();
+    // Direct encoding only. Declare read usage without binding a kernel argument.
+    void use_suspended_live_bank(GpuView bank);
+#endif
     [[nodiscard]] GraphMemory memory() const;
     void configure_q8_tile64_cache(bool enabled, bool compact = false);
     void finish_compact_q8();

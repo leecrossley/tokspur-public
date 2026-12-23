@@ -427,6 +427,11 @@ struct MetalGraph::Impl {
         id<MTLBuffer> buffer;
         uint64_t span, charged;
     };
+    struct GpuWriteSpan {
+        size_t slot = 0;
+        uint64_t begin = 0;
+        uint64_t end = 0;
+    };
     struct Allocation {
         // Destruction order: release Metal buffer before its mapped source or external keepalive.
         std::shared_ptr<const ModelFiles> source;
@@ -441,6 +446,9 @@ struct MetalGraph::Impl {
         std::map<std::pair<uint64_t, uint64_t>, BindingAlias> capture_aliases;
         bool separate_q8 = false;
         bool tile_only = false;
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        std::vector<GpuWriteSpan> live_writes{};
+#endif
     };
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -769,13 +777,23 @@ struct MetalGraph::Impl {
         uint64_t end = 0;
         uint32_t experts = 0;
     };
-    struct GpuWriteSpan {
-        size_t slot = 0;
-        uint64_t begin = 0;
-        uint64_t end = 0;
-    };
     std::vector<RouteBoundSpan> verified_route_spans;
     std::vector<GpuWriteSpan> gpu_written_spans;
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    bool live_write_spans = false;
+#endif
+    auto& written_spans([[maybe_unused]] size_t slot) {
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (live_write_spans) return allocations.at(slot).live_writes;
+#endif
+        return gpu_written_spans;
+    }
+    const auto& written_spans([[maybe_unused]] size_t slot) const {
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (live_write_spans) return allocations.at(slot).live_writes;
+#endif
+        return gpu_written_spans;
+    }
     template <typename SpanVec>
     static void erase_span_overlap(SpanVec& vec, size_t slot, uint64_t begin, uint64_t end) {
         if (begin >= end) return;
@@ -802,26 +820,27 @@ struct MetalGraph::Impl {
     }
     void invalidate_route_spans(size_t slot, uint64_t begin, uint64_t end) {
         erase_span_overlap(verified_route_spans, slot, begin, end);
-        erase_span_overlap(gpu_written_spans, slot, begin, end);
+        erase_span_overlap(written_spans(slot), slot, begin, end);
     }
     void record_gpu_write_span(size_t slot, uint64_t begin, uint64_t end) {
         if (begin >= end) return;
         erase_span_overlap(verified_route_spans, slot, begin, end);
-        erase_span_overlap(gpu_written_spans, slot, begin, end);
-        for (auto& s : gpu_written_spans) {
+        auto& writes = written_spans(slot);
+        erase_span_overlap(writes, slot, begin, end);
+        for (auto& s : writes) {
             if (s.slot == slot && (s.end == begin || end == s.begin)) {
                 s.begin = std::min(s.begin, begin);
                 s.end = std::max(s.end, end);
                 return;
             }
         }
-        gpu_written_spans.push_back({slot, begin, end});
+        writes.push_back({slot, begin, end});
     }
     void record_verified_routes(GpuView indices, uint32_t experts) {
         if (recording || !indices.bytes) return;
         const uint64_t begin = indices.offset;
         const uint64_t end = checked_add(begin, indices.bytes);
-        erase_span_overlap(gpu_written_spans, indices.slot, begin, end);
+        erase_span_overlap(written_spans(indices.slot), indices.slot, begin, end);
         erase_span_overlap(verified_route_spans, indices.slot, begin, end);
         for (auto& s : verified_route_spans) {
             if (s.slot == indices.slot && s.experts == experts && (s.end == begin || end == s.begin)) {
@@ -864,7 +883,7 @@ struct MetalGraph::Impl {
 
         if (span_covered(begin, end)) return;
 
-        for (const auto& w : gpu_written_spans) {
+        for (const auto& w : written_spans(indices.slot)) {
             if (w.slot == indices.slot && w.begin < end && begin < w.end) {
                 throw FormatError("planar v3 requires routes from a verified router or host-validated buffer (nonfinite)");
             }
@@ -1446,6 +1465,31 @@ struct MetalGraph::Impl {
         if (overlaps_registered(planar_matrices, view)) throw FormatError("unregistered subview of planar v3 weight storage");
         return nullptr;
     }
+    void prepare_short_q8() {
+        const auto narrow = pipeline("nax_prefill_dense_q8_t64_short16", uint32_t(-1), 32);
+        const auto wide = pipeline("nax_prefill_dense_q8_t64_short32", uint32_t(-1), 128);
+        require(narrow.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength &&
+                wide.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength,
+                "short Q8 threadgroup memory exceeds device capability");
+    }
+
+    bool short_q8(const Q8Tile64Entry& w, const GroupedMmArgs& a, GpuView x, GpuView y, uint32_t layout) {
+        if (a.tokens < 64u || a.tokens > 256u || a.rows % 32u || a.columns % 64u ||
+            !(a.columns == 2560u || a.rows == 2560u || (a.columns == 10240u && a.rows == 320u))) return false;
+        const bool narrow = a.rows <= 1024u || (a.rows == 2560u && a.tokens < 128u);
+        const bool single = !narrow && a.tokens <= 128u;
+        const uint32_t width = narrow ? 16u : 32u;
+        const uint32_t rows = narrow ? 16u : (single ? 128u : 64u);
+        const uint32_t threads = narrow ? 32u : 128u;
+        const char* name = narrow ? "nax_prefill_dense_q8_t64_short16"
+            : single ? "nax_prefill_dense_q8_t64_m32_n32" : "nax_prefill_dense_q8_t64_short32";
+        select(name, uint32_t(-1), {a.columns, a.rows, a.tokens, layout}, threads);
+        bind(w.plane0, 0); bind(w.meta, 1); bind(x, 2); bind(y, 3, true); parameter(a, 4);
+        dispatch(true, MTLSizeMake(a.rows / width, (a.tokens + rows - 1u) / rows, 1),
+                 MTLSizeMake(threads, 1, 1));
+        return true;
+    }
+
     const Q8Tile64Entry* q8_tile64_entry(GpuView view, uint32_t columns, uint32_t rows) const {
         if (!q8_tile64_cache || !supports_metal4()) return nullptr;
         const auto found = q8_tile64_entries.find({view.slot, view.offset, view.bytes});
@@ -1765,6 +1809,7 @@ struct MetalGraph::Impl {
                 std::strcmp(name, "graph_hc_rows_rms_inject_bf16_nax") == 0 ||
                 std::strcmp(name, "graph_hc_rows_write_rms_inject_bf16_nax") == 0 ||
                 std::strcmp(name, "graph_mixture_hc_rows_write_rms_inject_bf16_nax") == 0))
+            || (minimum_threads == 32 && std::strcmp(name, "nax_prefill_dense_q8_t64_short16") == 0)
             || (minimum_threads == 64 && (std::strcmp(name, "nax_verify_moe_routed") == 0 ||
                 std::strcmp(name, "nax_m8_dense_q8") == 0 ||
                 std::strcmp(name, "nax_m8_dense_q8_t64_f32stage") == 0 ||
@@ -3211,6 +3256,34 @@ void MetalGraph::copy(std::span<const GraphCopy> copies) {
     }
 #endif
 }
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+void MetalGraph::prepare_live_write_spans() {
+    auto& p = *impl_; p.idle();
+    if (p.live_write_spans) return;
+    // Each lookup compares ranges within one allocation. Keep unrelated
+    // suspended KV banks off the output binding path. Router certificates
+    // stay global so abort and failed submission still invalidate all of them.
+    try {
+        for (const auto& span : p.gpu_written_spans)
+            p.allocations.at(span.slot).live_writes.push_back(span);
+    } catch (...) {
+        for (auto& allocation : p.allocations) allocation.live_writes.clear();
+        throw;
+    }
+    std::vector<Impl::GpuWriteSpan>{}.swap(p.gpu_written_spans);
+    p.live_write_spans = true;
+}
+void MetalGraph::use_suspended_live_bank(GpuView bank) {
+    auto& p = *impl_; p.active();
+    require(p.live_write_spans && !p.recording, "suspended banks require direct live execution");
+    const auto& a = p.allocation(bank);
+    require(a.buffer && !a.immutable && !bank.offset && bank.bytes == a.requested,
+            "suspended bank must be a complete mutable allocation");
+    // Encoder-boundary profiling creates an encoder at each dispatch.
+    // There is no batch encoder on which to declare a residency hint.
+    if (p.encoder) [p.encoder useResource:a.buffer usage:MTLResourceUsageRead];
+}
+#endif
 void MetalGraph::release(GpuView full_buffer) {
     impl_->idle();
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
@@ -3232,7 +3305,14 @@ void MetalGraph::release(GpuView full_buffer) {
     std::erase_if(impl_->planar_matrices, [&](const auto& entry) { return std::get<0>(entry.first) == full_buffer.slot; });
     impl_->planar_slots.erase(full_buffer.slot);
     std::erase_if(impl_->verified_route_spans, [&](const auto& s) { return s.slot == full_buffer.slot; });
-    std::erase_if(impl_->gpu_written_spans, [&](const auto& s) { return s.slot == full_buffer.slot; });
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    if (impl_->live_write_spans) {
+        std::vector<Impl::GpuWriteSpan>{}.swap(impl_->written_spans(full_buffer.slot));
+    } else
+#endif
+    {
+        std::erase_if(impl_->gpu_written_spans, [&](const auto& s) { return s.slot == full_buffer.slot; });
+    }
     if (impl_->draft_output_parent_.has_value() && std::get<0>(*impl_->draft_output_parent_).slot == full_buffer.slot) {
         impl_->draft_output_parent_.reset();
     }
@@ -8038,7 +8118,7 @@ void MetalGraph::moe_router_f32_window(GpuView matrix, GpuRowsF32 input, GpuRows
         }
         p.select(p.router_window_fast ? "nax_router_bf16_fast" : "nax_router_f32", uint32_t(-1), {input.columns, output.columns, input.rows, 0});
         p.bind(matrix, 0); p.bind(bf16, 1); p.bind(output.view, 2, true); p.parameter(plan.args, 3);
-        p.groups(MTLSizeMake(16, (input.rows + 63) / 64, 1));
+        p.groups(MTLSizeMake(p.router_window_fast ? 16u : 32u, (input.rows + 63) / 64, 1));
     } else if (v_nax && input.rows <= 8u) {
         p.select("graph_moe_router_f32_m8", uint32_t(-1), {input.columns, output.columns, input.rows, 0});
         p.bind(matrix, 0); p.bind(input.view, 1); p.bind(output.view, 2, true); p.parameter(plan.args, 3);
@@ -8450,7 +8530,7 @@ void MetalGraph::prefill_router_f32_batch(GpuView matrix, GpuRowsF32 input, GpuR
         const NaxRouterArgs nax_args{input.columns, output.columns, input.rows, 0, input.stride_bytes, output.stride_bytes};
         p.select("nax_router_f32", uint32_t(-1), {input.columns, output.columns, input.rows, 0});
         p.bind(matrix, 0); p.bind(bf16, 1); p.bind(output.view, 2, true); p.parameter(nax_args, 3);
-        p.groups(MTLSizeMake(16, (input.rows + 63u) / 64u, 1));
+        p.groups(MTLSizeMake(32u, (input.rows + 63u) / 64u, 1));
         return;
     }
     const PrefillRowsF32Args args{input.rows, input.columns, output.columns, 1u, input.stride_bytes, output.stride_bytes};
@@ -8611,6 +8691,7 @@ void MetalGraph::prepare_hc_down_window() {
                 p.nax_bf16_scratch = zeros(min_bf16, "nax_bf16_scratch");
             }
             if (p.q8_tile64_cache) {
+                p.prepare_short_q8();
                 const auto t64_m32 = p.pipeline("nax_prefill_dense_q8_t64_m32", uint32_t(-1), 256);
                 const auto t64_m32_n32 = p.pipeline("nax_prefill_dense_q8_t64_m32_n32", uint32_t(-1), 128);
                 const auto t64_m8 = p.pipeline("nax_prefill_dense_q8_t64_m8", uint32_t(-1), 128);
@@ -8687,6 +8768,10 @@ void MetalGraph::hc_down_q8_window(GpuView weights, GpuRowsF32 input, GpuRowsF32
         const bool use_n32 = input.rows >= 512u;
         const uint32_t gy = use_m32 ? (input.rows + 127u) / 128u : (input.rows + 31u) / 32u;
         if (const auto* entry = p.q8_tile64_entry(weights, 10240u, 320u)) {
+            if (p.short_q8(*entry, nax_args, bf16, output.view, uint32_t(layout))) {
+                if (!p.mtp_priming_scope && !p.verify_nax_scope) ++p.hc_down_window_encoded;
+                return;
+            }
             const uint32_t t64_gx = use_n32 ? (320u + 31u) / 32u : (320u + 63u) / 64u;
             const uint32_t t64_gy = gy;
             const char* kname = use_n32 ? "nax_prefill_dense_q8_t64_m32_n32"
@@ -8753,6 +8838,7 @@ void MetalGraph::prepare_dense_mm_q8(PrefillWeightLayout layout) {
             p.nax_bf16_scratch = zeros(min_bf16, "nax_bf16_scratch");
         }
         if (p.q8_tile64_cache) {
+            p.prepare_short_q8();
             const auto t64_m32 = p.pipeline("nax_prefill_dense_q8_t64_m32", uint32_t(-1), 256);
             const auto t64_m32_n32 = p.pipeline("nax_prefill_dense_q8_t64_m32_n32", uint32_t(-1), 128);
             const auto t64_m8 = p.pipeline("nax_prefill_dense_q8_t64_m8", uint32_t(-1), 128);
@@ -8837,6 +8923,7 @@ void MetalGraph::dense_mm_q8(PrefillWeightLayout layout, GpuView matrix, GpuRows
             const uint32_t gx = (output.columns + 63) / 64;
             const uint32_t gy = use_m32 ? (input.rows + 127) / 128 : (input.rows + 31) / 32;
             if (const auto* entry = p.q8_tile64_entry(matrix, input.columns, output.columns)) {
+                if (p.short_q8(*entry, plan.args, bf16, output.view, uint32_t(layout))) return;
                 const uint32_t t64_gx = use_n32 ? (output.columns + 31u) / 32u : gx;
                 const uint32_t t64_gy = gy;
                 const char* kname = use_n32 ? "nax_prefill_dense_q8_t64_m32_n32"
@@ -8932,6 +9019,7 @@ void MetalGraph::dense_mm_q8_bf16in(PrefillWeightLayout layout, GpuView matrix, 
     const uint32_t gx = (output.columns + 63u) / 64u;
     const uint32_t gy = use_m32 ? (input_bf16.rows + 127u) / 128u : (input_bf16.rows + 31u) / 32u;
     if (const auto* entry = p.q8_tile64_entry(matrix, input_bf16.columns, output.columns)) {
+        if (p.short_q8(*entry, plan.args, bf16, output.view, uint32_t(layout))) return;
         const uint32_t t64_gx = use_n32 ? (output.columns + 31u) / 32u : gx;
         const uint32_t t64_gy = gy;
         const char* kname = use_n32 ? "nax_prefill_dense_q8_t64_m32_n32"
@@ -9444,6 +9532,9 @@ void MetalGraph::gdn_chunk(const GdnChunkDispatch& dispatch) {
         }
     }
 #ifdef TOKSPUR_PRIVATE_GDN_PORTED
+    require(dispatch.op != GdnChunkOp::fused_checkpoint ||
+                !(p.gdn_use_ported_active() || p.gdn_prefill_ported_enabled),
+            "GDN checkpoint is unavailable for ported prefill");
     if (dispatch.op == GdnChunkOp::fused && (p.gdn_use_ported_active() || p.gdn_prefill_ported_enabled)) {
         require((p.gdn_ported_configured || p.gdn_prefill_ported_configured) && p.fixed_route_profile_allowed() && dispatch.params.key_width == 128,
             "ported GDN prefill requires configured direct batches and key_width 128");

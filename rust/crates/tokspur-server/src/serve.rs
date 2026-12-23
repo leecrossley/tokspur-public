@@ -1,6 +1,11 @@
-//! `server_cli`, ported one to one from `native/src/serve.cpp`: options, private state, asset pins, the owned worker, readiness publication, the loopback accept loop and the single generation thread.
+//! `server_cli`: options, private state, asset pins, the owned worker,
+//! readiness publication, the loopback accept loop and generation.
 
-use crate::agent_queue::AgentQueue;
+mod fork_request;
+mod forks;
+mod live;
+
+use crate::agent_queue::{AgentQueue, LIVE_SLOTS, Priority};
 use crate::session::{AgentTurn, WaveFailure};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -641,6 +646,7 @@ fn format_endpoint_error(is_anthropic: bool, message: &[u8], kind: &str) -> Json
 
 struct Options {
     worker: WorkerOptions,
+    live_forks: bool,
     tokenizer: PathBuf,
     model_template: PathBuf,
     state: PathBuf,
@@ -668,6 +674,7 @@ fn integer(text: &str, low: u32, high: u32) -> Result<u32> {
 fn options(args: &[OsString]) -> Result<Options> {
     let mut out = Options {
         worker: WorkerOptions::default(),
+        live_forks: false,
         tokenizer: PathBuf::new(),
         model_template: PathBuf::new(),
         state: PathBuf::new(),
@@ -1147,6 +1154,14 @@ fn options(args: &[OsString]) -> Result<Options> {
                     "server requires explicit full-model consent",
                 )?;
                 allow = true;
+            }
+            "--live-forks" => {
+                require(
+                    value == "qualify"
+                        && option_env!("TOKSPUR_PRIVATE_LIVE_FORKS_BUILD") == Some("1"),
+                    "live forks require a private qualification build",
+                )?;
+                out.live_forks = true;
             }
             "--private-prefix-trace" => {
                 require(
@@ -1769,15 +1784,28 @@ fn pack_startup_message(ready: &Json, requested_pack: bool) -> &'static [u8] {
 
 struct Job {
     connection: Connection,
+    retain_live_prompt: bool,
+    child: Option<(forks::Child, Vec<u32>)>,
+    fork_capability: Option<forks::Capability>,
+    priority: Priority,
     agent: Option<AgentTurn>,
     response_id: Option<String>,
     protocol: ApiProtocol,
     admitted: AdmittedChat,
     /// The accept instant; only the opt-in `request_timing` record reads it.
     arrival: Instant,
+    enqueued: Instant,
     deadline: Instant,
 }
 
+#[derive(Default)]
+struct LiveHeaders {
+    child: Option<fork_request::Request>,
+    retain_prompt: bool,
+    priority: Priority,
+}
+
+type EncodePromptFn<'a> = &'a (dyn Fn(&Json) -> Result<Vec<u32>> + Sync);
 type CountPromptFn<'a> = &'a (dyn Fn(&Json) -> Result<u64> + Sync);
 
 fn review_capabilities(ready: &Json, occupied: u64, guard: bool) -> Result<Json> {
@@ -1880,14 +1908,43 @@ struct Serving<'a> {
     fast_channel: Option<bool>,
     authorization: &'a str,
     raw_api_key: &'a str,
+    live_forks: bool,
     diagnostic_errors: bool,
     count_prompt_tokens: Option<CountPromptFn<'a>>,
+    admission: ResponseAdmission,
+    encode_live_prompt: Option<EncodePromptFn<'a>>,
+    forks: Option<Arc<Mutex<forks::Registry>>>,
     request_seconds: u32,
     occupied: std::sync::atomic::AtomicU64,
     repetition_guard: bool,
     available: &'a AtomicBool,
     pending: &'a Mutex<AgentQueue<Job>>,
     condition: &'a Condvar,
+}
+
+// Only reject unsupported shapes here. Malformed fields are handled by normal admission.
+fn live_shape(input: &Json) -> bool {
+    let get = |key: &str| input.find(key).ok().flatten();
+    let thinking = |v: &Json| {
+        matches!(v.find("enable_thinking"), Ok(Some(Json::Bool(true))))
+            || v.find("reasoning_effort")
+                .ok()
+                .flatten()
+                .and_then(|x| x.string().ok())
+                .is_some_and(|x| matches!(x, b"low" | b"medium" | b"high" | b"xhigh"))
+            || v.find("thinking_budget")
+                .ok()
+                .flatten()
+                .and_then(|x| x.unsigned_integer().ok())
+                .is_some_and(|n| n > 0)
+    };
+    !thinking(input)
+        && !get("chat_template_kwargs").is_some_and(thinking)
+        && !get("temperature")
+            .is_some_and(|v| crate::admission::number(v, 0.0, 100.0).is_ok_and(|t| t > 0.0))
+        && !get("tools").is_some_and(|v| v.array().is_ok_and(|a| !a.is_empty()))
+        && !matches!(get("stop"), Some(Json::String(_)))
+        && !get("stop").is_some_and(|v| v.array().is_ok_and(|a| !a.is_empty()))
 }
 
 fn json_content_type(value: &str) -> bool {
@@ -1966,6 +2023,26 @@ struct PerfEnvConfig {
     agent_batch: AgentBatchMode,
     agent_batch_explicit: bool,
     qsa_range: Option<u8>,
+}
+
+fn private_live_lanes(
+    live_forks: bool,
+    opt_in: Option<&std::ffi::OsStr>,
+    worker: &WorkerOptions,
+    perf: PerfEnvConfig,
+) -> Result<bool> {
+    if !live_forks || opt_in != Some(std::ffi::OsStr::new("1")) {
+        return Ok(false);
+    }
+    require(
+        worker.context_length == 32_768
+            && perf.agents == LIVE_SLOTS
+            && perf.kv_mode == KvMode::Share
+            && !worker.checkpoint_ssd
+            && perf.agent_batch == AgentBatchMode::Off,
+        "private live lanes require 32K context, four agents and shared KV without SSD or batching",
+    )?;
+    Ok(true)
 }
 
 fn read_aliased_env<F>(
@@ -2255,6 +2332,19 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         "sampled prompt retry requires Qwen4 with parked lanes",
     )?;
     let perf_env = validate_perf_env_with(&config.worker, is_qwen4, |name| std::env::var_os(name))?;
+    let live_preemption = private_live_lanes(
+        config.live_forks,
+        std::env::var_os("TOKSPUR_PRIVATE_LIVE_LANES").as_deref(),
+        &config.worker,
+        perf_env,
+    )?;
+    if config.live_forks {
+        require(
+            perf_env.agents > 1 && perf_env.agent_batch == AgentBatchMode::Off,
+            "live forks require cooperative agent slots without legacy batching",
+        )?;
+        config.worker.live_prompt_marker = Some(admission.im_start);
+    }
     let requested_pack = config.worker.derived_pack.is_some();
     let mut worker = OwnedWorker::new(std::mem::take(&mut config.worker))?;
     let worker_pid = worker.worker_pid();
@@ -2280,7 +2370,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     let renderer = Arc::new(renderer);
     let (count_renderer, count_encoder) = (Arc::clone(&renderer), Arc::clone(&tokenizer));
     let count_vocab = admission.vocabulary;
-    let count_prompt = move |render_json: &Json| -> Result<u64> {
+    let encode_prompt = move |render_json: &Json| -> Result<Vec<u32>> {
         let rendered = count_renderer
             .render(render_json)
             .map_err(|error| ServerError::Chat(Box::new(error)))?;
@@ -2289,70 +2379,93 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         for &id in &ids {
             require(id < count_vocab, "rendered token outside vocabulary")?;
         }
-        Ok(ids.len() as u64)
+        Ok(ids)
     };
-    let (encoder, decoder) = (Arc::clone(&tokenizer), Arc::clone(&tokenizer));
-    let codec = ServeCodec {
-        render: Box::new(move |input| {
-            renderer
-                .render(input)
-                .map_err(|error| ServeError::Text(Box::new(error)))
-        }),
-        encode: Box::new(move |input| {
-            encoder
-                .encode_rendered(input)
-                .map_err(|error| ServeError::Text(Box::new(error)))
-        }),
-        decode: Box::new(move |ids| {
-            decoder
-                .decode_bytes(ids, false)
-                .map_err(|error| ServeError::Text(Box::new(error)))
-        }),
-        admission,
-        control_ids,
-        nonordinary_ids: tokenizer.nonordinary_token_ids(),
+    let count_prompt =
+        |render_json: &Json| -> Result<u64> { Ok(encode_prompt(render_json)?.len() as u64) };
+    let make_codec = || {
+        let renderer = Arc::clone(&renderer);
+        let (encoder, decoder) = (Arc::clone(&tokenizer), Arc::clone(&tokenizer));
+        ServeCodec {
+            render: Box::new(move |input| {
+                renderer
+                    .render(input)
+                    .map_err(|error| ServeError::Text(Box::new(error)))
+            }),
+            encode: Box::new(move |input| {
+                encoder
+                    .encode_rendered(input)
+                    .map_err(|error| ServeError::Text(Box::new(error)))
+            }),
+            decode: Box::new(move |ids| {
+                decoder
+                    .decode_bytes(ids, false)
+                    .map_err(|error| ServeError::Text(Box::new(error)))
+            }),
+            admission,
+            control_ids: control_ids.clone(),
+            nonordinary_ids: tokenizer.nonordinary_token_ids(),
+        }
     };
     let diagnostic_errors = config.diagnostic_errors;
-    let mut session = ServeSession::new(
-        codec,
-        SessionOptions {
-            alias: config.alias.as_bytes().to_vec(),
-            qwen4: is_qwen4,
-            prompt_lookup,
-            stack_execution: stack_execution.clone(),
-            tool_enums: config.tool_enums,
-            tool_args: config.tool_args,
-            broker_ready: if checkpoint_slots != 0 {
-                ready_value.clone()
-            } else {
-                Json::Null
-            },
-            #[cfg(feature = "verify8")]
-            verify8,
-            #[cfg(feature = "verify8")]
-            verify_ready: if verify8 {
-                ready_value.clone()
-            } else {
-                Json::Null
-            },
-            #[cfg(feature = "branch8")]
-            branch8,
-            mtp_ready: if has_mtp_sidecar {
-                ready_value.clone()
-            } else {
-                Json::Null
-            },
-            mtp_first_output_packet: config.mtp_first_output_packet,
-            overlap_prefill,
-            lane_parking,
-            context_length,
-            repetition_guard: config.repetition_guard,
+    let session_options = SessionOptions {
+        alias: config.alias.as_bytes().to_vec(),
+        qwen4: is_qwen4,
+        prompt_lookup,
+        stack_execution: stack_execution.clone(),
+        tool_enums: config.tool_enums,
+        tool_args: config.tool_args,
+        broker_ready: if checkpoint_slots != 0 {
+            ready_value.clone()
+        } else {
+            Json::Null
         },
-    )?;
-    session.sampled_prompt_retry = config.sampled_prompt_retry;
+        #[cfg(feature = "verify8")]
+        verify8,
+        #[cfg(feature = "verify8")]
+        verify_ready: if verify8 {
+            ready_value.clone()
+        } else {
+            Json::Null
+        },
+        #[cfg(feature = "branch8")]
+        branch8,
+        mtp_ready: if has_mtp_sidecar {
+            ready_value.clone()
+        } else {
+            Json::Null
+        },
+        mtp_first_output_packet: config.mtp_first_output_packet,
+        overlap_prefill,
+        lane_parking,
+        context_length,
+        repetition_guard: config.repetition_guard,
+    };
+    let count = if live_preemption { LIVE_SLOTS } else { 1 };
+    let mut sessions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut session = ServeSession::new(make_codec(), session_options.clone())?;
+        session.set_live_forks(config.live_forks);
+        if live_preemption {
+            session.set_live_preemption(true);
+        }
+        session.sampled_prompt_retry = config.sampled_prompt_retry;
+        sessions.push(session);
+    }
     let shutdown = AtomicBool::new(false);
     let available = AtomicBool::new(true);
     validate_perf_ready(&perf_env, &ready_value)?;
+    let registry = Arc::new(Mutex::new(forks::Registry::new()));
+    if live_preemption {
+        require(
+            ready_value.find("live_prompt_forks_v1")? == Some(&Json::Bool(true)),
+            "live fork worker does not support prompt inheritance",
+        )?;
+        worker.prepare_live_lanes(LIVE_SLOTS, Instant::now() + Duration::from_secs(60))?;
+    }
+    // GPU banks debit the same allowance that ordinary serving uses for
+    // parked lanes. The switch handshake checks this sum before publication.
+    let (target_bytes, draft_bytes) = worker.live_bank_bytes();
     let pending = Mutex::new(AgentQueue::new(perf_env.agents));
     let condition = Condvar::new();
     let raw_api_key = state.key.clone();
@@ -2382,10 +2495,14 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         fast_channel,
         authorization: &authorization,
         raw_api_key: &raw_api_key,
+        live_forks: config.live_forks,
         diagnostic_errors,
         count_prompt_tokens: Some(&count_prompt),
+        admission,
+        encode_live_prompt: live_preemption.then_some(&encode_prompt as EncodePromptFn<'_>),
+        forks: live_preemption.then(|| Arc::clone(&registry)),
         request_seconds: config.request_seconds,
-        occupied: std::sync::atomic::AtomicU64::new(0),
+        occupied: std::sync::atomic::AtomicU64::new(target_bytes + draft_bytes),
         repetition_guard: config.repetition_guard,
         available: &available,
         pending: &pending,
@@ -2397,9 +2514,24 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     let prefix_trace = config.prefix_trace;
     let failure = std::thread::scope(|scope| {
         let generation = scope.spawn(|| {
+            if live_preemption {
+                return live::generation_loop(
+                    worker_ref,
+                    &mut sessions,
+                    &registry,
+                    &shutdown,
+                    &available,
+                    &pending,
+                    &condition,
+                    state_ref,
+                    prefix_trace,
+                    telemetry_stdout,
+                    diagnostic_errors,
+                );
+            }
             generation_loop(
                 worker_ref,
-                &mut session,
+                &mut sessions[0],
                 &shutdown,
                 &available,
                 &serving.occupied,
@@ -2413,7 +2545,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         });
         let result = serving.publish_and_accept();
         shutdown.store(true, Ordering::SeqCst);
-        condition.notify_one();
+        condition.notify_all();
         if generation.join().is_err() {
             // A panicking generation thread is std::terminate in C++.
             std::process::abort();
@@ -2592,7 +2724,7 @@ fn generation_loop(
             }
             for dead in dead_jobs {
                 let continuation = run_job(
-                    worker,
+                    live::Dispatch::Direct(worker),
                     session,
                     dead,
                     shutdown,
@@ -2627,7 +2759,7 @@ fn generation_loop(
         }
         for job in jobs {
             let continuation = run_job(
-                worker,
+                live::Dispatch::Direct(worker),
                 session,
                 job,
                 shutdown,
@@ -2747,7 +2879,7 @@ fn failure_status(error: &JobError, expired: bool, target_started: bool) -> i32 
 
 #[allow(clippy::too_many_arguments)]
 fn run_job(
-    worker: &mut OwnedWorker,
+    mut worker: live::Dispatch<'_, '_>,
     session: &mut ServeSession,
     mut job: Job,
     shutdown: &AtomicBool,
@@ -2771,13 +2903,21 @@ fn run_job(
         .as_ref()
         .and_then(|t| t.first_start)
         .unwrap_or(now_dequeue);
+    if matches!(worker, live::Dispatch::Direct(_)) {
+        session.set_live_prompt_retention(job.retain_live_prompt);
+    }
+    let header = job.fork_capability.as_ref().map(|value| {
+        if job.retain_live_prompt {
+            crate::http::ForkHeader::Handle(value.as_str())
+        } else {
+            crate::http::ForkHeader::Point(value.as_str())
+        }
+    });
     session.set_phase_stamps(telemetry_stdout);
     let timing = telemetry_stdout.then(|| {
-        RefCell::new(RequestTiming::new(
-            job.arrival,
-            dequeued,
-            job.admitted.stream,
-        ))
+        RefCell::new(
+            RequestTiming::new(job.arrival, dequeued, job.admitted.stream).queued(job.enqueued),
+        )
     });
     let timed_id = RefCell::new(None::<String>);
     let cancelled = || {
@@ -2812,18 +2952,15 @@ fn run_job(
             Some(id) => id.clone(),
             None => protocol.format_response_id(&random_hex(16)?),
         };
-        if timing.is_some() {
+        if timing.is_some() || matches!(worker, live::Dispatch::Live(_)) {
             *timed_id.borrow_mut() = Some(response_id.clone());
         }
+        let mut stream_open = worker.background_stream_open();
         let mut target =
             |request: &Json,
              on_token: &mut dyn FnMut(&Json) -> std::result::Result<(), ServeError>| {
                 target_started.set(true);
-                let mut probe = || Ok::<bool, CallbackFailed>(cancelled());
-                let mut sink = |event: &Json| on_token(event).map_err(|_| CallbackFailed);
-                worker
-                    .request(request, deadline, Some(&mut probe), Some(&mut sink))
-                    .map_err(ServeError::from)
+                worker.request(request, deadline, &cancelled, on_token)
             };
         let mut send_sse = |event_name: Option<&'static [u8]>,
                             event: &Json|
@@ -2831,7 +2968,10 @@ fn run_job(
             let mut connection = connection.borrow_mut();
             let write_start = timing.as_ref().map(|_| Instant::now());
             if !streaming.get() {
-                connection.begin_sse(deadline.min(Instant::now() + Duration::from_secs(5)))?;
+                connection.begin_sse_with_fork(
+                    deadline.min(Instant::now() + Duration::from_secs(5)),
+                    header,
+                )?;
                 streaming.set(true);
             }
             connection.send_sse_event(
@@ -2839,10 +2979,17 @@ fn run_job(
                 &event.dump_limited(1024 * 1024)?,
                 deadline.min(Instant::now() + Duration::from_secs(5)),
             )?;
-            if let (Some(timing), Some(start)) = (timing.as_ref(), write_start) {
-                timing
-                    .borrow_mut()
-                    .sse_write(start, Instant::now(), delta_kinds(event));
+            if timing.is_some() || stream_open.is_some() {
+                let written = Instant::now();
+                let kinds = delta_kinds(event);
+                if kinds.content
+                    && let Some(open) = stream_open.take()
+                {
+                    open(written);
+                }
+                if let (Some(timing), Some(start)) = (timing.as_ref(), write_start) {
+                    timing.borrow_mut().sse_write(start, written, kinds);
+                }
             }
             Ok(())
         };
@@ -2909,10 +3056,11 @@ fn run_job(
                     .sse_write(start, Instant::now(), DeltaKinds::default());
             }
         } else {
-            connection.send_json(
+            connection.send_json_with_fork(
                 200,
                 &result.dump_limited(JSON_RESPONSE_BYTES)?,
                 deadline.min(Instant::now() + Duration::from_secs(5)),
+                header,
             )?;
             if let (Some(timing), Some(start)) = (timing.as_ref(), write_start) {
                 timing.borrow_mut().json_write(start, Instant::now());
@@ -2942,12 +3090,13 @@ fn run_job(
             .and_then(|t| t.wave_telemetry_emitted.as_ref())
             .is_none_or(|emitted| !emitted.swap(true, Ordering::SeqCst));
     if should_emit_telemetry {
-        let last_resp = worker.last_response();
+        let last_resp = worker.last_response(session);
         if match last_resp.find("event") {
             Ok(Some(e)) => e.string().is_ok_and(|s| s == b"done"),
             _ => false,
         } {
             let mut enriched = session.apply_request_telemetry(last_resp);
+            worker.annotate(&mut enriched, timed_id.borrow().as_deref());
             session.clear_request_telemetry();
             if let Some(turn) = &job.agent
                 && turn.yields != 0
@@ -2979,6 +3128,7 @@ fn run_job(
             job.connection = connection.into_inner();
             return Some(job);
         }
+        worker.mark_completed();
         print_timing(session, Outcome::Ok, None);
         return None;
     };
@@ -2994,13 +3144,14 @@ fn run_job(
     });
     if target_started.get() && !from_completed_wave {
         let drain_start = Instant::now();
-        drop(worker.abort_mtp_generation(drain_start + worker.options().drain_timeout));
+        worker.abort(drain_start);
         if let Some(timing) = timing.as_ref() {
             timing.borrow_mut().abort_drain(drain_start, Instant::now());
         }
         session.invalidate();
+        worker.reconcile_cancelled(session);
     }
-    available.store(worker.alive(), Ordering::SeqCst);
+    worker.refresh(available);
     let timing_msg = match &error {
         JobError::Serve(ServeError::Admission(adm)) if !target_started.get() => {
             adm.diagnostic_message()
@@ -3480,7 +3631,9 @@ impl Serving<'_> {
         read: std::result::Result<crate::http::Request, HttpError>,
     ) -> Result<()> {
         let routed = match self.route(&mut connection, read) {
-            Ok(Some((protocol, admitted))) => self.enqueue(connection, protocol, admitted, arrival),
+            Ok(Some((protocol, admitted, live))) => {
+                self.enqueue(connection, protocol, admitted, live, arrival)
+            }
             Ok(None) => Ok(()),
             Err(failure) => Err((connection, failure)),
         };
@@ -3541,59 +3694,211 @@ impl Serving<'_> {
         Ok(())
     }
 
-    /// Queues an admitted request, or answers 429 (under the queue lock, as the C++ does). A failed answer is handled like any routing failure.
+    /// The slot owner is the only thread allowed to seal its physical
+    /// frontier. Wait outside both locks while that thread finishes a
+    /// publication or selects an already completed conversation.
+    fn reserve_fork<'a>(
+        &'a self,
+        mut queue: std::sync::MutexGuard<'a, AgentQueue<Job>>,
+        request: &fork_request::Request,
+        connection: &mut Connection,
+        deadline: Instant,
+    ) -> std::result::Result<(std::sync::MutexGuard<'a, AgentQueue<Job>>, forks::Child), forks::Error>
+    {
+        let registry = self.forks.as_ref().ok_or(forks::Error::NotFound)?;
+        if request.from.as_deref() != Some("latest") {
+            let child = live::lock(registry).fork(
+                &request.parent,
+                request.from.as_deref(),
+                Instant::now(),
+            )?;
+            return Ok((queue, child));
+        }
+        if !matches!(
+            self.ready_value.find("live_latest_forks_v1"),
+            Ok(Some(Json::Bool(true)))
+        ) {
+            return Err(forks::Error::Conflict);
+        }
+        let ticket = live::lock(registry).begin_latest(&request.parent, Instant::now())?;
+        self.condition.notify_all();
+        loop {
+            let now = Instant::now();
+            let unavailable =
+                !self.available.load(Ordering::SeqCst) || tokspur_sys::stop_requested();
+            if unavailable || now >= deadline || connection.disconnected() {
+                live::lock(registry).cancel_latest(ticket);
+                self.condition.notify_all();
+                return Err(if unavailable {
+                    forks::Error::Unavailable
+                } else {
+                    forks::Error::Timeout
+                });
+            }
+            if let Some(child) = live::lock(registry).take_latest(ticket)? {
+                return Ok((queue, child));
+            }
+            let Ok((after, _)) = self
+                .condition
+                .wait_timeout(queue, (deadline - now).min(Duration::from_millis(25)))
+            else {
+                std::process::abort()
+            };
+            queue = after;
+        }
+    }
+
+    /// Queue an admitted request or answer after dropping the queue lock.
     fn enqueue(
         &self,
         mut connection: Connection,
         protocol: ApiProtocol,
         admitted: AdmittedChat,
+        live: LiveHeaders,
         arrival: Instant,
     ) -> std::result::Result<(), (Connection, Failure)> {
         let is_anthropic = protocol == ApiProtocol::AnthropicMessages;
         let Ok(mut slot) = self.pending.lock() else {
             std::process::abort();
         };
-        // The previous peer may already have received its HTTP response
-        // while the generation thread is still closing its telemetry record.
-        // Keep the admission bound and give that slot time to retire.
-        if slot.cooperative() && slot.is_full() {
-            let Ok((after, _)) =
-                self.condition
-                    .wait_timeout_while(slot, Duration::from_millis(25), |q| q.is_full())
-            else {
+        // All changes to slot ownership use queue -> registry lock order.
+        // Failed admission must not consume a point, evict the requested
+        // parent, or hold the queue across a socket write.
+        let child = if let Some(req) = live.child {
+            let deadline = arrival + Duration::from_secs(u64::from(self.request_seconds));
+            let user = match self.reserve_fork(slot, &req, &mut connection, deadline) {
+                Ok((after, user)) => {
+                    slot = after;
+                    user
+                }
+                Err(error) => {
+                    return answer(
+                        &mut connection,
+                        error.status(),
+                        &error_json(error.to_string().as_bytes(), "fork_error"),
+                        false,
+                    )
+                    .map_err(|failure| (connection, failure));
+                }
+            };
+            // A latest point also inherits the assistant header and every
+            // committed answer ID. Budget the exact closing frame as well.
+            let suffix = req.into_suffix(user.latest(), user.prompt()[user.prompt().len() - 1]);
+            if user
+                .prompt()
+                .len()
+                .checked_add(suffix.len())
+                .is_none_or(|n| n > (self.context_length as usize).saturating_sub(2))
+            {
+                if let Some(registry) = &self.forks {
+                    live::lock(registry).reject_child(user);
+                }
+                drop(slot);
+                return answer(
+                    &mut connection,
+                    400,
+                    &error_json(b"fork exceeds the model context", "invalid_request_error"),
+                    false,
+                )
+                .map_err(|failure| (connection, failure));
+            }
+            Some((user, suffix))
+        } else {
+            None
+        };
+
+        // The new child now pins its parent, including time spent waiting for
+        // GPU releases. A single absolute deadline bounds multiple evictions.
+        let start = Instant::now();
+        let deadline = arrival + Duration::from_secs(u64::from(self.request_seconds));
+        let mut abandoned = || {
+            child.is_some()
+                && (Instant::now() >= deadline
+                    || tokspur_sys::stop_requested()
+                    || connection.disconnected())
+        };
+        while slot.cooperative()
+            && slot.is_full_for(live.priority)
+            && self.available.load(Ordering::SeqCst)
+            && !abandoned()
+        {
+            let now = Instant::now();
+            if now >= start + Duration::from_secs(2) {
+                break;
+            }
+            let retiring = if slot.reclaimable_for(live.priority) {
+                self.forks.as_ref().and_then(|registry| {
+                    live::lock(registry).evict_lru(now, child.as_ref().map(|(user, _)| user.root()))
+                })
+            } else {
+                None
+            };
+            if retiring.is_some() {
+                self.condition.notify_all();
+            }
+            let allowance = if retiring.is_some() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(25)
+            };
+            let end = if child.is_some() {
+                (start + allowance)
+                    .min(deadline)
+                    .min(now + Duration::from_millis(25))
+            } else {
+                start + allowance
+            };
+            let Some(timeout) = end.checked_duration_since(now) else {
+                break;
+            };
+            let Ok((after, _)) = self.condition.wait_timeout(slot, timeout) else {
                 std::process::abort()
             };
             slot = after;
         }
-        if slot.is_full() {
-            let answered = answer(
-                &mut connection,
-                429,
-                &format_endpoint_error(
-                    is_anthropic,
-                    if slot.cooperative() {
-                        b"agent queue full"
-                    } else {
-                        b"one waiting request already admitted"
-                    },
-                    "queue_full",
-                ),
-                is_anthropic,
-            );
+        let unavailable = self.forks.is_some() && !self.available.load(Ordering::SeqCst);
+        let expired = abandoned();
+        if unavailable || expired || slot.is_full_for(live.priority) {
+            if let (Some(registry), Some((user, _))) = (&self.forks, child) {
+                live::lock(registry).reject_child(user);
+                self.condition.notify_all();
+            }
+            let cooperative = slot.cooperative();
             drop(slot);
-            return answered.map_err(|failure| (connection, failure));
+            let (status, message, kind): (i32, &[u8], &str) = if unavailable {
+                (503, b"owned worker is unavailable", "worker_unavailable")
+            } else if expired {
+                (408, b"fork request deadline exceeded", "request_timeout")
+            } else if cooperative {
+                (429, b"agent queue full", "queue_full")
+            } else {
+                (429, b"one waiting request already admitted", "queue_full")
+            };
+            return answer(
+                &mut connection,
+                status,
+                &format_endpoint_error(is_anthropic, message, kind),
+                is_anthropic,
+            )
+            .map_err(|failure| (connection, failure));
         }
         let agent = slot.cooperative().then(AgentTurn::default);
-        slot.admit(Job {
+        let job = Job {
+            child,
+            fork_capability: None,
             connection,
+            retain_live_prompt: live.retain_prompt,
+            priority: live.priority,
             response_id: None,
             agent,
             protocol,
             admitted,
             arrival,
-            deadline: arrival + Duration::from_secs(u64::from(self.request_seconds)),
-        });
-        self.condition.notify_one();
+            enqueued: Instant::now(),
+            deadline,
+        };
+        slot.admit_with_priority(job.priority, job);
+        self.condition.notify_all();
         Ok(())
     }
 
@@ -3602,7 +3907,7 @@ impl Serving<'_> {
         &self,
         connection: &mut Connection,
         read: std::result::Result<crate::http::Request, HttpError>,
-    ) -> std::result::Result<Option<(ApiProtocol, AdmittedChat)>, Failure> {
+    ) -> std::result::Result<Option<(ApiProtocol, AdmittedChat, LiveHeaders)>, Failure> {
         let request = read.map_err(|error| Failure::Http {
             is_anthropic: false,
             error,
@@ -3689,7 +3994,15 @@ impl Serving<'_> {
             answer(connection, 200, &models, false)?;
             return Ok(None);
         }
-        let endpoint = if request.method == "POST" && request.path == "/v1/chat/completions" {
+        let fork_endpoint = self.forks.is_some()
+            && self.live_forks
+            && matches!(
+                request.path.as_str(),
+                "/v1/tokspur/forks" | "/v1/tokspur/forks/release"
+            );
+        let endpoint = if request.method == "POST"
+            && (request.path == "/v1/chat/completions" || fork_endpoint)
+        {
             Some(PostEndpoint::Generate(ApiProtocol::ChatCompletions))
         } else if request.method == "POST" && request.path == "/v1/responses" {
             Some(PostEndpoint::Generate(ApiProtocol::OpenAiResponses))
@@ -3788,15 +4101,86 @@ impl Serving<'_> {
                     parse_json_limited(&request.body, JsonLimits::new(max_bytes, max_values, 32))
                         .map_err(|err| Failure::BadRequest {
                         protocol,
-                        diag_msg: err.to_string(),
+                        diag_msg: if fork_endpoint {
+                            "invalid fork JSON".into()
+                        } else {
+                            err.to_string()
+                        },
                         stream: false,
                     })?;
+                if fork_endpoint && let Some(registry) = self.forks.as_ref() {
+                    let malformed = |reason: &'static str| Failure::BadRequest {
+                        protocol,
+                        diag_msg: reason.into(),
+                        stream: false,
+                    };
+                    if request.headers.iter().any(|(name, _)| {
+                        name.eq_ignore_ascii_case("x-tokspur-priority")
+                            || name.eq_ignore_ascii_case("x-tokspur-forkable")
+                    }) {
+                        return Err(malformed(
+                            "fork jobs are background only and cannot themselves fork",
+                        ));
+                    }
+                    if request.path == "/v1/tokspur/forks/release" {
+                        let handle = fork_request::release(&input).map_err(malformed)?;
+                        let released = {
+                            let _queue = live::lock(self.pending);
+                            live::lock(registry).release(&handle, Instant::now())
+                        };
+                        self.condition.notify_all();
+                        match released {
+                            Ok(()) => answer(
+                                connection,
+                                200,
+                                &Json::new_object([("released", Json::Bool(true))]),
+                                false,
+                            )?,
+                            Err(error) => answer(
+                                connection,
+                                error.status(),
+                                &error_json(error.to_string().as_bytes(), "fork_error"),
+                                false,
+                            )?,
+                        }
+                        return Ok(None);
+                    }
+                    let (admitted, child) = fork_request::child(self, &input).map_err(malformed)?;
+                    return Ok(Some((
+                        protocol,
+                        admitted,
+                        LiveHeaders {
+                            child: Some(child),
+                            retain_prompt: false,
+                            priority: Priority::Background,
+                        },
+                    )));
+                }
                 let stream_flag = input
                     .find("stream")
                     .ok()
                     .flatten()
                     .is_some_and(|v| matches!(v, Json::Bool(true)));
+                if self.live_forks
+                    && (protocol != ApiProtocol::ChatCompletions || !live_shape(&input))
+                {
+                    answer(connection, 422, &format_endpoint_error(is_anthropic,
+                            b"live forks require greedy text chat with thinking off, no tools and no custom stops",
+                            "unsupported_live_request"), is_anthropic)?;
+                    return Ok(None);
+                }
                 let admitted = match protocol {
+                    ApiProtocol::ChatCompletions if self.live_forks => {
+                        crate::admission::admit_chat_with_defaults(
+                            &input,
+                            self.alias.as_bytes(),
+                            self.tool_enums,
+                            self.tool_args,
+                            self.context_length,
+                            self.qwen4,
+                            false,
+                        )
+                    }
                     ApiProtocol::ChatCompletions => admit_chat_for_model(
                         &input,
                         self.alias.as_bytes(),
@@ -3828,7 +4212,49 @@ impl Serving<'_> {
                     diag_msg: err.diagnostic_message(),
                     stream: stream_flag,
                 })?;
-                Ok(Some((protocol, admitted)))
+                // Only authenticated live chat requests can select scheduling
+                // priority or prompt retention. Both headers are singletons.
+                let live = if self.live_forks {
+                    let values = |key: &str| {
+                        let mut matches = request
+                            .headers
+                            .iter()
+                            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+                            .map(|(_, value)| value.as_str());
+                        (matches.next(), matches.next())
+                    };
+                    let retain_prompt = match values("x-tokspur-forkable") {
+                        (None, None) => false,
+                        (Some("1"), None) => true,
+                        _ => {
+                            return Err(Failure::BadRequest {
+                                protocol,
+                                diag_msg: "expected one X-Tokspur-Forkable header with value 1"
+                                    .into(),
+                                stream: stream_flag,
+                            });
+                        }
+                    };
+                    let priority = match values("x-tokspur-priority") {
+                        (None | Some("foreground"), None) => Priority::Foreground,
+                        (Some("background"), None) => Priority::Background,
+                        _ => {
+                            return Err(Failure::BadRequest {
+                                protocol,
+                                diag_msg: "expected one X-Tokspur-Priority header with value foreground or background".into(),
+                                stream: stream_flag,
+                            });
+                        }
+                    };
+                    LiveHeaders {
+                        child: None,
+                        retain_prompt,
+                        priority,
+                    }
+                } else {
+                    LiveHeaders::default()
+                };
+                Ok(Some((protocol, admitted, live)))
             }
         }
     }
@@ -4341,8 +4767,17 @@ mod tests {
                 fast_channel: None,
                 authorization: "Bearer test",
                 raw_api_key: "test",
+                live_forks: false,
                 diagnostic_errors: false,
                 count_prompt_tokens: None,
+                admission: ResponseAdmission {
+                    vocabulary: 248100,
+                    im_start: 248045,
+                    im_end: 248046,
+                    end_of_text: 248044,
+                },
+                encode_live_prompt: None,
+                forks: None,
                 request_seconds: 600,
                 occupied: std::sync::atomic::AtomicU64::new(0),
                 repetition_guard: false,
@@ -4424,8 +4859,17 @@ mod tests {
                 fast_channel: None,
                 authorization: "Bearer test",
                 raw_api_key: "test",
+                live_forks: false,
                 diagnostic_errors: false,
                 count_prompt_tokens: None,
+                admission: ResponseAdmission {
+                    vocabulary: 248100,
+                    im_start: 248045,
+                    im_end: 248046,
+                    end_of_text: 248044,
+                },
+                encode_live_prompt: None,
+                forks: None,
                 request_seconds: 600,
                 occupied: std::sync::atomic::AtomicU64::new(0),
                 repetition_guard: false,
@@ -4667,6 +5111,28 @@ mod tests {
         let defaults = options(&base(&[])).unwrap();
         assert!(!defaults.repetition_guard);
         assert!(!defaults.diagnostic_errors);
+        assert!(!defaults.live_forks);
+        assert_eq!(defaults.worker.live_prompt_marker, None);
+        assert!(options(&base(&["--live-forks", "on"])).is_err());
+        assert!(
+            options(&base(&[
+                "--live-forks",
+                "qualify",
+                "--live-forks",
+                "qualify"
+            ]))
+            .is_err()
+        );
+        // Only the server may derive the worker token from the active tokenizer.
+        assert!(options(&base(&["--live-prompt-marker", "123"])).is_err());
+        let live = options(&base(&["--live-forks", "qualify"]));
+        if option_env!("TOKSPUR_PRIVATE_LIVE_FORKS_BUILD") == Some("1") {
+            let live = live.unwrap();
+            assert!(live.live_forks);
+            assert_eq!(live.worker.live_prompt_marker, None);
+        } else {
+            assert!(live.is_err());
+        }
 
         let enabled = options(&base(&[
             "--repetition-guard",
@@ -4722,13 +5188,17 @@ mod tests {
             Ok((msgs.len() * 10 + tools.len() * 5) as u64)
         };
 
-        let send_raw = |serving: &Serving<'_>, raw_http: &str| -> String {
+        let route_raw = |serving: &Serving<'_>, raw_http: &str| {
             let (mut server_conn, mut peer) = peered();
             peer.write_all(raw_http.as_bytes()).unwrap();
             let read = server_conn.read_request(Instant::now() + Duration::from_secs(1));
             serving
                 .route_connection(server_conn, Instant::now(), read)
                 .unwrap();
+            peer
+        };
+        let send_raw = |serving: &Serving<'_>, raw_http: &str| -> String {
+            let peer = route_raw(serving, raw_http);
             let mut slot = pending.lock().unwrap();
             if let Some(job) = slot.take() {
                 slot.finish(None);
@@ -4743,6 +5213,12 @@ mod tests {
                         }),
                     ),
                     ("stream", Json::Bool(job.admitted.stream)),
+                    ("thinking", Json::Bool(job.admitted.thinking)),
+                    ("retain", Json::Bool(job.retain_live_prompt)),
+                    (
+                        "background",
+                        Json::Bool(job.priority == Priority::Background),
+                    ),
                     (
                         "max_tokens",
                         Json::integer(u64::from(job.admitted.maximum_tokens)),
@@ -4784,8 +5260,17 @@ mod tests {
             fast_channel: None,
             authorization: "Bearer secret-token",
             raw_api_key: "secret-token",
+            live_forks: false,
             diagnostic_errors,
             count_prompt_tokens: Some(&counter),
+            admission: ResponseAdmission {
+                vocabulary: 248100,
+                im_start: 248045,
+                im_end: 248046,
+                end_of_text: 248044,
+            },
+            encode_live_prompt: None,
+            forks: None,
             request_seconds: 600,
             occupied: std::sync::atomic::AtomicU64::new(0),
             repetition_guard: false,
@@ -4922,6 +5407,320 @@ mod tests {
             assert!(!diag.contains("TOP_SECRET_PROMPT_99"), "{diag}");
             assert!(!diag.contains("SECRET_VAL"), "{diag}");
         }
+
+        // Four completed parents occupy all banks. Queueing a child
+        // requires two drained releases to retain the foreground reserve.
+        // Protect its parent even though it is the oldest entry.
+        {
+            let mut forkable = make_serving(false);
+            forkable.qwen4 = false;
+            forkable.live_forks = true;
+            forkable.context_length = 32768;
+            let encode =
+                |_: &Json| -> Result<Vec<u32>> { Ok(vec![248045, 21, 22, 248046, 30, 248045, 15]) };
+            forkable.encode_live_prompt = Some(&encode);
+            let registry = Arc::new(Mutex::new(forks::Registry::new()));
+            forkable.forks = Some(Arc::clone(&registry));
+            let mut parents = Vec::new();
+            {
+                let mut queue = live::lock(&pending);
+                *queue = AgentQueue::new(4);
+                let mut roots = live::lock(&registry);
+                for i in 0..4 {
+                    let p = roots.reserve(i, Instant::now()).unwrap();
+                    // Reject the oldest evictable parent's oversized fork.
+                    // Failed admission must leave it first in the LRU order.
+                    let n = if i == 1 { 32765 } else { 8 };
+                    roots.ready(p.root, Arc::from(vec![17; n])).unwrap();
+                    roots.finish_parent(p.root, true, Instant::now());
+                    queue.pin_completed(i);
+                    parents.push(p);
+                }
+            }
+            let fork = |index: usize, selector: &str| {
+                post(
+                    "/v1/tokspur/forks",
+                    &format!(
+                        r#"{{"parent":"{}","instruction":"check"{selector}}}"#,
+                        parents[index].handle.as_str()
+                    ),
+                )
+            };
+            let child = fork(0, "");
+            let rejected = |req: &str, status: i32| {
+                let response = answered(route_raw(&forkable, req));
+                assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+                assert!(
+                    parents
+                        .iter()
+                        .all(|p| !response.contains(p.handle.as_str()))
+                );
+            };
+            assert!(answered(route_raw(&serving_terse, &child)).starts_with("HTTP/1.1 404 "));
+            rejected(&child.replace("Bearer secret-token", "Bearer wrong"), 401);
+            rejected(
+                &child.replacen("\r\n", "\r\nX-Tokspur-Forkable: 1\r\n", 1),
+                400,
+            );
+            rejected(&fork(0, r#","from":"latest""#), 409);
+            rejected(&fork(1, ""), 400);
+            assert_eq!(live::lock(&registry).next_retired(), None);
+
+            let peer = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for expected in [1, 2] {
+                        let (mut queue, _) = condition
+                            .wait_timeout_while(
+                                live::lock(&pending),
+                                Duration::from_secs(3),
+                                |_| live::lock(&registry).next_retired().is_none(),
+                            )
+                            .unwrap();
+                        let mut roots = live::lock(&registry);
+                        let root = roots.next_retired().unwrap();
+                        assert_eq!(root.slot, expected);
+                        assert!(roots.released(root));
+                        queue.unpin_completed(root.slot);
+                        condition.notify_all();
+                    }
+                });
+                route_raw(&forkable, &child)
+            });
+            let mut job = live::lock(&pending).take_live(2).unwrap();
+            let (user, suffix) = job.child.take().unwrap();
+            assert_eq!(job.priority, Priority::Background);
+            assert!(!job.retain_live_prompt && !job.admitted.thinking);
+            assert_eq!(user.root(), parents[0].root);
+            assert_eq!(user.prompt(), &[17; 8]);
+            assert_eq!(suffix, [248045, 21, 22, 248046, 30, 248045, 15]);
+            let release = post(
+                "/v1/tokspur/forks/release",
+                &format!(r#"{{"parent":"{}"}}"#, parents[0].handle.as_str()),
+            );
+            assert!(answered(route_raw(&forkable, &release)).starts_with("HTTP/1.1 200 "));
+            rejected(&release, 404);
+            rejected(&child, 404);
+            let mut roots = live::lock(&registry);
+            assert!(roots.admitted(&user));
+            assert!(roots.next_retired().is_none());
+            roots.finish_child(user, Instant::now());
+            assert_eq!(roots.next_retired(), Some(parents[0].root));
+            drop(roots);
+            drop(job);
+            drop(peer);
+        }
+
+        // Simulate an owner returning a completed snapshot while an HTTP
+        // reader waits. Only its opaque point ID may add another sibling.
+        {
+            let negotiated = Json::new_object([("live_latest_forks_v1", Json::Bool(true))]);
+            let mut live = make_serving(false);
+            live.ready_value = &negotiated;
+            live.qwen4 = false;
+            live.live_forks = true;
+            live.context_length = 32_768;
+            let encode =
+                |_: &Json| -> Result<Vec<u32>> { Ok(vec![248045, 21, 22, 248046, 30, 248045, 15]) };
+            live.encode_live_prompt = Some(&encode);
+            let registry = Arc::new(Mutex::new(forks::Registry::new()));
+            live.forks = Some(Arc::clone(&registry));
+            let parent = {
+                let mut queue = live::lock(&pending);
+                *queue = AgentQueue::new(4);
+                let mut roots = live::lock(&registry);
+                let now = Instant::now();
+                let owner = roots.reserve(0, now).unwrap();
+                roots.ready(owner.root, Arc::from([11, 12])).unwrap();
+                roots.finish_parent(owner.root, true, now);
+                queue.pin_completed(0);
+                owner
+            };
+            let fork = |from: &str| {
+                post(
+                    "/v1/tokspur/forks",
+                    &format!(
+                        r#"{{"parent":"{}","instruction":"check","from":"{from}"}}"#,
+                        parent.handle.as_str()
+                    ),
+                )
+            };
+            let latest = fork("latest");
+            let ids = Arc::<[u32]>::from([11, 12, 248045, 15, 50, 51, 248046]);
+            let first = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (_queue, _) = condition
+                        .wait_timeout_while(live::lock(&pending), Duration::from_secs(2), |_| {
+                            live::lock(&registry).completed_request(0).is_none()
+                        })
+                        .unwrap();
+                    let mut roots = live::lock(&registry);
+                    let ticket = roots.completed_request(0).unwrap();
+                    assert_eq!(ticket.root, parent.root);
+                    roots.sealed(ticket, Some(Arc::clone(&ids)));
+                    condition.notify_all();
+                });
+                live.request_seconds = 3;
+                route_raw(&live, &latest)
+            });
+            let take = || {
+                let mut queue = live::lock(&pending);
+                let slot = queue.next_live_slot().unwrap();
+                let mut job = queue.take_live(slot).unwrap();
+                let (user, suffix) = job.child.take().unwrap();
+                assert!(user.latest());
+                assert_eq!(job.priority, Priority::Background);
+                assert_eq!(user.prompt(), &*ids);
+                assert_eq!(suffix, [30, 248045, 21, 22, 248046, 30, 248045, 15]);
+                (slot, user, job)
+            };
+            let (one, user, job) = take();
+            for conflicting in [&latest, &fork("prompt")] {
+                assert!(answered(route_raw(&live, conflicting)).starts_with("HTTP/1.1 409 "));
+            }
+            let point = fork(user.point());
+            let second = route_raw(&live, &point);
+            let (two, sibling, other) = take();
+            assert_eq!(sibling.point(), user.point());
+            {
+                let mut queue = live::lock(&pending);
+                let mut roots = live::lock(&registry);
+                queue.finish_live(one);
+                queue.finish_live(two);
+                roots.finish_child(user, Instant::now());
+                roots.finish_child(sibling, Instant::now());
+            }
+            drop((job, other, first, second));
+            assert!(answered(route_raw(&live, &point)).starts_with("HTTP/1.1 409 "));
+            live.request_seconds = 0;
+            assert!(answered(route_raw(&live, &latest)).starts_with("HTTP/1.1 408 "));
+            let mut roots = live::lock(&registry);
+            assert!(roots.completed_request(0).is_none());
+            assert_eq!(roots.evict_lru(Instant::now(), None), Some(parent.root));
+        }
+
+        // Live mode changes the default only for eligible Chat Completions.
+        *pending.lock().unwrap() = AgentQueue::new(4);
+        let chat = |extra: &str| {
+            post(
+                "/v1/chat/completions",
+                &format!(
+                    r#"{{"model":"tokspur","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
+                ),
+            )
+        };
+        let prioritized = |value: &str| {
+            chat(r#","stream":true"#).replacen(
+                "\r\n",
+                &format!("\r\nX-Tokspur-Priority: {value}\r\n"),
+                1,
+            )
+        };
+        for qwen4 in [false, true] {
+            let mut serving = make_serving(false);
+            serving.qwen4 = qwen4;
+            let ordinary = send_raw(&serving, &chat(""));
+            assert!(ordinary.contains(r#""thinking":true"#), "{ordinary}");
+            let with_header = |value: &str| {
+                chat("").replacen("\r\n", &format!("\r\nX-Tokspur-Forkable: {value}\r\n"), 1)
+            };
+            let disabled = send_raw(&serving, &with_header("1"));
+            assert!(disabled.contains(r#""retain":false"#), "{disabled}");
+            for value in ["background", "unknown"] {
+                let ordinary = send_raw(&serving, &prioritized(value));
+                assert!(ordinary.contains(r#""background":false"#), "{ordinary}");
+            }
+            serving.live_forks = true;
+            let retained = send_raw(&serving, &with_header("1"));
+            assert!(retained.contains(r#""retain":true"#), "{retained}");
+            assert!(retained.contains(r#""background":false"#), "{retained}");
+            let foreground = send_raw(&serving, &prioritized("foreground"));
+            assert!(foreground.contains(r#""background":false"#), "{foreground}");
+            let both = send_raw(
+                &serving,
+                &prioritized("background\r\nx-tokspur-forkable: 1"),
+            );
+            assert!(both.contains(r#""background":true"#), "{both}");
+            assert!(both.contains(r#""retain":true"#), "{both}");
+            for value in [
+                "",
+                "unknown",
+                "background,foreground",
+                "foreground\r\nx-tokspur-priority: foreground",
+            ] {
+                let invalid = send_raw(&serving, &prioritized(value));
+                assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
+            }
+            for value in ["0", "yes", "1\r\nx-tokspur-forkable: 1"] {
+                let invalid = send_raw(&serving, &with_header(value));
+                assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
+            }
+            for extra in [
+                "",
+                r#","enable_thinking":false,"temperature":0,"stream":true"#,
+                r#","chat_template_kwargs":{"enable_thinking":false}"#,
+                r#","thinking_budget":0"#,
+                r#","reasoning_effort":"none""#,
+            ] {
+                let reply = send_raw(&serving, &chat(extra));
+                assert!(reply.starts_with("HTTP/1.1 200 "), "{extra} {reply}");
+                assert!(reply.contains(r#""thinking":false"#), "{extra} {reply}");
+                assert!(reply.contains(r#""retain":false"#), "{extra} {reply}");
+            }
+            for extra in [
+                r#","enable_thinking":true"#,
+                r#","chat_template_kwargs":{"enable_thinking":true}"#,
+                r#","reasoning_effort":"medium""#,
+                r#","chat_template_kwargs":{"thinking_budget":1}"#,
+                r#","temperature":0.0001"#,
+                r#","tools":[{"type":"function","function":{"name":"probe"}}]"#,
+                r#","stop":"stop""#,
+                r#","stop":["stop"]"#,
+            ] {
+                let reply = send_raw(&serving, &chat(extra));
+                assert!(reply.starts_with("HTTP/1.1 422 "), "{extra} {reply}");
+                assert!(
+                    reply.contains("unsupported_live_request"),
+                    "{extra} {reply}"
+                );
+            }
+            for request in [&req_bearer, &responses_req] {
+                let reply = send_raw(&serving, request);
+                assert!(reply.starts_with("HTTP/1.1 422 "), "{reply}");
+            }
+            let invalid = send_raw(&serving, &chat(r#","temperature":"bad""#));
+            assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
+        }
+        // A running background job plus two queued peers consume the
+        // background allowance. The final slot still admits ordinary chat.
+        let mut live = make_serving(false);
+        live.live_forks = true;
+        let background = prioritized("background");
+        let mut clients = vec![route_raw(&live, &background)];
+        let active = pending.lock().unwrap().take().unwrap();
+        assert_eq!(active.priority, Priority::Background);
+        clients.push(route_raw(&live, &background));
+        clients.push(route_raw(&live, &background));
+        let refused = answered(route_raw(&live, &background));
+        assert!(refused.starts_with("HTTP/1.1 429 "), "{refused}");
+        clients.push(route_raw(&live, &chat("")));
+        let full = answered(route_raw(&live, &prioritized("foreground")));
+        assert!(full.starts_with("HTTP/1.1 429 "), "{full}");
+        let mut queue = pending.lock().unwrap();
+        queue.finish(Some(active));
+        for expected in [
+            Priority::Foreground,
+            Priority::Background,
+            Priority::Background,
+            Priority::Background,
+        ] {
+            let job = queue.take().unwrap();
+            assert_eq!(job.priority, expected);
+            assert!(!job.retain_live_prompt);
+            queue.finish(None);
+        }
+        assert!(queue.is_idle());
+        drop(queue);
+        drop(clients);
     }
 
     #[test]
@@ -5618,11 +6417,16 @@ for raw in sys.stdin:
             peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let job = Job {
                 connection: conn,
+                retain_live_prompt: false,
+                child: None,
+                fork_capability: None,
+                priority: Priority::Foreground,
                 admitted,
                 protocol: ApiProtocol::ChatCompletions,
                 response_id: None,
                 agent: Some(AgentTurn::default()),
                 arrival: Instant::now(),
+                enqueued: Instant::now(),
                 deadline,
             };
             (job, peer)
@@ -5923,8 +6727,17 @@ mod readiness_network_tests {
                 fast_channel: None,
                 authorization: "Bearer test",
                 raw_api_key: "test",
+                live_forks: false,
                 diagnostic_errors: false,
                 count_prompt_tokens: None,
+                admission: ResponseAdmission {
+                    vocabulary: 248100,
+                    im_start: 248045,
+                    im_end: 248046,
+                    end_of_text: 248044,
+                },
+                encode_live_prompt: None,
+                forks: None,
                 request_seconds: 3600,
                 occupied: std::sync::atomic::AtomicU64::new(0),
                 repetition_guard: false,

@@ -288,10 +288,8 @@ pub fn render(request: &Json) -> Result<RenderedChat, ChatError> {
         }
     }
     if option(request, "add_generation_prompt", true)? {
-        segment(&mut out, b"<|im_start|>assistant\n", false)?;
-        segment(&mut out, b"<think>", false)?;
-        if effort == "off" {
-            segment(&mut out, b"</think>", false)?;
+        for &part in super::generation_prompt_segments(true, effort != "off") {
+            segment(&mut out, part, false)?;
         }
     }
     out.normalized_messages = Json::Array(messages);

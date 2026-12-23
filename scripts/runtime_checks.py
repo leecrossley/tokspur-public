@@ -22,6 +22,11 @@ SAMPLING = ("greedy", "full", "topk")
 CONTROLLER_SAMPLING = SAMPLING + ("coding",)
 MAX_TRACE_BYTES = 256 * 1024 * 1024
 MAX_LINE_BYTES = 8 * 1024 * 1024
+# Match CarrierCostReplay. One worker can retain eight full output budgets.
+MAX_TAPE_REQUESTS = 4096
+MAX_TAPE_ACTIONS = 32768
+MAX_TAPE_OBSERVATIONS = 8 * MAX_TAPE_ACTIONS
+MAX_TAPE_BYTES = 16 * 1024 * 1024
 
 
 def need(condition, message):
@@ -475,6 +480,10 @@ def replay(
         if flag == "--carrier-diagnostic-mode":
             need(value == "off", "reference parity must precede intrusive profiling")
         elif flag == "--carrier-diagnostic-cost-tape":
+            need(
+                supplied_tape is None and Path(value).stat().st_size <= MAX_TAPE_BYTES,
+                "repeated or unbounded controller timing replay",
+            )
             supplied_tape = json.loads(Path(value).read_bytes())
             need(
                 supplied_tape["reference_exchange_sha256"] == digest(trace),
@@ -488,10 +497,13 @@ def replay(
         records[0][2].get("native_measured_controller")
         or records[0][2].get("native_mtp_depth") == 7
     ):
-        expected_tape = timing_tape(trace)
+        expected_tape = timing_tape(
+            trace,
+            per_request=supplied_tape is not None and supplied_tape.get("schema") == 2,
+        )
         need(
             supplied_tape == expected_tape
-            if expected_tape["observations_ms"]
+            if expected_tape.get("requests") or expected_tape.get("observations_ms")
             else supplied_tape is None,
             "timing-dependent replay requires the exact recorded observations",
         )
@@ -698,34 +710,77 @@ def replay_manifest(trace, cases):
     return result
 
 
-def timing_tape(trace):
+def timing_tape(trace, *, per_request=False):
+    """Preserve short probes. Longer or interleaved traces carry request IDs and frontiers."""
     records = read_exchange(trace, require_controller=False)
     ready = records[0][2]
+    measured = ready.get("native_measured_controller")
     need(
-        ready.get("native_measured_controller") or ready.get("native_mtp_depth") == 7,
+        measured or ready.get("native_mtp_depth") == 7,
         "legacy MTP has no timing-dependent decision input to replay",
     )
-    observations = []
-    latest = {}
+    tapes = {}
+    total = 0
     covered = set()
     stops = {}
+    frontier = {}
     active_generation = None
     compute_left = None
+
+    def observe(key, ms):
+        nonlocal total
+        tape = tapes[active_generation]
+        need(
+            len(tape) < MAX_TAPE_ACTIONS
+            and total < MAX_TAPE_OBSERVATIONS
+            and type(ms) in (float, int)
+            and math.isfinite(ms)
+            and ms > 0,
+            "incomplete or unbounded controller timing capture",
+        )
+        tape.append([key, ms])
+        total += 1
+
+    def advance(base, count):
+        nonlocal compute_left
+        need(
+            active_generation is not None
+            and compute_left is not None
+            and type(count) is int
+            and 0 < count <= min(compute_left, 16)
+            and type(base) is int
+            and 0 <= base < 1048576
+            and frontier.get(active_generation, base) == base,
+            "DFlash2 round differs from its v2 compute frontier",
+        )
+        frontier[active_generation] = base + count
+        compute_left -= count
+
     for direction, _, value in records:
         if direction == "host":
             command = value.get("mtp_generation", {})
-            if command.get("begin"):
-                stops[command["id"]] = value.get("stop_ids", [])
+            active_generation = None
+            compute_left = None
             if command and not command.get("abort"):
                 active_generation = command["id"]
+                need(
+                    type(active_generation) is int and 0 < active_generation < 2**64,
+                    "invalid controller timing generation",
+                )
+                if command["begin"]:
+                    need(
+                        active_generation not in tapes
+                        and len(tapes) < MAX_TAPE_REQUESTS,
+                        "duplicate or unbounded controller timing generation",
+                    )
+                    tapes[active_generation] = []
+                    stops[active_generation] = value.get("stop_ids", [])
+                need(
+                    active_generation in tapes, "unbound controller timing continuation"
+                )
                 compute_left = command["remaining_compute"]
             continue
-        controller = (
-            value.get("native_mtp_generation", {})
-            .get("stage_a_controller", {})
-            .get("measured")
-        )
-        if ready.get("native_measured_controller") and value.get("event") == "done":
+        if measured and value.get("event") == "done":
             need(
                 ready.get("native_measured_timing_schema")
                 == value.get("native_measured_timing_schema")
@@ -739,39 +794,40 @@ def timing_tape(trace):
                 "missing or unbounded measured packet observations",
             )
             if times:
-                need(
-                    controller is not None,
-                    "measured packet omits its controller frontier",
+                controller = (
+                    value.get("native_mtp_generation", {})
+                    .get("stage_a_controller", {})
+                    .get("measured")
                 )
-                generation = controller["generation"]
+                need(
+                    controller is not None
+                    and active_generation is not None
+                    and controller["generation"] == active_generation,
+                    "measured packet differs from its controller frontier",
+                )
                 first = packet.get("first_action")
                 need(
-                    first == latest.get(generation, 0) + 1
+                    type(first) is int
+                    and first == len(tapes[active_generation]) + 1
                     and controller["actions"] == first + len(times) - 1
                     and times[-1] == controller["last_decode_ms"],
                     "capture skipped or duplicated controller observations",
                 )
-                latest[generation] = controller["actions"]
-                observations.extend(times)
+                for action, ms in enumerate(times, first):
+                    observe(action, ms)
             else:
                 need(
                     packet.get("first_action") == 0,
                     "empty measured timing packet has an action",
                 )
-        elif not ready.get("native_measured_controller"):
-            if value.get("event") == "mtp_round" and "round_wall_ms" in value:
-                observations.append(value["round_wall_ms"])
-                generation = active_generation
-                need(
-                    generation is not None
-                    and compute_left is not None
-                    and 0 < value["count"] <= compute_left,
-                    "DFlash2 round differs from its v2 compute frontier",
-                )
-                covered.update(
-                    (generation, value["base"] + t + 1) for t in range(value["count"])
-                )
-                compute_left -= value["count"]
+        elif not measured:
+            if value.get("event") == "mtp_round":
+                base, count = value["base"], value["count"]
+                advance(base, count)
+                # Bypassing the drafter updates lookup history, never row costs.
+                if value.get("head_calls") != 0:
+                    observe(base, value.get("round_wall_ms"))
+                covered.update((active_generation, base + t + 1) for t in range(count))
             elif value.get("event") == "token":
                 if "token_prefix" in value:
                     need(
@@ -779,33 +835,36 @@ def timing_tape(trace):
                         "unrecorded speculative or overflow token",
                     )
                 else:
-                    # These declared ordinary branches never call the legacy
-                    # budget's timing observer. A truncated draft does, and its
-                    # clock is unavailable, so it must still fail admission.
-                    need(
-                        compute_left is not None
-                        and compute_left > 0
-                        and (
-                            compute_left < 2
-                            or value.get("id") in stops.get(active_generation, [])
-                            or value.get("committed_prefix") == 65536
-                        ),
-                        "legacy DFlash2 truncated action has no recorded learning clock",
-                    )
-                    compute_left -= 1
-    need(
-        not ready.get("native_measured_controller") or observations,
-        "capture omits measured controller observations",
-    )
-    need(
-        len(observations) <= 4
-        and all(math.isfinite(v) and v > 0 for v in observations),
-        "incomplete or unbounded controller timing capture",
-    )
+                    # Truncated drafts update the budget, ordinary tails do not.
+                    # Only the diagnostic worker records a truncated draft's clock.
+                    base = value["committed_prefix"] - 1
+                    advance(base, 1)
+                    if "round_wall_ms" in value:
+                        observe(base, value["round_wall_ms"])
+                    else:
+                        need(
+                            compute_left == 0
+                            or value.get("id") in stops[active_generation]
+                            or value["committed_prefix"]
+                            == ready.get("context_length", 65536),
+                            "legacy DFlash2 truncated action has no recorded learning clock",
+                        )
+    need(not measured or total, "capture omits measured controller observations")
+    reference = digest(trace)
+    if tapes and (per_request or len(tapes) > 1 or total > 4):
+        return {
+            "schema": 2,
+            "reference_exchange_sha256": reference,
+            "controller": "measured" if measured else "dflash2",
+            "requests": [
+                {"id": generation, "observations": tape}
+                for generation, tape in tapes.items()
+            ],
+        }
     return {
         "schema": 1,
-        "reference_exchange_sha256": digest(trace),
-        "observations_ms": observations,
+        "reference_exchange_sha256": reference,
+        "observations_ms": [ms for tape in tapes.values() for _, ms in tape],
     }
 
 
@@ -1627,6 +1686,11 @@ def main():
     p.add_argument("screening")
     p.add_argument("output")
     t = sub.add_parser("timing-tape")
+    t.add_argument(
+        "--per-request",
+        action="store_true",
+        help="index even short probes by generation and action",
+    )
     t.add_argument("trace")
     t.add_argument("output")
     m = sub.add_parser("manifest")
@@ -1712,7 +1776,7 @@ def main():
             output.write(receipt_bytes)
     else:
         if args.command == "timing-tape":
-            result = timing_tape(args.trace)
+            result = timing_tape(args.trace, per_request=args.per_request)
         elif args.command == "manifest":
             result = replay_manifest(
                 args.trace, json.loads(Path(args.cases).read_bytes())
@@ -1737,8 +1801,16 @@ def main():
             result = confirmation(json.loads(Path(args.plan).read_bytes()), data)
         else:
             result = ledger(args.serial, args.concurrent)
+        if args.command == "timing-tape" and result["schema"] == 2:
+            data = (
+                json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+                + b"\n"
+            )
+            need(len(data) <= MAX_TAPE_BYTES, "controller timing replay byte bound")
+        else:
+            data = json.dumps(result, sort_keys=True, indent=2).encode() + b"\n"
         with private_file(args.output) as output:
-            output.write(json.dumps(result, sort_keys=True, indent=2).encode() + b"\n")
+            output.write(data)
 
 
 if __name__ == "__main__":

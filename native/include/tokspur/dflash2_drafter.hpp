@@ -112,6 +112,8 @@ public:
     }
 
 private:
+    // The live drafter reserves snapshot label capacity at admission.
+    friend class DFlash2Drafter;
     struct CostStats {
         double weight = 0.0;
         double time = 0.0;
@@ -200,6 +202,20 @@ private:
     DFlash2TapDtype tap_dtype_ = DFlash2TapDtype::fp32;
 };
 
+// Intersect one natural commit (or its omitted prefix) with the requested
+// absolute window. Never change the dimensions of a parent projection.
+struct DFlash2PrefillSpan {
+    uint32_t offset = 0, count = 0;
+};
+[[nodiscard]] constexpr DFlash2PrefillSpan dflash2_prefill_span(
+        uint32_t cut, uint32_t window, uint32_t base, uint32_t rows) noexcept {
+    if (base >= cut) return {};
+    const uint32_t first = cut - std::min(window, cut);
+    const uint32_t lo = std::max(base, first) - base;
+    const uint32_t hi = std::min(rows, cut - base);
+    return lo < hi ? DFlash2PrefillSpan{lo, hi - lo} : DFlash2PrefillSpan{};
+}
+
 class DFlash2Drafter {
 public:
     using EmbedFn = std::function<void(uint32_t token_id, std::span<float> destination)>;
@@ -246,6 +262,50 @@ public:
     [[nodiscard]] bool prompt_full_head() const noexcept { return prompt_full_head_; }
     [[nodiscard]] std::span<const uint32_t> draft_vocab_gather() const noexcept { return draft_token_ids_; }
 
+    // One preallocated Metal checkpoint. Arm after restoring the parent's
+    // prefix, before committing any input. The caller owns target state and
+    // must refresh the prompt vocabulary for the restored prefix + suffix.
+    [[nodiscard]] uint64_t prefill_point_bytes() const;
+    void prepare_prefill_point(uint64_t byte_budget);
+    BatchResult begin_prefill_point(uint32_t cut, uint32_t end);
+    [[nodiscard]] uint32_t prefill_point_position() const noexcept;
+    uint32_t restore_prefill_point();
+    void discard_prefill_point() noexcept;
+
+    // The active context and its prefill point already fund slot zero.
+    // Switching requires a drained packet boundary. Reset affects only the
+    // selected slot. Both byte counts include the extra host metadata.
+    [[nodiscard]] uint64_t live_lane_bytes(uint32_t count) const;
+    [[nodiscard]] uint64_t prepare_live_lanes(uint32_t count, uint64_t byte_budget);
+    void select_live_lane(uint32_t slot);
+
+    // Seal the committed physical frontier independently of the pre-header
+    // point. The caller excludes borrowers before replacing a snapshot.
+    // Pending taps are committed once at their original projection width.
+    void capture_live_latest_point();
+    [[nodiscard]] uint32_t live_latest_point_position() const noexcept;
+
+    // The caller pins and validates the parent generation before selecting
+    // an empty child. Leave both sealed points intact for later siblings.
+    // Returns physical ring bytes copied on Metal.
+    [[nodiscard]] uint64_t inherit_live_prompt(uint32_t parent_slot, uint32_t cut, bool latest = false);
+
+    // Reuse the selected lane's discarded marker storage for a full prompt.
+    // Capture after flushing pending taps. Restore at a fresh request boundary
+    // instead of reset(), discarding the prior generation's pending taps.
+    // Each direction copies ssd_cache_bytes(sliding_window()) physical bytes.
+    void capture_live_repeat_point();
+    [[nodiscard]] uint32_t live_repeat_point_position() const noexcept;
+    [[nodiscard]] uint32_t restore_live_repeat_point();
+
+    // One immutable worker-wide page. Neither switching lanes nor resetting
+    // a request can revoke it. The caller pins it from plan through reset.
+    // Restore replaces only the selected lane's ring, pending taps and marker.
+    void capture_live_page();
+    [[nodiscard]] uint32_t live_page_position() const noexcept;
+    [[nodiscard]] uint32_t restore_live_page();
+    void discard_live_page() noexcept;
+
     void stage_context_commit(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position);
     BatchResult flush_context();
     BatchResult commit_context(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position,
@@ -277,7 +337,11 @@ public:
         return {verify_budget_, consecutive_full_accepts_, optimistic_burst_};
     }
     void set_controller_state(DFlash2ControllerState state) {
-        verify_budget_ = std::move(state.verify_budget);
+        // Preserve live label storage when the incoming controller is smaller.
+        if (live_lanes_ && verify_budget_.labels_.capacity() > state.verify_budget.labels_.capacity())
+            verify_budget_ = state.verify_budget;
+        else
+            verify_budget_ = std::move(state.verify_budget);
         consecutive_full_accepts_ = state.consecutive_full_accepts;
         optimistic_burst_ = state.optimistic_burst;
     }
@@ -287,9 +351,7 @@ public:
         optimistic_burst_ = true;
     }
     void set_verify_budget(DFlash2VerifyBudget budget) {
-        verify_budget_ = std::move(budget);
-        consecutive_full_accepts_ = 0;
-        optimistic_burst_ = true;
+        set_controller_state({std::move(budget), 0, true});
     }
     void reset_verify_budget() noexcept { reset_controller_state(); }
     using MeasuredBudget = DFlash2MeasuredBudget;
@@ -332,6 +394,15 @@ private:
         uint64_t next_offset = 0;
     };
 
+    struct PrefillPoint;
+    std::unique_ptr<PrefillPoint> prefill_point_;
+    struct LiveLanes;
+    std::unique_ptr<LiveLanes> live_lanes_;
+    void copy_live_window(const PrefillPoint& point, bool restoring);
+    void capture_live_window(PrefillPoint& point);
+    void invalidate_latest_after(uint32_t position) noexcept;
+    void restore_live_window(const PrefillPoint& point);
+
     friend struct DFlash2RingWriteFailureGuard;
 
     void dense_proj(GpuView matrix, GpuRowsF32 in, GpuRowsF32 out, bool swiglu = false);
@@ -343,7 +414,8 @@ private:
     void mark_ring_slots_valid(uint32_t start_position, uint32_t rows) noexcept;
     void latch_ring_write_fault() noexcept;
     void maybe_clear_ring_fault_on_full_window() noexcept;
-    void encode_context_commit_chunk(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position);
+    void encode_context_commit_chunk(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position,
+                                     PrefillPoint* destination = nullptr);
     void launch_staged_ane_prime(uint32_t rows, uint32_t start_position);
     BatchResult await_staged_ane_prime();
     void encode_ane_context_kv_scatter(GpuView prime_out_view, uint32_t bucket_n, uint32_t rows, uint32_t start_position);

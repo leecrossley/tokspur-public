@@ -560,6 +560,52 @@ void test_dense_nax(const char* metallib, bool bounded_policy = false) {
                                 : "PASS NAX dense_mm_q8 (m8 + m32 up to 2048 rows)\n");
 }
 
+// The first rows of a longer projection are independent of the tail. Compare
+// the short routes with the established 257-row kernel on the same inputs.
+void test_flash_suffix_tiles(const char* metallib) {
+    if (!q8_tile64_cache_enabled) return;
+    constexpr uint32_t full = 257;
+    for (const auto [k, n] : std::array<std::pair<uint32_t, uint32_t>, 3>{{
+             {10240, 320}, {2560, 6144}, {6144, 2560}}}) {
+        MetalGraph g(metallib, 512ull << 20);
+        g.configure_prefill_dense_f32(true);
+        g.configure_prefill_dense_nax(true);
+        need(g.configure_profiling(2) != ProfileMode::disabled, "suffix route profiling unavailable");
+        Arena a{g, {}};
+        constexpr auto layout = PrefillWeightLayout::gguf;
+        const auto w = a.upload(grouped_fixture::weights({8, k, n, 1, 1, 1, true, layout}));
+        g.register_q8_matrix(w, k, n);
+        g.prepare_dense_mm_q8(layout);
+        std::vector<float> input(uint64_t(full) * k);
+        std::mt19937 rng(845);
+        for (auto& v : input) v = float(int(rng() % 2003u) - 1001) / 1001.0f;
+        const auto x = a.floats(input);
+        const uint64_t stride = (n + 4ull) * sizeof(float);
+        const std::vector<float> guard((full + 1u) * (n + 4u), -12345.25f);
+        const auto y = a.floats(guard, false);
+        std::vector<std::byte> reference;
+        for (const uint32_t m : {full, 63u, 64u, 65u, 80u, 81u, 96u, 127u, 128u, 129u, 176u, 233u, 256u}) {
+            const auto poison = std::as_bytes(std::span(guard));
+            g.write(y, poison);
+            g.begin();
+            g.dense_mm_q8(layout, w, {x, m, k, 4ull * k}, {y, m, n, stride}, false);
+            need(g.submit().dispatches == 2, "suffix dispatched extra work");
+            const char* kernel = m == full ? "nax_prefill_dense_q8_t64_m32"
+                : m < 64 ? "nax_prefill_dense_q8_t64_m8"
+                : n == 320 || (n == 2560 && m < 128) ? "nax_prefill_dense_q8_t64_short16"
+                : m <= 128 ? "nax_prefill_dense_q8_t64_m32_n32"
+                : "nax_prefill_dense_q8_t64_short32";
+            need_kernel(g, 1, kernel, 2);
+            const auto bytes = g.read(y);
+            if (m == full) reference = bytes;
+            need(std::memcmp(bytes.data(), reference.data(), m * stride) == 0, "suffix Q8 changed output or stride padding");
+            need(std::memcmp(bytes.data() + m * stride, poison.data() + m * stride, bytes.size() - m * stride) == 0,
+                 "suffix Q8 wrote inactive rows");
+        }
+    }
+    std::cout << "PASS Flash-Next suffix Q8 exact rows and tails\n";
+}
+
 void test_grouped_nax(const char* metallib) {
     struct GroupedCase {
         uint32_t type, k, r;
@@ -4225,6 +4271,7 @@ int main(int argc, char** argv) {
         }
         if (argc != 2) throw FormatError("usage: test-nax_prefill_metal OWNED_METALLIB [--target-shared-gu-splits 8|4 | --target-shared-down-splits 4|2 | --q8-cache-policy-only | --q8-t64-m32-only | --q8-t64-m32-control CONTROL_METALLIB | --q8-t64-m8-single-only | --q8-t64-m8-single-control CONTROL_METALLIB | --q8-t64-m8-concurrent-control CONTROL_METALLIB | --qsa-attention-only]");
         test_dense_nax(argv[1]);
+        test_flash_suffix_tiles(argv[1]);
         test_q8_cache_preparation_entries(argv[1]);
         test_registered_q8_m8_cache_policy(argv[1]);
         static_cast<void>(test_registered_q8_t64_m8_single(argv[1]));

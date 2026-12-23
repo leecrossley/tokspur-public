@@ -26,6 +26,19 @@ bool gdn_allow_4k(const MetalGraph& g) {
 }
 void emit(MetalGraph& g,GdnChunkOp op,GdnChunkParams p,std::initializer_list<std::pair<uint32_t,GpuView>> views){GdnChunkDispatch d{};d.op=op;d.params=p;for(const auto&[index,v]:views)d.buffers.at(index)=v;validate_gdn_chunk_dispatch(d,g.prefill_dense_nax(),gdn_allow_4k(g));g.gdn_chunk(d);}
 void exact(GpuView v,uint64_t n){need(v.owner && v.bytes==n,"GDN chunk buffer geometry");}
+void copy_checkpoint_history(MetalGraph& g, GpuView accepted, GpuView projected, uint64_t stride,
+                             const GdnSequence& checkpoint) {
+    // Convolution consumes raw QKV projections. Its chronological history
+    // at k is the last three rows of [accepted, projected[0..k)].
+    const auto destination = checkpoint.candidate.convolution;
+    const uint32_t fresh = std::min(3u, checkpoint.rows);
+    const uint64_t retained = (3u - fresh) * stride;
+    if (retained)
+        g.copy_words(g.slice(accepted, checkpoint.rows * stride, retained),
+                     g.slice(destination, 0, retained));
+    g.copy_words(g.slice(projected, (checkpoint.rows - fresh) * stride, fresh * stride),
+                 g.slice(destination, retained, fresh * stride));
+}
 void abort(MetalGraph& g){try{g.abort();}catch(const FormatError&) {}}
 }
 std::array<GpuView,18> GdnChunkScratch::views()const{return {projected,convolved,query,key,value,z,alpha,beta_logits,log_decay,beta,raw,gated,prefix,lower,attention,residual,state_a,state_b};}
@@ -43,7 +56,7 @@ GdnChunkScratch allocate_gdn_chunk_scratch(MetalGraph& g,GdnShape s,uint32_t cap
     return {capacity,views[0],views[1],views[2],views[3],views[4],views[5],views[6],views[7],views[8],views[9],views[10],views[11],views[12],views[13],views[14],views[15],views[16],views[17],false};
 }
 void release_gdn_chunk_scratch(MetalGraph& g,const GdnChunkScratch& s){if(s.suballocated)return;for(auto v:s.views())if(v.owner)g.release(v);}
-void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkScratch& s,const GdnState& accepted,const GdnState& candidate,GpuRowsF32 input,GpuRowsF32 output,GdnShape shape,GdnPolicy policy,GdnChunkMode mode,GdnChunkProjection q8,bool legacy_order,bool allow_multiseg,std::span<const GdnSequence> sequences){
+void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkScratch& s,const GdnState& accepted,const GdnState& candidate,GpuRowsF32 input,GpuRowsF32 output,GdnShape shape,GdnPolicy policy,GdnChunkMode mode,GdnChunkProjection q8,bool legacy_order,bool allow_multiseg,std::span<const GdnSequence> sequences,const GdnSequence* checkpoint){
     try{
         need(!legacy_order || mode==GdnChunkMode::fused,"old-order recurrence requires fused chunk scheduling");
 #ifndef TOKSPUR_PRIVATE_GDN_LEGACY_BATCH
@@ -56,7 +69,19 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
         exact(accepted.matrix,gdn_state_count(shape)*4);exact(candidate.matrix,accepted.matrix.bytes);exact(accepted.convolution,gdn_qkv_count(shape)*12);exact(candidate.convolution,accepted.convolution.bytes);
         exact(w.convolution,gdn_qkv_count(shape)*16);exact(w.negative_rates,uint64_t(shape.value_heads)*4);exact(w.dt_bias,w.negative_rates.bytes);exact(w.gains,uint64_t(shape.value_width)*4);need((w.alpha.encoding==0 || w.alpha.encoding==30) && w.beta.encoding==w.alpha.encoding,"GDN alpha/beta must remain F32 or BF16");
         const std::array read{input.view,accepted.matrix,accepted.convolution,w.qkv.view,w.gate.view,w.alpha.view,w.beta.view,w.output.view,w.convolution,w.negative_rates,w.dt_bias,w.gains};
-        std::array<GpuView,21> write{output.view,candidate.matrix,candidate.convolution};std::copy(views.begin(),views.end(),write.begin()+3);std::vector<GpuView> active;for(auto v:write)if(v.owner)active.push_back(v);g.validate_disjoint(read,active);
+        std::array<GpuView,23> write{output.view, candidate.matrix, candidate.convolution};
+        size_t used = 3;
+        for (const auto view : views) if (view.owner) write[used++] = view;
+        if (checkpoint) {
+            need(mode == GdnChunkMode::fused && !legacy_order && sequences.empty() && !g.verify_nax_active() &&
+                 shape.value_width == 128 && input.rows <= s.capacity && checkpoint->rows && checkpoint->rows < input.rows,
+                 "GDN checkpoint requires one unsegmented fused prefill scan and an interior cut");
+            exact(checkpoint->candidate.matrix, accepted.matrix.bytes);
+            exact(checkpoint->candidate.convolution, accepted.convolution.bytes);
+            write[used++] = checkpoint->candidate.matrix;
+            write[used++] = checkpoint->candidate.convolution;
+        }
+        g.validate_disjoint(read, std::span(write).first(used));
         const uint32_t rows=input.rows,raw=uint32_t(gdn_qkv_count(shape)),v=shape.value_heads*shape.value_width;const auto row=[&](GpuView view,uint32_t width){return GpuRowsF32{view,rows,width,uint64_t(width)*4};};
 
         TOKSPUR_OPERATOR_CHECKPOINT(g,"unclassified","before_gdn_projection",{rows,shape.channels,raw,v});
@@ -157,7 +182,20 @@ void encode_gdn_prefill_chunk(MetalGraph& g,const GdnWeights& w,const GdnChunkSc
 #ifdef TOKSPUR_PRIVATE_GDN_LEGACY_BATCH
             if(legacy_order){GdnChunkDispatch d{};d.op=GdnChunkOp::fused;d.params=p;d.buffers[0]=accepted.matrix;d.buffers[1]=s.query;d.buffers[2]=s.key;d.buffers[3]=s.value;d.buffers[4]=s.log_decay;d.buffers[5]=s.beta;d.buffers[6]=candidate.matrix;d.buffers[8]=s.raw;g.gdn_legacy_batch(d);}else
 #endif
-            {p.mode=1u;p.input_stride=uint64_t(shape.key_heads)*128*4;emit(g,GdnChunkOp::fused,p,{{0,accepted.matrix},{1,s.query},{2,s.key},{3,s.value},{4,s.log_decay},{5,s.beta},{6,candidate.matrix},{8,s.raw}});}
+            {
+                p.mode = 1;
+                p.input_stride = uint64_t(shape.key_heads) * 128 * 4;
+                if (checkpoint) {
+                    p.count = checkpoint->rows;
+                    emit(g, GdnChunkOp::fused_checkpoint, p, {{0,accepted.matrix},{1,s.query},
+                        {2,s.key},{3,s.value},{4,s.log_decay},{5,s.beta},{6,candidate.matrix},
+                        {8,s.raw},{9,checkpoint->candidate.matrix}});
+                    copy_checkpoint_history(g, accepted.convolution, s.projected, uint64_t(raw) * 4, *checkpoint);
+                } else {
+                    emit(g, GdnChunkOp::fused, p, {{0,accepted.matrix},{1,s.query},{2,s.key},
+                        {3,s.value},{4,s.log_decay},{5,s.beta},{6,candidate.matrix},{8,s.raw}});
+                }
+            }
         }
         else {auto current=accepted.matrix;uint32_t chunk=0;for(uint32_t offset=0;offset<rows;offset+=64,++chunk){p.offset=offset;p.count=std::min(64u,rows-offset);const auto next=offset+p.count==rows?candidate.matrix:(chunk%2?s.state_b:s.state_a);
             emit(g,GdnChunkOp::prefix64,p,{{0,s.log_decay},{1,s.prefix}});emit(g,GdnChunkOp::coefficients64,p,{{0,s.query},{1,s.key},{2,s.prefix},{3,s.beta},{4,s.lower},{5,s.attention}});

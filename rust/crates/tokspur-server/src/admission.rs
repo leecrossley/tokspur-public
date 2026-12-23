@@ -1606,6 +1606,26 @@ pub(crate) fn admit_chat_for_model(
     context_length: u32,
     qwen4: bool,
 ) -> Result<AdmittedChat> {
+    admit_chat_with_defaults(
+        request,
+        alias,
+        tool_enums,
+        tool_args,
+        context_length,
+        qwen4,
+        true,
+    )
+}
+
+pub(crate) fn admit_chat_with_defaults(
+    request: &Json,
+    alias: &[u8],
+    tool_enums: ToolEnumValidation,
+    tool_args: ToolArgValidation,
+    context_length: u32,
+    qwen4: bool,
+    default_thinking: bool,
+) -> Result<AdmittedChat> {
     let Some((max_request_bytes, _)) = context_request_limits(context_length) else {
         return Err(AdmissionError::Refused(
             "unsupported serving context length",
@@ -1662,7 +1682,7 @@ pub(crate) fn admit_chat_for_model(
         single_tool_call: false,
         stream: false,
         include_usage: false,
-        thinking: true,
+        thinking: default_thinking,
         thinking_budget: None,
         maximum_tokens: 8192,
         stop_sequences: Vec::new(),

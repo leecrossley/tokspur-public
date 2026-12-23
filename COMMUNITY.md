@@ -43,7 +43,7 @@ Set `BENCH_API_KEY` in your shell if the target server requires authentication. 
 
 ## Reproduce the #1 Anubis Qwen4 result
 
-Start a fresh Qwen4 server on tokspur 0.13.0 with Q4_K weights, the BF16 DFlash2 drafter and the speed preset.
+Start a fresh Qwen4 server with Q4_K weights, the BF16 DFlash2 drafter and the speed preset.
 
 ```sh
 tokspur --model qwen4 serve --speed-preset

@@ -601,6 +601,72 @@ DFlash2AdaptiveSelectorProposals dflash2_adaptive_selector_proposals(
     return out;
 }
 
+// Prefill uses the original committed projections. The second ring is
+// private until every position in the inherited window has been submitted.
+struct DFlash2Drafter::PrefillPoint {
+    struct Ring { GpuView key{}, value{}; };
+    std::array<Ring, 5> layers{};
+    std::array<uint32_t, kMaxSlidingWindow> tags{};
+    DFlash2ControllerState controller{};
+    uint64_t charge = 0;
+    // A marker precedes the header (cut < end). Complete snapshots end at their cut.
+    uint32_t cut = 0, end = 0;
+    bool sealed = false;
+
+    static constexpr uint64_t host_bytes() {
+        return sizeof(PrefillPoint) + uint64_t(DFlash2VerifyBudget::kLabels) * sizeof(DFlash2VerifyBudget::Label);
+    }
+    bool recording() const noexcept { return cut && !sealed; }
+    void record(uint32_t start, uint32_t rows) noexcept {
+        for (uint32_t i = 0; i < rows; ++i) tags[(start + i) % kMaxSlidingWindow] = start + i;
+    }
+    bool complete_window() const noexcept {
+        const uint32_t first = cut - std::min(cut, kMaxSlidingWindow);
+        for (uint32_t p = first; p < cut; ++p)
+            if (tags[p % kMaxSlidingWindow] != p) return false;
+        return true;
+    }
+    void seal(uint32_t position) {
+        if (position < cut) return;
+        require(complete_window(), "incomplete DFlash2 prefill window");
+        sealed = true;
+    }
+};
+
+// The active slot lives in the drafter. Every other slot owns an independent
+// pair of rings, including a possibly incomplete prompt snapshot. All Metal
+// allocations stay registered in owned_views_ regardless of the active slot.
+struct DFlash2Drafter::LiveLanes {
+    struct Lane {
+        std::array<PrefillPoint::Ring, 5> layers{};
+        std::array<uint32_t, kMaxSlidingWindow> tags{};
+        DFlash2ControllerState controller{};
+        DFlash2ContextStage pending;
+        std::unique_ptr<PrefillPoint> point;
+        uint32_t position = 0;
+    };
+    static constexpr uint32_t max_count = 4;
+    std::array<std::unique_ptr<Lane>, max_count> inactive{};
+    // Indexed by logical slot. The active ring and pre-header point swap
+    // on selection, while each latest snapshot stays at its fixed index.
+    std::array<std::unique_ptr<PrefillPoint>, max_count> latest{};
+    // Never swapped. This sealed snapshot survives reuse of every lane.
+    PrefillPoint page;
+    uint32_t count = 0, active = 0;
+    uint64_t charge = 0;
+
+    static constexpr size_t extra_views(uint32_t count, uint32_t layers, bool deferred) {
+        return (count - 1) * (4u * layers + uint32_t(deferred)) + (count + 1) * 2u * layers;
+    }
+
+    static constexpr uint64_t host_bytes(uint32_t count, size_t views) {
+        constexpr auto labels = uint64_t(DFlash2VerifyBudget::kLabels) * sizeof(DFlash2VerifyBudget::Label);
+        // sizeof(LiveLanes) includes the inline page, but not its label buffer.
+        return sizeof(LiveLanes) + labels + uint64_t(count - 1) * (sizeof(Lane) + labels + PrefillPoint::host_bytes())
+            + uint64_t(count) * PrefillPoint::host_bytes() + views * sizeof(GpuView);
+    }
+};
+
 void DFlash2ContextStage::prepare(GpuView storage, uint32_t width, uint32_t max_rows, DFlash2TapDtype tap_dtype) {
     require(!storage_.owner && storage.owner && width && width <= 16u * 2560u &&
         (max_rows == 8u || max_rows == 16u) && uint32_t(tap_dtype) <= 1u &&
@@ -1190,6 +1256,414 @@ DFlash2Drafter::~DFlash2Drafter() {
     }
 }
 
+uint64_t DFlash2Drafter::prefill_point_bytes() const {
+    if (prefill_point_) return prefill_point_->charge;
+    return checked_add(ssd_cache_bytes(sliding_window_), PrefillPoint::host_bytes());
+}
+
+void DFlash2Drafter::prepare_prefill_point(uint64_t budget) {
+    require(!prefill_point_ && !context_len_ && !restore_cursor_.active && !ring_faulted_ &&
+            ane_mode_ == DFlash2AneMode::off && num_layers_ == 5 && sliding_window_ == kMaxSlidingWindow,
+            "DFlash2 prefill point requires an empty Metal drafter");
+    require(prefill_point_bytes() <= budget, "DFlash2 prefill point exceeds budget");
+    auto point = std::make_unique<PrefillPoint>();
+    const auto before = gpu_.memory().live_bytes;
+    const auto initial = owned_views_.size();
+    owned_views_.reserve(initial + 2 * num_layers_);
+    const auto reserve = [&](uint64_t bytes) {
+        const auto v = gpu_.zeros(bytes, "DFlash2 prefill point");
+        owned_views_.push_back(v);
+        return v;
+    };
+    try {
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            point->layers[l].key = reserve(layers_[l].ring_k.bytes);
+            point->layers[l].value = reserve(layers_[l].ring_v.bytes);
+        }
+        const auto charged = gpu_.memory().live_bytes - before;
+        point->charge = checked_add(charged, PrefillPoint::host_bytes());
+        require(point->charge <= budget, "actual DFlash2 prefill point allocation exceeds budget");
+        workspace_bytes_ = checked_add(workspace_bytes_, charged);
+    } catch (...) {
+        while (owned_views_.size() > initial) {
+            gpu_.release(owned_views_.back());
+            owned_views_.pop_back();
+        }
+        throw;
+    }
+    prefill_point_ = std::move(point);
+}
+
+uint64_t DFlash2Drafter::live_lane_bytes(uint32_t count) const {
+    require(count >= 2 && count <= LiveLanes::max_count, "DFlash2 live lanes require two to four slots");
+    if (live_lanes_) {
+        require(live_lanes_->count == count, "DFlash2 live lane count changed");
+        return live_lanes_->charge;
+    }
+    auto per_lane = checked_mul(2u, ssd_cache_bytes(sliding_window_));
+    if (defer_context_) {
+        // Match the graph's admission charge for each separate staging buffer.
+        const auto page = uint64_t(getpagesize());
+        const auto pages = checked_add(pending_context_.storage().bytes, page - 1) / page;
+        per_lane = checked_add(per_lane, checked_mul(pages, page));
+    }
+    const auto views = LiveLanes::extra_views(count, num_layers_, defer_context_);
+    // One page per worker and one independent latest checkpoint per slot.
+    const auto snapshots = checked_mul(count + 1, ssd_cache_bytes(sliding_window_));
+    const auto gpu_bytes = checked_add(checked_mul(count - 1, per_lane), snapshots);
+    return checked_add(gpu_bytes, LiveLanes::host_bytes(count, views));
+}
+
+uint64_t DFlash2Drafter::prepare_live_lanes(uint32_t count, uint64_t byte_budget) {
+    require(!live_lanes_ && prefill_point_ && !prefill_point_->cut && !context_len_ &&
+            !pending_context_.rows() && !restore_cursor_.active && !ring_faulted_ &&
+            ane_mode_ == DFlash2AneMode::off && !prompt_weight_.owner && !measured_budget_,
+            "DFlash2 live lanes require an empty Metal drafter with a prefill point and static vocabulary");
+    require(live_lane_bytes(count) <= byte_budget, "DFlash2 live lanes exceed budget");
+    static_cast<void>(gpu_.last_profile());
+    auto lanes = std::make_unique<LiveLanes>();
+    lanes->count = count;
+    const auto initial = owned_views_.size();
+    const auto capacity = owned_views_.capacity();
+    const auto extra_views = LiveLanes::extra_views(count, num_layers_, defer_context_);
+    owned_views_.reserve(initial + extra_views);
+    const auto before = gpu_.memory().live_bytes;
+    const auto reserve = [&](uint64_t bytes) {
+        const auto view = gpu_.zeros(bytes, "DFlash2 live lane");
+        owned_views_.push_back(view);
+        return view;
+    };
+    const auto fill = [&](auto& bank) {
+        bank.tags.fill(kInvalidRingPos);
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            bank.layers[l].key = reserve(layers_[l].ring_k.bytes);
+            bank.layers[l].value = reserve(layers_[l].ring_v.bytes);
+        }
+    };
+    try {
+        for (uint32_t i = 1; i < count; ++i) {
+            auto& slot = lanes->inactive[i];
+            slot = std::make_unique<LiveLanes::Lane>();
+            fill(*slot);
+            if (defer_context_) {
+                slot->pending.prepare(reserve(pending_context_.storage().bytes),
+                                      uint32_t(target_layer_ids_.size()) * hidden_size_, checkpoint_block_size_, tap_dtype_);
+            }
+            slot->point = std::make_unique<PrefillPoint>();
+            const auto start = gpu_.memory().live_bytes;
+            fill(*slot->point);
+            slot->point->charge = checked_add(gpu_.memory().live_bytes - start, PrefillPoint::host_bytes());
+        }
+        uint64_t extra_labels = 0;
+        const auto prepare_snapshot = [&](PrefillPoint& point) {
+            auto& labels = point.controller.verify_budget.labels_;
+            labels.reserve(DFlash2VerifyBudget::kLabels);
+            const auto surplus = checked_mul(labels.capacity() - DFlash2VerifyBudget::kLabels,
+                                             sizeof(DFlash2VerifyBudget::Label));
+            extra_labels = checked_add(extra_labels, surplus);
+            const auto start = gpu_.memory().live_bytes;
+            fill(point);
+            point.charge = checked_add(gpu_.memory().live_bytes - start,
+                                       checked_add(PrefillPoint::host_bytes(), surplus));
+        };
+        prepare_snapshot(lanes->page);
+        for (uint32_t i = 0; i < count; ++i) {
+            lanes->latest[i] = std::make_unique<PrefillPoint>();
+            prepare_snapshot(*lanes->latest[i]);
+        }
+        const auto gpu_bytes = gpu_.memory().live_bytes - before;
+        const auto views = std::max(extra_views, owned_views_.capacity() - capacity);
+        lanes->charge = checked_add(gpu_bytes, checked_add(LiveLanes::host_bytes(count, views), extra_labels));
+        require(lanes->charge <= byte_budget, "actual DFlash2 live lane allocation exceeds budget");
+        workspace_bytes_ = checked_add(workspace_bytes_, gpu_bytes);
+    } catch (...) {
+        while (owned_views_.size() > initial) {
+            gpu_.release(owned_views_.back());
+            owned_views_.pop_back();
+        }
+        throw;
+    }
+    live_lanes_ = std::move(lanes);
+    reset_controller_state();
+    seal_execution_configuration();
+    return live_lanes_->charge;
+}
+
+void DFlash2Drafter::select_live_lane(uint32_t slot) {
+    require(live_lanes_ && slot < live_lanes_->count, "invalid DFlash2 live lane");
+    auto& lanes = *live_lanes_;
+    if (slot == lanes.active) return;
+    require(!restore_cursor_.active && !ring_faulted_ && !measured_budget_,
+            "DFlash2 live lane switch requires a healthy drafter");
+    static_cast<void>(gpu_.last_profile());
+    auto& next = *lanes.inactive[slot];
+    // Partial prefill may have skipped rows. Once a verification suffix has
+    // been staged, all earlier rows in its attention window must be resident.
+    const auto ready = [&](const DFlash2ContextStage& pending, uint32_t position,
+                           const auto& tags, const PrefillPoint& point) {
+        if (!pending.rows()) return true;
+        if (!defer_context_ || !pending.storage().owner || pending.tap_dtype() != tap_dtype_ ||
+            point.recording() || pending.rows() > checkpoint_block_size_ || pending.rows() > position ||
+            pending.start() != position - pending.rows()) return false;
+        for (uint32_t p = position - std::min(position, sliding_window_); p < pending.start(); ++p) {
+            if (tags[p % sliding_window_] != p) return false;
+        }
+        return true;
+    };
+    require(ready(pending_context_, context_len_, ring_slot_pos_, *prefill_point_) &&
+            ready(next.pending, next.position, next.tags, *next.point),
+            "incomplete DFlash2 live lane pending context");
+    for (uint32_t l = 0; l < num_layers_; ++l) {
+        std::swap(layers_[l].ring_k, next.layers[l].key);
+        std::swap(layers_[l].ring_v, next.layers[l].value);
+    }
+    ring_slot_pos_.swap(next.tags);
+    std::swap(context_len_, next.position);
+    std::swap(pending_context_, next.pending);
+    std::swap(verify_budget_, next.controller.verify_budget);
+    std::swap(consecutive_full_accepts_, next.controller.consecutive_full_accepts);
+    std::swap(optimistic_burst_, next.controller.optimistic_burst);
+    prefill_point_.swap(next.point);
+    lanes.inactive[lanes.active] = std::move(lanes.inactive[slot]);
+    lanes.active = slot;
+}
+
+BatchResult DFlash2Drafter::begin_prefill_point(uint32_t cut, uint32_t end) {
+    require(prefill_point_ && !prefill_point_->cut && context_len_ <= cut && cut > 0 &&
+            cut < end && end - cut <= 7 && end <= max_context_ && ring_window_clean(),
+            "invalid DFlash2 prefill point or dirty inherited context");
+    auto& point = *prefill_point_;
+    point.controller = controller_state();
+    point.tags.fill(kInvalidRingPos);
+    BatchResult pre{};
+    const uint32_t first = cut - std::min(cut, sliding_window_);
+    if (context_len_ > first) {
+        // The saved state must own all taps before the worker reuses them.
+        // Materialize a pending suffix using its unmodified projection size.
+        pre = flush_context();
+        require(ring_window_clean(), "unmaterialized DFlash2 prefill prefix");
+        if (live_lanes_) {
+            // A child starts with a non-empty window. Keep its checkpoint
+            // on Metal even when the assistant marker is in a later packet.
+            copy_live_window(point, false);
+        } else {
+            std::array<GraphCopy, 10> copies{};
+            for (uint32_t l = 0; l < num_layers_; ++l) {
+                copies[2*l] = {layers_[l].ring_k, point.layers[l].key};
+                copies[2*l+1] = {layers_[l].ring_v, point.layers[l].value};
+            }
+            gpu_.copy(copies);
+        }
+        point.record(first, context_len_ - first);
+    }
+    point.cut = cut;
+    point.end = end;
+    point.seal(context_len_);
+    return pre;
+}
+
+uint32_t DFlash2Drafter::prefill_point_position() const noexcept {
+    return prefill_point_ && prefill_point_->sealed && prefill_point_->cut < prefill_point_->end
+        ? prefill_point_->cut : 0;
+}
+
+void DFlash2Drafter::discard_prefill_point() noexcept {
+    invalidate_latest_after(0);
+    if (prefill_point_) {
+        prefill_point_->cut = prefill_point_->end = 0;
+        prefill_point_->sealed = false;
+        prefill_point_->controller = {};
+    }
+}
+
+uint32_t DFlash2Drafter::restore_prefill_point() {
+    const auto cut = prefill_point_position();
+    require(cut && cut <= context_len_ && !ring_faulted_ && !restore_cursor_.active,
+            "missing or stale DFlash2 prefill point");
+    static_cast<void>(gpu_.last_profile()); // Require a drained graph before exchanging its buffers.
+    auto& point = *prefill_point_;
+    pending_context_.clear();
+    for (uint32_t l = 0; l < num_layers_; ++l) {
+        std::swap(layers_[l].ring_k, point.layers[l].key);
+        std::swap(layers_[l].ring_v, point.layers[l].value);
+    }
+    ring_slot_pos_ = point.tags;
+    context_len_ = cut;
+    set_controller_state(std::move(point.controller));
+    discard_prefill_point();
+    return cut;
+}
+
+void DFlash2Drafter::copy_live_window(const PrefillPoint& point, bool restoring) {
+    // Copy every physical slot unchanged. This preserves wrapped keys and
+    // both contiguous and transposed values without reprojecting any rows.
+    // Keep the ring on Metal. A host memcpy touches the entire saved
+    // window between the recurrent restore and the first draft.
+    const auto copy = [&](GpuView active, GpuView saved) {
+        if (restoring) gpu_.copy_words(saved, active);
+        else gpu_.copy_words(active, saved);
+    };
+    gpu_.begin();
+    try {
+        for (uint32_t l = 0; l < num_layers_; ++l) {
+            const auto& saved = point.layers[l];
+            copy(layers_[l].ring_k, saved.key);
+            copy(layers_[l].ring_v, saved.value);
+        }
+        static_cast<void>(gpu_.submit());
+    } catch (...) {
+        try { gpu_.abort(); } catch (const FormatError&) {}
+        throw;
+    }
+}
+
+void DFlash2Drafter::capture_live_repeat_point() {
+    require(live_lanes_ && prefill_point_ && !prefill_point_->cut && context_len_ &&
+            context_len_ <= max_context_ && !pending_context_.rows() && ring_window_clean(),
+            "DFlash2 repeat capture requires a free point and a materialized live prompt");
+    auto& point = *prefill_point_;
+    auto controller = controller_state();
+    copy_live_window(point, false);
+    point.controller = std::move(controller);
+    point.tags = ring_slot_pos_;
+    point.cut = point.end = context_len_;
+    point.sealed = true;
+}
+
+uint32_t DFlash2Drafter::live_repeat_point_position() const noexcept {
+    if (!live_lanes_ || !prefill_point_ || ring_faulted_ || restore_cursor_.active) return 0;
+    const auto& point = *prefill_point_;
+    if (!point.sealed || !point.cut || point.cut != point.end ||
+        point.cut > context_len_ || point.cut > max_context_) return 0;
+    return point.complete_window() ? point.cut : 0;
+}
+
+void DFlash2Drafter::capture_live_page() {
+    require(live_lanes_ && !live_lanes_->page.sealed &&
+            prefill_point_ && (!prefill_point_->cut ||
+                (prefill_point_->recording() && context_len_ < prefill_point_->cut)) &&
+            context_len_ >= 2048 && context_len_ % 512 == 0 && context_len_ <= max_context_ &&
+            ane_mode_ == DFlash2AneMode::off && !pending_context_.rows() && ring_window_clean(),
+            "DFlash2 page requires a free bank and a materialized live input boundary");
+    capture_live_window(live_lanes_->page);
+}
+
+void DFlash2Drafter::capture_live_window(PrefillPoint& point) {
+    require(verify_budget_.label_count() <= point.controller.verify_budget.labels_.capacity(),
+            "DFlash2 snapshot controller exceeds its label storage");
+    static_cast<void>(gpu_.last_profile());
+    // A failed replacement must not leave the old frontier pointing at a
+    // partially overwritten bank. Publish only after all Metal copies drain.
+    point.sealed = false;
+    point.cut = point.end = 0;
+    point.controller.verify_budget = verify_budget_;
+    point.controller.consecutive_full_accepts = consecutive_full_accepts_;
+    point.controller.optimistic_burst = optimistic_burst_;
+    copy_live_window(point, false);
+    point.tags = ring_slot_pos_;
+    point.cut = point.end = context_len_;
+    point.sealed = true;
+}
+
+void DFlash2Drafter::capture_live_latest_point() {
+    require(live_lanes_ && prefill_point_position() && prefill_point_->end <= context_len_ &&
+            context_len_ <= max_context_ && ane_mode_ == DFlash2AneMode::off && ring_window_clean(),
+            "DFlash2 latest capture requires a healthy live parent with a sealed prompt");
+    const auto rows = pending_context_.rows();
+    if (rows) {
+        require(defer_context_ && rows <= checkpoint_block_size_ && rows <= context_len_ &&
+                pending_context_.start() == context_len_ - rows, "invalid DFlash2 latest pending suffix");
+        static_cast<void>(gpu_.last_profile());
+        // The ordinary next draft projects exactly this span before reading
+        // the ring. Drain it once here, without merging in a child suffix or
+        // changing context_len_, the controller, or the pre-header point.
+        static_cast<void>(flush_context());
+        require(ring_window_clean() && !pending_context_.rows(), "incomplete DFlash2 latest window");
+    }
+    capture_live_window(*live_lanes_->latest[live_lanes_->active]);
+}
+
+uint32_t DFlash2Drafter::live_latest_point_position() const noexcept {
+    if (!live_lanes_ || !prefill_point_position() || ring_faulted_ || restore_cursor_.active) return 0;
+    const auto& point = *live_lanes_->latest[live_lanes_->active];
+    return point.sealed && point.cut == point.end && point.cut >= prefill_point_->end &&
+        point.cut <= context_len_ && point.complete_window() ? point.cut : 0;
+}
+
+void DFlash2Drafter::invalidate_latest_after(uint32_t position) noexcept {
+    if (!live_lanes_) return;
+    auto& point = *live_lanes_->latest[live_lanes_->active];
+    if (position >= point.cut) return;
+    point.sealed = false;
+    point.cut = point.end = 0;
+    point.controller.verify_budget.reset(); // Keep the precharged label storage.
+}
+
+uint32_t DFlash2Drafter::live_page_position() const noexcept {
+    if (!live_lanes_ || ring_faulted_ || restore_cursor_.active || ane_mode_ != DFlash2AneMode::off) return 0;
+    const auto& page = live_lanes_->page;
+    return page.sealed && page.cut == page.end && page.cut >= 2048 && page.cut % 512 == 0 &&
+        page.cut <= max_context_ && page.complete_window() ? page.cut : 0;
+}
+
+uint32_t DFlash2Drafter::restore_live_page() {
+    const auto cut = live_page_position();
+    require(cut && prefill_point_, "missing DFlash2 live page");
+    restore_live_window(live_lanes_->page);
+    discard_prefill_point();
+    return cut;
+}
+
+void DFlash2Drafter::discard_live_page() noexcept {
+    if (!live_lanes_) return;
+    auto& page = live_lanes_->page;
+    page.sealed = false;
+    page.cut = page.end = 0;
+    page.controller.verify_budget.reset(); // Keep the reserved label storage.
+}
+
+void DFlash2Drafter::restore_live_window(const PrefillPoint& point) {
+    static_cast<void>(gpu_.last_profile()); // Require a drained graph before overwriting the active ring.
+    // A restored controller can have more labels than this lane's last
+    // controller. Reserve the charged storage before touching the ring.
+    verify_budget_.labels_.reserve(point.controller.verify_budget.label_count());
+    DFlash2RingWriteFailureGuard write_guard{*this};
+    copy_live_window(point, true);
+    pending_context_.clear();
+    ring_slot_pos_ = point.tags;
+    context_len_ = point.cut;
+    verify_budget_ = point.controller.verify_budget;
+    consecutive_full_accepts_ = point.controller.consecutive_full_accepts;
+    optimistic_burst_ = point.controller.optimistic_burst;
+    write_guard.disarm();
+}
+
+uint32_t DFlash2Drafter::restore_live_repeat_point() {
+    const auto cut = live_repeat_point_position();
+    require(cut, "missing or stale DFlash2 live repeat point");
+    restore_live_window(*prefill_point_);
+    return cut;
+}
+
+uint64_t DFlash2Drafter::inherit_live_prompt(uint32_t parent_slot, uint32_t cut, bool latest) {
+    require(live_lanes_ && parent_slot < live_lanes_->count && parent_slot != live_lanes_->active &&
+            prefill_point_ && !prefill_point_->cut && !context_len_ && !pending_context_.rows() &&
+            !restore_cursor_.active && !ring_faulted_, "DFlash2 prompt inheritance requires a fresh live child");
+    const auto& parent = live_lanes_->inactive[parent_slot];
+    require(parent && parent->point, "missing DFlash2 live parent");
+    // Neither selector reads the parent's mutable ring. That window can
+    // have advanced, wrapped, or deferred its newest rows since capture.
+    const auto& prompt = *parent->point;
+    const auto& point = latest ? *live_lanes_->latest[parent_slot] : prompt;
+    require(prompt.sealed && prompt.cut && prompt.cut < prompt.end && prompt.end - prompt.cut <= 7 &&
+            (!latest || (prompt.end <= cut && point.end == cut)) && point.sealed && point.cut == cut &&
+            point.end <= parent->position && parent->position <= max_context_ && point.complete_window(),
+            "missing or stale DFlash2 live prompt point");
+    const auto bytes = ssd_cache_bytes(sliding_window_);
+    restore_live_window(point);
+    return bytes;
+}
+
 void DFlash2Drafter::drain_staged_ane_prime() noexcept {
     if (ane_staged_future_.valid()) {
         try { ane_staged_future_.wait(); } catch (...) {}
@@ -1234,6 +1708,8 @@ void DFlash2Drafter::mark_ring_slots_valid(uint32_t start_position, uint32_t row
 }
 
 void DFlash2Drafter::latch_ring_write_fault() noexcept {
+    discard_prefill_point();
+    discard_live_page();
     drain_staged_ane_prime();
     try { gpu_.abort(); } catch (...) {}
     restore_cursor_ = {};
@@ -1252,6 +1728,7 @@ void DFlash2Drafter::maybe_clear_ring_fault_on_full_window() noexcept {
 }
 
 void DFlash2Drafter::reset() noexcept {
+    discard_prefill_point();
     drain_staged_ane_prime();
     context_len_ = 0;
     restore_cursor_ = {};
@@ -1311,6 +1788,7 @@ bool DFlash2Drafter::read_ssd_cache_span(uint64_t offset, std::span<std::byte> t
 }
 
 bool DFlash2Drafter::write_ssd_cache_span(uint32_t first, uint32_t rows, uint64_t offset, std::span<const std::byte> source) {
+    discard_prefill_point();
     const auto fail_active_restore = [&]() noexcept -> bool {
         if (restore_cursor_.active) {
             restore_cursor_ = {};
@@ -1378,6 +1856,8 @@ bool DFlash2Drafter::write_ssd_cache_span(uint32_t first, uint32_t rows, uint64_
 void DFlash2Drafter::truncate(uint32_t position) {
     require(!restore_cursor_.active, "DFlash2 checkpoint restore is incomplete");
     require(position <= context_len_, "cannot extend DFlash2 context via truncate");
+    if (prefill_point_ && (prefill_point_->recording() || position < prefill_point_->cut)) discard_prefill_point();
+    invalidate_latest_after(position);
     context_len_ = position;
     invalidate_ring_positions_from(position);
     pending_context_.truncate(position);
@@ -1602,7 +2082,8 @@ BatchResult DFlash2Drafter::await_staged_ane_prime() {
     return pre;
 }
 
-void DFlash2Drafter::encode_context_commit_chunk(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position) {
+void DFlash2Drafter::encode_context_commit_chunk(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position,
+                                                   PrefillPoint* destination) {
     if (ane_mode_ != DFlash2AneMode::off) {
         encode_ane_context_kv_scatter(ane_prime32_out_view_, 32u, rows, start_position);
         return;
@@ -1635,13 +2116,17 @@ void DFlash2Drafter::encode_context_commit_chunk(GpuView captured_target_hidden,
         }
         for (uint32_t l = 0; l < num_layers_; ++l) {
             const auto l_slice = gpu_.slice(prime_kv_, uint64_t(l) * kv_chunk_bytes, kv_chunk_bytes);
-            gpu_.dflash2_context_kv_write(l_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
+            gpu_.dflash2_context_kv_write(l_slice, layers_[l].qk_norm_freq,
+                destination ? destination->layers[l].key : layers_[l].ring_k,
+                destination ? destination->layers[l].value : layers_[l].ring_v,
                 rows, start_position, sliding_window_, rms_eps_, kv_heads_);
         }
     } else {
         for (uint32_t l = 0; l < num_layers_; ++l) {
             dense_proj(layers_[l].kv_proj, hid_rows, kv_rows, false);
-            gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
+            gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq,
+                destination ? destination->layers[l].key : layers_[l].ring_k,
+                destination ? destination->layers[l].value : layers_[l].ring_v,
                 rows, start_position, sliding_window_, rms_eps_, kv_heads_);
         }
     }
@@ -1649,6 +2134,7 @@ void DFlash2Drafter::encode_context_commit_chunk(GpuView captured_target_hidden,
 
 void DFlash2Drafter::stage_context_commit(GpuView captured_target_hidden, uint32_t rows, uint32_t start_position) {
     require(!restore_cursor_.active, "DFlash2 checkpoint restore is incomplete");
+    require(!prefill_point_ || !prefill_point_->recording(), "cannot defer input during DFlash2 prefill capture");
     require(defer_context_, "DFlash2 deferred context is not enabled");
     require(rows > 0 && rows <= checkpoint_block_size_, "DFlash2 stage_context_commit row count exceeds block capacity");
     require(start_position == context_len_, "DFlash2 context continuity mismatch in stage_context_commit");
@@ -1708,6 +2194,14 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
     const uint32_t target_concat = uint32_t(target_layer_ids_.size()) * hidden_size_;
     const uint64_t row_bytes = uint64_t(target_concat) * dflash2_tap_element_bytes(tap_dtype_);
     require(captured_target_hidden.bytes >= uint64_t(rows) * row_bytes, "DFlash2 captured target hidden buffer too small");
+    auto* point = prefill_point_ && prefill_point_->recording() ? prefill_point_.get() : nullptr;
+    if (point) {
+        require(start_position == context_len_ && start_position < point->cut &&
+                rows <= point->end - start_position && remaining_after <= point->end - start_position - rows,
+                "DFlash2 prefill point requires contiguous input within the declared prompt");
+    } else if (prefill_point_ && start_position < prefill_point_->cut) {
+        discard_prefill_point();
+    }
     const auto plan = dflash2_context_commit_plan(rows, remaining_after, sliding_window_);
     BatchResult total{};
     if (plan.discard_pending) {
@@ -1717,7 +2211,37 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
         total = flush_context();
     }
     if (start_position < context_len_) {
+        invalidate_latest_after(start_position);
         invalidate_ring_positions_from(start_position);
+    }
+    struct ScopeGuard {
+        MetalGraph& g;
+        ~ScopeGuard() { try { g.set_dflash2_scope(false); } catch (...) {} }
+    };
+    // The parent's last window can skip up to seven taps that are still
+    // needed at the cut. Project only these previously unprojected rows,
+    // while this packet's tap storage is valid, even on an all-skipped call.
+    // Never move the parent's first row or change its projection geometry.
+    if (point && plan.keep_from) {
+        const auto gap = dflash2_prefill_span(point->cut, sliding_window_, start_position, plan.keep_from);
+        if (gap.count) {
+            require(gap.count <= point->end - point->cut && gap.count <= priming_cap_,
+                    "DFlash2 prefill point exceeded its omitted-row bound");
+            const auto input = gpu_.slice(captured_target_hidden, gap.offset * row_bytes, gap.count * row_bytes);
+            const auto pos = start_position + gap.offset;
+            DFlash2RingWriteFailureGuard repair{*this};
+            gpu_.begin();
+            ScopeGuard guard{gpu_};
+            gpu_.set_dflash2_scope(true);
+            encode_context_commit_chunk(input, gap.count, pos, point);
+            const auto part = gpu_.submit();
+            total.dispatches += part.dispatches;
+            total.gpu_ms += part.gpu_ms;
+            total.wall_ms += part.wall_ms;
+            total.capture_executes += part.capture_executes;
+            point->record(pos, gap.count);
+            repair.disarm();
+        }
     }
     const uint32_t kept_rows = rows - plan.keep_from;
     if (kept_rows == 0u) {
@@ -1727,10 +2251,6 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
     const uint32_t write_start = start_position + plan.keep_from;
     DFlash2RingWriteFailureGuard write_guard{*this};
     invalidate_ring_slots(write_start, kept_rows);
-    struct ScopeGuard {
-        MetalGraph& g;
-        ~ScopeGuard() { try { g.set_dflash2_scope(false); } catch (...) {} }
-    };
 
     if (ane_mode_ != DFlash2AneMode::off) {
         const auto add_batch = [&](const BatchResult& part) {
@@ -1894,6 +2414,21 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
         const GpuRowsF32 hid_rows{hid_slice, chunk, hidden_size_, uint64_t(hidden_size_) * sizeof(float)};
         const GpuRowsF32 kv_rows{kv_slice, chunk, 2 * kv_width(), uint64_t(2 * kv_width()) * sizeof(float)};
 
+        // RoPE/normalization reduce one row at a time. Scatter a subview of
+        // the original projection, with its original absolute position, into
+        // the point before prime_kv_ is reused by the next layer.
+        const auto saved = point ? dflash2_prefill_span(point->cut, sliding_window_, pos, chunk)
+                                 : DFlash2PrefillSpan{};
+        const auto write_layer = [&](uint32_t l) {
+            gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
+                chunk, pos, sliding_window_, rms_eps_, kv_heads_);
+            if (saved.count) {
+                const auto source = gpu_.slice(kv_slice, saved.offset * kv_rows.stride_bytes,
+                                                saved.count * kv_rows.stride_bytes);
+                gpu_.dflash2_context_kv_write(source, layers_[l].qk_norm_freq, point->layers[l].key,
+                    point->layers[l].value, saved.count, pos + saved.offset, sliding_window_, rms_eps_, kv_heads_);
+            }
+        };
         TOKSPUR_OPERATOR_CONTEXT(gpu_, "dflash2_context", -1, pos, chunk);
         gpu_.begin();
         ScopeGuard guard{gpu_};
@@ -1908,8 +2443,7 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
             gpu_.rms_rows(proj_rows, hidden_norm_, hid_rows, hidden_size_, rms_eps_, true);
             for (uint32_t l = 0; l < num_layers_; ++l) {
                 dense_proj(layers_[l].kv_proj, hid_rows, kv_rows, false);
-                gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
-                    chunk, pos, sliding_window_, rms_eps_, kv_heads_);
+                write_layer(l);
             }
         } else {
             if (tap_dtype_ == DFlash2TapDtype::bf16) {
@@ -1921,8 +2455,7 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
             const bool can_reuse = gpu_.prefill_dense_nax();
             for (uint32_t l = 0; l < num_layers_; ++l) {
                 gpu_.dense_mm_q8(PrefillWeightLayout::q8_lanes_v1, layers_[l].kv_proj, hid_rows, kv_rows, can_reuse && l > 0u);
-                gpu_.dflash2_context_kv_write(kv_slice, layers_[l].qk_norm_freq, layers_[l].ring_k, layers_[l].ring_v,
-                    chunk, pos, sliding_window_, rms_eps_, kv_heads_);
+                write_layer(l);
             }
         }
         TOKSPUR_OPERATOR_CHECKPOINT(gpu_, "dflash2", "commit_context_chunk", {chunk, target_concat, hidden_size_, num_layers_});
@@ -1931,9 +2464,11 @@ BatchResult DFlash2Drafter::commit_context(GpuView captured_target_hidden, uint3
         total.wall_ms += part.wall_ms;
         total.gpu_ms += part.gpu_ms;
         total.capture_executes += part.capture_executes;
+        if (saved.count) point->record(pos + saved.offset, saved.count);
         offset += chunk;
     }
 
+    if (point) point->seal(start_position + rows);
     mark_ring_slots_valid(write_start, kept_rows);
     context_len_ = start_position + rows;
     maybe_clear_ring_fault_on_full_window();

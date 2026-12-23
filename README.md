@@ -11,7 +11,7 @@ Use Qwen in Claude Code, Codex CLI or your editor. Ask about your codebase. Chec
 
 **The full 177B Flash-Next model fits on a 128 GB Mac.** In our [million-token test](#flash-next-with-a-million-tokens) on a 128 GB M5 Max, the v0.13.0 candidate answered 208 questions in **24m 24s**, down from **55m 10s** in v0.12.0. It got **14 more answers right**.
 
-[Install v0.13.0](#install-in-seconds) | [Choose a model](#choose-a-model) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it)
+[Install tokspur](#install-in-seconds) | [Choose a model](#choose-a-model) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it)
 
 ## Choose a model
 
@@ -33,7 +33,7 @@ tokspur --version
 tokspur doctor
 ```
 
-Already installed? Run `tokspur update` and restart your server. Use `tokspur verify-build` to check the [signed release](https://github.com/san-digital/tokspur/releases/tag/v0.13.0).
+Already installed? Run `tokspur update` and restart your server. Use `tokspur verify-build` to check the [signed release](https://github.com/san-digital/tokspur/releases/latest).
 
 Once you’ve downloaded the model, you can run it offline. Your editor or agent may use its own online services. [Privacy and update settings](https://tokspur.com/privacy/)
 
@@ -44,7 +44,7 @@ tokspur --model qwen4 pull --dflash2
 tokspur --model qwen4 serve --speed-preset
 ```
 
-Leave the server running and [connect your client](#connect-a-client) in another terminal. DFlash2 suggests up to 7 tokens at once. Qwen4 checks them together. The speed preset also keeps repeated prompts in memory so your agent can reuse the code you’ve already sent.
+Leave the server running and [connect your client](#connect-a-client) in another terminal. DFlash2 suggests up to 7 tokens at once. Qwen4 checks them together. With the speed preset, you can send the same code with a different question. Qwen4 and Flash-Next can reuse the part they’ve already read.
 
 For full 248,320-token draft coverage across every script, start with `tokspur --model qwen4 serve --drafter dflash2 --shared-prefix-cache`.
 
@@ -173,7 +173,7 @@ On a physical 64 GB M1 Max running Metal 3.2, Qwen4 matched all `3,872/3,872` re
 
 ### Do the answers repeat?
 
-We fixed a timing issue that could change replies at temperature zero. We ran the signed release twice from a fresh start on a 128 GB M5 Max. With the DFlash2 speed preset, [both models repeated all 50 replies](https://tokspur.com/results/#repeatability) byte for byte.
+We fixed a timing issue that could change replies at temperature zero. We ran the signed v0.13.0 release twice from a fresh start on a 128 GB M5 Max. With the DFlash2 speed preset, [both models repeated all 50 replies](https://tokspur.com/results/#repeatability) byte for byte.
 
 ## Manage tokspur
 

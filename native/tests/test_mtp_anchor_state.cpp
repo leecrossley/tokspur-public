@@ -109,6 +109,15 @@ void generation_lifetime() {
     check(final_budget.finish(2, 402, false) && !final_budget.active() && !final_budget.pending(402), "final budget retained an invisible bonus");
     const auto command = mtp_generation_command(Json(Json::Object{{"id", Json::integer(4)}, {"begin", Json(true)}, {"remaining", Json::integer(8)}}));
     check(command.id == 4 && command.begin && command.remaining == 8 && !command.abort, "generation packet parsing changed identity");
+    const auto cancel = mtp_generation_command(parse_json(R"({"id":4,"abort":true})"));
+    check(command.allowed_during_peer_prefill(false, 0, 1, 2) &&
+          cancel.allowed_during_peer_prefill(false, 0, 0, 0), "peer decode or cancellation refused");
+    check(!command.allowed_during_peer_prefill(false, 0, 0, 0) &&
+          !command.allowed_during_peer_prefill(false, 1, 1, 2) &&
+          !cancel.allowed_during_peer_prefill(true, 0, 0, 0) &&
+          !cancel.allowed_during_peer_prefill(false, 1, 0, 0) &&
+          !cancel.allowed_during_peer_prefill(false, 0, 1, 0) &&
+          !cancel.allowed_during_peer_prefill(false, 0, 0, 1), "staged peer allowed unrelated work");
     for (const auto text : {"{}", "{\"id\":0,\"abort\":true}", "{\"id\":1,\"abort\":false}",
          "{\"id\":1,\"begin\":true,\"remaining\":0}", "{\"id\":1,\"begin\":true,\"remaining\":32769}",
          "{\"id\":1,\"abort\":true,\"remaining\":1}", "{\"id\":1,\"begin\":true,\"other\":1}"})

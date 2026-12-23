@@ -9,6 +9,7 @@
 #error "Task4 private target wiring requires the existing full-vector trace component"
 #endif
 #include "tokspur/resident_rows.hpp"
+#include "tokspur/prefill_partition.hpp"
 #include "tokspur/agent_lookup.hpp"
 #include "tokspur/carrier_phase.hpp"
 #include "tokspur/carrier_cost_replay.hpp"
@@ -18,6 +19,7 @@
 #include <exception>
 #include "tokspur/worker_identity.hpp"
 #include "tokspur/stack.hpp"
+#include "tokspur/checkpoint_bytes.hpp"
 #include "tokspur/shared_prefix_restore.hpp"
 #include "tokspur/memory_guard.hpp"
 #include "tokspur/shared_prefix_eviction.hpp"
@@ -1397,10 +1399,17 @@ struct Request {
 #endif
             ;
     }
-    template<class Anchor> bool exact_retry_match(const Anchor& lane) const {
-        return retry_prompt.has_value() && lane.retry_boundary && lane.has_logits &&
-            (!lane_prompt.empty() || packet_emits_logits()) &&
-            lane.tokens == (lane_prompt.empty() ? tokens : lane_prompt);
+    template<class Anchor> bool exact_retry_match(
+        const Anchor& lane, size_t ceiling = std::numeric_limits<size_t>::max()) const {
+        if (lane.tokens.size() > ceiling) return false;
+        if (!retry_prompt.has_value() || !lane.has_logits ||
+            (lane_prompt.empty() && !packet_emits_logits())) return false;
+        // An ordinary greedy repeat can use a complete prompt we parked
+        // before decoding. Keep generated continuations out of this path.
+        // The restore starts a fresh stream with the incoming seed.
+        const bool repeat = !*retry_prompt && lane.prompt_boundary &&
+            sampling.policy.temperature == 0.0 && sampling.compatible_lane(lane.lane_sampling, true);
+        return (lane.retry_boundary || repeat) && lane.tokens == (lane_prompt.empty() ? tokens : lane_prompt);
     }
     ParkedMatch parked_match(std::span<const uint32_t> prefix, bool has_logits, const TargetSampling& saved) const {
         const auto& prompt = lane_prompt.empty() ? tokens : lane_prompt;
@@ -1421,12 +1430,13 @@ template<class Anchor> struct ParkedLanes {
         bytes = 0;
         return released;
     }
-    std::pair<size_t, ParkedMatch> find(const Request& job) const {
+    std::pair<size_t, ParkedMatch> find(const Request& job, size_t ceiling) const {
         size_t best = lanes.size();
         ParkedMatch match = ParkedMatch::miss;
         bool ambiguous_seed = false;
         for (size_t i = 0; i < lanes.size(); ++i) {
             const auto& lane = lanes[i];
+            if (lane.tokens.size() > ceiling) continue;
             if (best != lanes.size() && lane.tokens.size() < lanes[best].tokens.size()) continue;
             const auto candidate = job.parked_match(lane.tokens, lane.has_logits, lane.lane_sampling);
             if (candidate == ParkedMatch::miss) continue;
@@ -1591,7 +1601,10 @@ Request request(const Json& data, uint32_t position, uint32_t current_splits, ui
         , "mtp_generation", "plain_start_frames"
 #endif
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-        , "prefill_final"
+        , "prefill_final", "retain_live_prompt"
+#if defined(TOKSPUR_PRIVATE_NATIVE_MTP) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_CONCURRENT_DISPATCH)
+        , "live_inherited"
+#endif
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
         , "agent_batch"
 #endif
@@ -1883,8 +1896,15 @@ struct MeasuredRoundCompletion {
     MeasuredController* controller; StageAControllerState* state;
     uint32_t context, rows, accepted, drafted_rows; bool stopped;
     Clock::time_point started; AcceptanceRates probabilities;
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+    CarrierCostReplay& replay;
+#endif
     void publish() const {
-        controller->observe(context, rows, accepted, controller_observed_decode_ms(milliseconds(started)), probabilities, true, drafted_rows, stopped);
+        double elapsed = milliseconds(started);
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+        if (replay.enabled()) elapsed = replay.observation(controller->generation(), controller->observation().actions + 1, elapsed);
+#endif
+        controller->observe(context, rows, accepted, elapsed, probabilities, true, drafted_rows, stopped);
         state->measured = controller->observation(); state->ewma_alpha1 = controller->acceptance()[0];
         state->current_mode = controller->speculative_mode() ? 0 : 1;
         state->consecutive_ordinary_steps = uint8_t(controller->actions_since_deep_probe());
@@ -1897,19 +1917,34 @@ struct MeasuredRoundObserver {
     AcceptanceRates probabilities{}; int exceptions = std::uncaught_exceptions();
     std::optional<MeasuredRoundCompletion>& tail;
     const Json::Array& generated; const std::optional<uint32_t>& stop_id; uint32_t packet_maximum;
-    MeasuredRoundObserver(MeasuredController* c, StageAControllerState* s, uint32_t ctx, Clock::time_point start,
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+    CarrierCostReplay& replay;
+#endif
+    MeasuredRoundObserver(MeasuredController* c,
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+                          CarrierCostReplay& cost_replay,
+#endif
+                          StageAControllerState* s, uint32_t ctx, Clock::time_point start,
                           const uint64_t& p, const uint64_t& a, std::optional<MeasuredRoundCompletion>& last,
                           const Json::Array& output, const std::optional<uint32_t>& stop, uint32_t maximum) : controller(c), state(s), context(ctx), started(start),
-        proposed(p), accepted(a), before_proposed(p), before_accepted(a), tail(last), generated(output), stop_id(stop), packet_maximum(maximum) {
+        proposed(p), accepted(a), before_proposed(p), before_accepted(a), tail(last), generated(output), stop_id(stop), packet_maximum(maximum)
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+        , replay(cost_replay)
+#endif
+    {
         if (controller) probabilities = controller->acceptance();
     }
     ~MeasuredRoundObserver() noexcept(false) {
         if (!controller || std::uncaught_exceptions() != exceptions) return;
         const auto rows = uint32_t(proposed - before_proposed + 1), labels = uint32_t(accepted - before_accepted);
         const MeasuredRoundCompletion completed{controller, state, context, rows, labels, drafted_rows,
-            stopped || stop_id.has_value(), started, probabilities};
+            stopped || stop_id.has_value(), started, probabilities
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+            , replay
+#endif
+        };
         if (generated.size() >= packet_maximum || stop_id) {
-            require(!tail, "multiple final measured actions in one packet"); tail = completed;
+            require(!tail, "multiple final measured actions in one packet"); tail.emplace(completed);
         } else completed.publish();
     }
 };
@@ -2764,6 +2799,7 @@ int target_cli(int argc, char** argv) {
     uint32_t small_gemv_splits = 0, block_gemv_formats = 0, known_token_capacity = 0; bool allow_kernel_experiments = false;
     bool small_splits_explicit = false, block_formats_explicit = false;
     uint32_t target_context_length = 65536;
+    std::optional<uint32_t> live_prompt_marker;
     std::optional<uint32_t> native_verify_early_commit;
     uint32_t hc_q8_splits = 0;
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
@@ -2916,6 +2952,7 @@ int target_cli(int argc, char** argv) {
     std::unique_ptr<MeasuredController> measured_controller;
     bool dflash2_auto_draft = false;
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+    CarrierCostReplay carrier_cost_replay;
     CarrierDiagnosticMode carrier_mode = CarrierDiagnosticMode::off;
     std::string carrier_capture_path, carrier_identity_path;
     uint32_t carrier_actions = 4;
@@ -3013,8 +3050,11 @@ int target_cli(int argc, char** argv) {
         }
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         else if (option == "--carrier-diagnostic-cost-tape") {
-            MappedFile tape{std::filesystem::path(value)}; require(tape.size() <= 2048, "controller timing replay byte bound");
-            const auto bytes = tape.bytes(); carrier_cost_replay.configure(parse_json({reinterpret_cast<const char*>(bytes.data()), bytes.size()}));
+            MappedFile tape{std::filesystem::path(value)};
+            require(tape.size() <= CarrierCostReplay::maximum_bytes, "controller timing replay byte bound");
+            const auto bytes = tape.bytes();
+            carrier_cost_replay.configure(parse_json({reinterpret_cast<const char*>(bytes.data()), bytes.size()},
+                {.bytes = CarrierCostReplay::maximum_bytes}));
             tape.assert_unchanged();
         }
         else if (option == "--carrier-diagnostic-identity-out") carrier_identity_path = value;
@@ -3137,6 +3177,14 @@ int target_cli(int argc, char** argv) {
         else if (option == "--verify-nax" || option == "--native-verify-nax") {
             require(value == "on" || value == "off", "native verify NAX requires on/off");
             native_verify_nax = value == "on";
+        }
+        else if (option == "--live-prompt-marker") {
+            uint32_t marker = 0;
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, marker);
+            require(!live_prompt_marker && parsed.ec == std::errc{} && parsed.ptr == end,
+                    "invalid or repeated live prompt marker");
+            live_prompt_marker = marker;
         }
         else if (option == "--native-verify-m8-splits") target_m8_splits_path = std::filesystem::path(value);
         else if (option == "--verify-nax-m8" || option == "--native-verify-nax-m8") {
@@ -5317,6 +5365,17 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_VERIFY8_BRANCH
     if (verification8_branch_reuse) stack.permit_verification8_branch_reuse();
 #endif
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_NATIVE_MTP)
+    if (live_prompt_marker) {
+        require(dflash2 && native_prefill_chunks && stack.chunked_prefill_bytes() < chunked_budget_bytes,
+                "live prompt points require a funded DFlash2 chunked stack");
+        stack.prepare_prefill_point(chunked_budget_bytes - stack.chunked_prefill_bytes());
+        dflash2->prepare_prefill_point(dflash2->prefill_point_bytes());
+        own_memory_guard();
+    }
+#else
+    require(!live_prompt_marker, "live prompt points not compiled");
+#endif
     std::unique_ptr<TargetBranches> branches;
     if (checkpoint_slots) {
         auto prepared = std::make_unique<TargetBranches>(checkpoint_slots, shape.vocabulary, target_context_length);
@@ -5829,6 +5888,7 @@ int target_cli(int argc, char** argv) {
         bool prompt_boundary = false;
         bool retry_boundary = false;
         bool retry_root = false;
+        bool greedy_only = false;
         uint64_t stack_bytes = 0, mtp_bytes = 0;
         uint32_t mtp_first = 1, mtp_rows = 0;
         SamplingRng rng{};
@@ -5837,7 +5897,7 @@ int target_cli(int argc, char** argv) {
         StageAControllerState controller_state{};
 #endif
         std::vector<float> logits;
-        std::vector<std::byte> payload;
+        CheckpointBytes payload;
         uint64_t last_access_tick = 0;
         uint64_t ram_bytes() const {
             return uint64_t(payload.size()) + uint64_t(logits.size()) * sizeof(float) + uint64_t(tokens.size()) * sizeof(uint32_t);
@@ -5915,6 +5975,18 @@ int target_cli(int argc, char** argv) {
     // place. Before any overwrite, retire all handles to the old lineage.
     ResidentRows resident;
     uint32_t freeze_at = 0, fork_at = 0, predecessor_at = 0;
+    uint32_t live_cut = 0;
+    uint32_t live_gpu_lanes = 0;
+#if defined(TOKSPUR_PRIVATE_NATIVE_MTP) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_CONCURRENT_DISPATCH)
+#define TOKSPUR_LIVE_LANE_WORKER 1
+#endif
+    size_t first_prompt_at = 0;
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+    [[maybe_unused]] const uint32_t mtp_input_packet_max =
+        (known_token_capacity == 2048 && ple_overlap && native_prefill_dense_nax && native_prefill_grouped_nax)
+            ? (extended_context(target_context_length) ? 65536u : 8192u)
+            : known_token_capacity;
+#endif
 #if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
     bool agent_batch = false, agent_lookup = false;
     if (const char* batch_env = read_env_with_alias("TOKSPUR_AGENT_BATCH", "TOKSPUR_PERF_BATCH")) {
@@ -6114,7 +6186,25 @@ int target_cli(int argc, char** argv) {
     // Only the explicit correctness proof allocates host scratch; hashing is outside GPU rounds.
     std::vector<std::byte> concurrent_state_scratch(concurrent_state_proof ? 1000000 : 0);
 #endif
-    const auto math_envelope = [&](Json value) {
+#if defined(TOKSPUR_PRIVATE_PREFILL_CHUNK) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL)
+    // The MTP validator compares the negotiated prefill kernels on every
+    // command, including packets that only decode a single round.
+    const auto report_dense_identity = [&](Json::Object& fields) {
+            fields.emplace_back("native_prefill_dense", Json(native_prefill_chunks ? (gpu.prefill_dense_nax() ? "nax" : (gpu.prefill_dense_f32() ? "f32" : "f16")) : "off"));
+#ifdef TOKSPUR_PRIVATE_DENSE_Q8_STAGED
+            if (gpu.prefill_dense_staged_f32() || gpu.prefill_dense_nax()) fields.emplace_back("native_prefill_dense_kernel", Json(gpu.prefill_dense_kernel()));
+#endif
+    };
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+    const auto report_grouped_identity = [&](Json::Object& fields) {
+            if (native_prefill_grouped_f32.has_value() || native_prefill_grouped_auto || native_prefill_grouped_nax) {
+                fields.emplace_back("native_prefill_grouped", Json(gpu.prefill_grouped_nax() ? "nax" : gpu.prefill_grouped_auto() ? "auto" : gpu.prefill_grouped_f32() ? "f32" : "serial"));
+                fields.emplace_back("native_prefill_grouped_kernel", Json(gpu.prefill_grouped_nax() ? "nax_grouped_moe" : gpu.prefill_grouped_auto() ? "graph_grouped_mm" : gpu.prefill_grouped_f32() ? "graph_grouped_mm_f32" : "graph_grouped_serial"));
+            }
+    };
+#endif
+#endif
+    const auto math_envelope = [&](Json value, bool live_round = false) {
 #if defined(TOKSPUR_PRIVATE_MEMORY_PLAN_REPORT) && TOKSPUR_PRIVATE_MEMORY_PLAN_REPORT
         // Report-only: computed from readings the events already take; no budget reads it.
         if (const auto* event = value.find("event"); event && (event->string() == "ready" || event->string() == "done")) {
@@ -6417,10 +6507,6 @@ int target_cli(int argc, char** argv) {
 #endif
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
                 if (mtp_chunked_prefill) {
-                    const uint32_t mtp_input_packet_max =
-                        (known_token_capacity == 2048 && ple_overlap && native_prefill_dense_nax && native_prefill_grouped_nax)
-                            ? (extended_context(target_context_length) ? 65536u : 8192u)
-                            : known_token_capacity;
                     fields.emplace_back("native_mtp_input_packet_schema", Json::integer(1));
                     fields.emplace_back("native_mtp_input_packet_max", Json::integer(mtp_input_packet_max));
                     fields.emplace_back("native_mtp_priming_batch_capacity", Json::integer(dflash2 ? dflash2->priming_batch_capacity() : mtp->priming_batch_capacity()));
@@ -6539,6 +6625,21 @@ int target_cli(int argc, char** argv) {
             }
         }
 #endif
+        // A live continuation is internal to one HTTP generation. Keep the
+        // same pack identity, complete MTP protocol, sampling and counters.
+        // Report optional execution diagnostics on the terminal reply.
+        if (live_round) {
+#if defined(TOKSPUR_PRIVATE_PREFILL_CHUNK) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL)
+            auto fields = std::move(value).take_object();
+            report_dense_identity(fields);
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+            report_grouped_identity(fields);
+#endif
+            return Json(std::move(fields));
+#else
+            return value;
+#endif
+        }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (ssd_manager && ssd_manager->enabled()) {
             const auto* ssd_event = value.find("event");
@@ -6731,10 +6832,7 @@ int target_cli(int argc, char** argv) {
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
             fields.emplace_back("native_prefill_chunks", Json(native_prefill_chunks ? (*native_prefill_chunks == GdnChunkMode::fused ? "fused" : "cs64") : "off"));
             fields.emplace_back("native_prefill_chunks_schema", Json::integer(3));
-            fields.emplace_back("native_prefill_dense", Json(native_prefill_chunks ? (gpu.prefill_dense_nax() ? "nax" : (gpu.prefill_dense_f32() ? "f32" : "f16")) : "off"));
-#ifdef TOKSPUR_PRIVATE_DENSE_Q8_STAGED
-            if (gpu.prefill_dense_staged_f32() || gpu.prefill_dense_nax()) fields.emplace_back("native_prefill_dense_kernel", Json(gpu.prefill_dense_kernel()));
-#endif
+            report_dense_identity(fields);
 #if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_DENSE_Q8_STAGED)
             const auto* operator_event = value.find("event");
             if (operator_staged_dense_f32.has_value() && operator_event && (operator_event->string() == "ready" || operator_event->string() == "done")) {
@@ -6839,10 +6937,7 @@ int target_cli(int argc, char** argv) {
             if (native_verify_nax_m8.has_value()) {
                 fields.emplace_back("native_verify_nax_m8", Json(gpu.verify_nax_m8()));
             }
-            if (native_prefill_grouped_f32.has_value() || native_prefill_grouped_auto || native_prefill_grouped_nax) {
-                fields.emplace_back("native_prefill_grouped", Json(gpu.prefill_grouped_nax() ? "nax" : gpu.prefill_grouped_auto() ? "auto" : gpu.prefill_grouped_f32() ? "f32" : "serial"));
-                fields.emplace_back("native_prefill_grouped_kernel", Json(gpu.prefill_grouped_nax() ? "nax_grouped_moe" : gpu.prefill_grouped_auto() ? "graph_grouped_mm" : gpu.prefill_grouped_f32() ? "graph_grouped_mm_f32" : "graph_grouped_serial"));
-            }
+            report_grouped_identity(fields);
             if (native_prefill_grouped_auto || router_margin_audit_enabled) {
                 const auto tm = gpu.router_margin_telemetry();
                 fields.emplace_back("router_margin_min", Json::number(std::isinf(tm.min_margin) ? 0.0 : double(tm.min_margin)));
@@ -6904,6 +6999,26 @@ int target_cli(int argc, char** argv) {
     constexpr bool parked_weight_residency = false;
 #endif
     const auto decorate_ready = [&](Json value) {
+        if (live_prompt_marker) {
+            auto fields = value.object();
+            fields.emplace_back("live_prompt_points", Json(true));
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+            if (target_context_length == 32768 && mtp_request_carry && !agent_batch && !use_prompt_delta &&
+                parked_lane_budget_bytes && !broker && !ssd_manager && !branches && !lookup && !measured_controller) {
+                fields.emplace_back("live_gpu_lanes_v1", Json(true));
+                if (!overlap_prefill && native_prefill_final_logits && shared_prefix_cache_enabled) {
+                    fields.emplace_back("live_prefill_plan_v2", Json(true));
+                    fields.emplace_back("live_prompt_forks_v1", Json(true));
+                    if (utf8_mask.enabled()) fields.emplace_back("live_latest_forks_v1", Json(true));
+                    fields.emplace_back("live_page_restore_v1", Json(true));
+                    fields.emplace_back("live_page_reservations_v1", Json(true));
+                    if (ple_overlap && stack_known_cap >= 32)
+                        fields.emplace_back("live_suffix_stages_v1", Json(true));
+                }
+            }
+#endif
+            value = Json(std::move(fields));
+        }
         if (parked_lane_budget_bytes) {
             auto fields = value.object();
             fields.emplace_back("parked_weight_residency_enabled", Json(parked_weight_residency));
@@ -7083,7 +7198,7 @@ int target_cli(int argc, char** argv) {
     };
 #endif
     bool dflash2_ordinary_step = false;
-    const auto step = [&](uint32_t token) {
+    const auto step = [&](uint32_t token, [[maybe_unused]] bool padded_singleton) {
         own_memory_guard(); const auto ids = stack.lookup(token); cache.gather(ids.rows, embedding);
         dequantize(token_table.type, files.tensor_bytes(token_table.name).subspan(uint64_t(token) * row_bytes, row_bytes), row);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -7118,6 +7233,16 @@ int target_cli(int argc, char** argv) {
         };
         auto res = [&]() {
             StepVerifyScope scope(gpu, dflash2_ordinary_step);
+#if defined(TOKSPUR_PRIVATE_NATIVE_MTP) && defined(TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2)
+            if (padded_singleton) {
+                require(dflash2 && sampler.options().policy.temperature == 0 &&
+                        base_before < shape.attention.capacity && shape.attention.capacity - base_before >= 2,
+                        "live DFlash2 singleton requires greedy sampling and a spare context row");
+                // No second lookup, proposal or draw. The masked lane gets
+                // finite inputs and can never participate in the active reduction.
+                return stack.step_masked_pair(token, row, embedding, row, embedding);
+            }
+#endif
             return stack.step(token, row, embedding);
         }();
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -7140,11 +7265,12 @@ int target_cli(int argc, char** argv) {
 #endif
         return res;
     };
-    const auto advance = [&](uint32_t token) {
+    const auto advance = [&](uint32_t token, bool padded_singleton = false) {
         require(sampler.matches(stack.position()), "invalid sampling prefix before model step; reset required");
-        auto result = step(token);
+        auto result = step(token, padded_singleton);
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
-        gpu.capture_carrier_logits(result.logits, 0, 1);
+        // verify_sampled8 already captured both physical rows.
+        if (!padded_singleton) gpu.capture_carrier_logits(result.logits, 0, 1);
 #endif
         // Vector moves and scalar publication cannot fail. If a future stack
         // implementation commits then throws, the catch below invalidates the
@@ -7173,10 +7299,8 @@ int target_cli(int argc, char** argv) {
     std::vector<uint64_t> ple_chunk_ids(ple_host_cap * 16), ple_prefetch_ids(ple_host_cap * 16);
     PleGatherScratch ple_gather_scratch, ple_prefetch_scratch;
     BatchResult last_known_step_batch{};
-    const auto advance_known_prepared = [&](std::span<const uint32_t> tokens, uint32_t base, bool emit_logits,
-                                            [[maybe_unused]] uint64_t remaining_after, std::optional<CommandTiming>* timing) {
-        auto result = stack.step_known(tokens, std::span(known_rows).first(tokens.size() * channels),
-            std::span(known_embeddings).first(tokens.size() * channels), emit_logits, timing);
+    const auto publish_known = [&](StackResult result, std::span<const uint32_t> tokens, uint32_t base,
+                                   bool emit_logits, [[maybe_unused]] uint64_t remaining_after) {
         last_known_step_batch = result.batch;
         require(result.logits_available == emit_logits && (emit_logits ? result.logits.size() == 248320 : result.logits.empty()),
             "known-token result logits readiness differs");
@@ -7263,7 +7387,7 @@ int target_cli(int argc, char** argv) {
                 }
             }
             const auto remaining = dflash2_rows_until_capture(remaining_after, frontier,
-                predecessor_at, fork_at, freeze_at);
+                predecessor_at, fork_at, freeze_at, uint32_t(first_prompt_at));
             const auto batch = dflash2->commit_context(cap.rows, uint32_t(tokens.size()), base,
                 dflash2_prefill_remaining_after(remaining, retain_candidates,
                     frontier, df2_window, retain_window));
@@ -7286,10 +7410,23 @@ int target_cli(int argc, char** argv) {
         if (mtp_lookup && mtp_lookup_valid) mtp_lookup->append(mtp_lookup->epoch(), base, tokens);
 #endif
     };
+    const auto advance_known_prepared = [&](std::span<const uint32_t> tokens, uint32_t base, bool emit_logits,
+                                            [[maybe_unused]] uint64_t remaining_after, std::optional<CommandTiming>* timing) {
+        const auto rows = std::span(known_rows).first(tokens.size() * channels);
+        const auto embeddings = std::span(known_embeddings).first(tokens.size() * channels);
+        auto result =
+#ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+            live_cut > base && (live_cut - base) < tokens.size()
+                ? stack.step_known_capture(tokens, rows, embeddings, emit_logits, timing, live_cut - base)
+                :
+#endif
+            stack.step_known(tokens, rows, embeddings, emit_logits, timing);
+        publish_known(std::move(result), tokens, base, emit_logits, remaining_after);
+    };
     const auto gather_known_dedup = [&](std::span<const uint32_t> tokens, NgramHistory entry_history,
                                         std::span<uint64_t> ids_buf, PleGatherScratch& scratch_buf,
                                         std::span<float> out_rows, std::span<float> out_embeddings,
-                                        bool parallel_ple) -> NgramHistory {
+                                        bool parallel_ple, bool short_child = false, bool restored_suffix = false) -> NgramHistory {
         const auto ple_bytes = files.tensor_bytes(table.name);
         const auto tok_bytes = files.tensor_bytes(token_table.name);
         auto active_ids = ids_buf.first(tokens.size() * 16);
@@ -7297,31 +7434,34 @@ int target_cli(int argc, char** argv) {
         for (size_t t = 0; t < tokens.size(); ++t) {
             hist = ngram_step(spec, effective_policy.ngram, hist, tokens[t], active_ids.subspan(t * 16, 16));
         }
-        if (parallel_ple) {
+        const auto decode_tokens = [&]() {
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                dequantize(token_table.type, tok_bytes.subspan(uint64_t(tokens[i]) * row_bytes, row_bytes),
+                    out_rows.subspan(i * channels, channels));
+            }
+        };
+        if (restored_suffix && cache.gather_warm_suffix(active_ids, out_embeddings.first(tokens.size() * channels))) {
+            scratch_buf.pairs.clear(); // Already in the cache. Never seed with stale indices.
+            decode_tokens();
+        } else if (parallel_ple) {
             std::exception_ptr worker_error = nullptr;
             ScopedJoinThread ple_worker{std::thread([&]() {
                 try {
                     dequantize_rows_sorted_dedup(ple_bytes, table.type, ple_width, layout.ple_storage_rows,
                         layout.ple_addressable_rows, active_ids, out_embeddings.first(tokens.size() * channels),
-                        scratch_buf, ple_async_gather_enabled ? 16u : 1u, ple_nocache_file.source());
+                        scratch_buf, ple_async_gather_enabled ? 16u : 1u, ple_nocache_file.source(), short_child);
                 } catch (...) {
                     worker_error = std::current_exception();
                 }
             })};
-            for (size_t i = 0; i < tokens.size(); ++i) {
-                dequantize(token_table.type, tok_bytes.subspan(uint64_t(tokens[i]) * row_bytes, row_bytes),
-                    out_rows.subspan(i * channels, channels));
-            }
+            decode_tokens();
             ple_worker.join();
             if (worker_error) std::rethrow_exception(worker_error);
         } else {
             dequantize_rows_sorted_dedup(ple_bytes, table.type, ple_width, layout.ple_storage_rows,
                 layout.ple_addressable_rows, active_ids, out_embeddings.first(tokens.size() * channels),
                 scratch_buf, ple_async_gather_enabled ? 12u : 1u, ple_nocache_file.source());
-            for (size_t i = 0; i < tokens.size(); ++i) {
-                dequantize(token_table.type, tok_bytes.subspan(uint64_t(tokens[i]) * row_bytes, row_bytes),
-                    out_rows.subspan(i * channels, channels));
-            }
+            decode_tokens();
         }
         return hist;
     };
@@ -7800,8 +7940,9 @@ int target_cli(int argc, char** argv) {
         }
         shared_prefix_cache.recent_prefixes.emplace_back(cand.begin(), cand.end());
     };
-    const auto capture_shared_prefix = [&](std::span<const uint32_t> prefix_tokens, bool allow_exact_boundary = false) -> bool {
-        if (!shared_prefix_cache_enabled) return false;
+    const auto capture_shared_prefix = [&](std::span<const uint32_t> prefix_tokens, bool allow_exact_boundary = false,
+                                           bool greedy_only = false) -> bool {
+        if (live_gpu_lanes || !shared_prefix_cache_enabled) return false;
         const uint32_t pfx = stack.position();
         const bool sqrt_or_boundary = pfx <= 2048 ? (pfx % SharedPrefixCacheState::boundary_tokens == 0) :
             is_sqrt_checkpoint_milestone(pfx, SharedPrefixCacheState::boundary_tokens, 2048);
@@ -7909,6 +8050,7 @@ int target_cli(int argc, char** argv) {
         anchor.chunk_mode = cm;
         anchor.has_mtp = with_mtp;
         anchor.has_logits = has_logits;
+        anchor.greedy_only = greedy_only;
         resident.tag(anchor, pfx);
         anchor.stack_bytes = stack_bytes;
         anchor.mtp_bytes = mtp_bytes;
@@ -7919,10 +8061,10 @@ int target_cli(int argc, char** argv) {
         anchor.controller_state = has_speculative ? mtp_generation.controller_state() : StageAControllerState{};
 #endif
         if (has_logits) anchor.logits = retained.get(pfx).logits;
-        anchor.payload.resize(size_t(total_payload));
-        if (!stack.read_ssd_checkpoint_span(0, std::span<std::byte>(anchor.payload).first(size_t(stack_bytes)), borrowed)) return false;
+        anchor.payload.allocate(size_t(total_payload));
+        if (!stack.read_ssd_checkpoint_span(0, anchor.payload.view().first(size_t(stack_bytes)), borrowed)) return false;
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-        if (mtp_bytes > 0 && (!checkpoint_owner || !checkpoint_owner->read_ssd_cache_span(0, std::span<std::byte>(anchor.payload).subspan(size_t(stack_bytes), size_t(mtp_bytes))))) {
+        if (mtp_bytes > 0 && (!checkpoint_owner || !checkpoint_owner->read_ssd_cache_span(0, anchor.payload.view().subspan(size_t(stack_bytes), size_t(mtp_bytes))))) {
             return false;
         }
 #endif
@@ -7950,15 +8092,16 @@ int target_cli(int argc, char** argv) {
                 ++parked.skips;
                 continue;
             }
-            std::vector<std::byte> bytes(size_t(required), std::byte{});
+            CheckpointBytes bytes;
+            bytes.allocate(size_t(required));
             if (!stack.materialize_resident_checkpoint(n, lane.resident,
-                std::span<const std::byte>(lane.payload).first(size_t(lane.stack_bytes)),
-                std::span<std::byte>(bytes).first(size_t(full)))) {
+                lane.payload.view().first(size_t(lane.stack_bytes)),
+                bytes.view().first(size_t(full)))) {
                 ++parked.skips;
                 continue;
             }
-            if (lane.mtp_bytes) std::memcpy(bytes.data() + full, lane.payload.data() + lane.stack_bytes, lane.mtp_bytes);
-            lane.payload.swap(bytes);
+            if (lane.mtp_bytes) std::memcpy(bytes.view().data() + full, lane.payload.view().data() + lane.stack_bytes, lane.mtp_bytes);
+            lane.payload = std::move(bytes);
             lane.stack_bytes = full;
             lane.resident = 0;
             lane.lineage = 0;
@@ -7987,7 +8130,7 @@ int target_cli(int argc, char** argv) {
         if (anchor.mtp_bytes != 0) return false;
 #endif
         if (anchor.payload.size() != anchor.stack_bytes + anchor.mtp_bytes) return false;
-        const auto stack_payload = std::span<const std::byte>(anchor.payload).first(size_t(anchor.stack_bytes));
+        const auto stack_payload = anchor.payload.view().first(size_t(anchor.stack_bytes));
         if (!anchor.resident) {
             const uint32_t prev_pfx = stack.position();
             uint64_t mtp_rollback_bytes = 0;
@@ -8012,7 +8155,7 @@ int target_cli(int argc, char** argv) {
         ResidentCheckpointView view{stack, anchor.resident};
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (!restore_shared_prefix_checkpoint(view, target_pfx, stack_payload, checkpoint_owner, anchor.mtp_first, anchor.mtp_rows,
-            std::span<const std::byte>(anchor.payload).subspan(size_t(anchor.stack_bytes), size_t(anchor.mtp_bytes)))) return false;
+            anchor.payload.view().subspan(size_t(anchor.stack_bytes), size_t(anchor.mtp_bytes)))) return false;
 #else
         if (!restore_shared_prefix_checkpoint(view, target_pfx, stack_payload)) return false;
 #endif
@@ -8087,6 +8230,7 @@ int target_cli(int argc, char** argv) {
     const auto park_live_lane = [&](const Request* incoming_reset_job = nullptr,
                                     uint32_t min_tokens = parked_lane_min_tokens,
                                     bool is_prompt_boundary = false) {
+        if (live_gpu_lanes) return;
         if (!parked_lane_budget_bytes) {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
             if (!is_prompt_boundary && !transient_lane && stack.position() >= min_tokens) {
@@ -8150,10 +8294,11 @@ int target_cli(int argc, char** argv) {
                 const auto m = memory();
                 if (parked.bytes <= parked_lane_budget_bytes && extra <= parked_lane_budget_bytes - parked.bytes &&
                     cache_allocation_admitted(m, required) && m.free_file >= checked_add(required, park_file_reserve)) {
-                    std::vector<std::byte> bytes(size_t(required), std::byte{});
-                    if (stack.read_ssd_checkpoint_span(0, std::span<std::byte>(bytes).first(size_t(stack_bytes)), 0)) {
-                        if (existing.mtp_bytes) std::memcpy(bytes.data() + stack_bytes, existing.payload.data() + existing.stack_bytes, existing.mtp_bytes);
-                        existing.payload.swap(bytes);
+                    CheckpointBytes bytes;
+                    bytes.allocate(size_t(required));
+                    if (stack.read_ssd_checkpoint_span(0, bytes.view().first(size_t(stack_bytes)), 0)) {
+                        if (existing.mtp_bytes) std::memcpy(bytes.view().data() + stack_bytes, existing.payload.view().data() + existing.stack_bytes, existing.mtp_bytes);
+                        existing.payload = std::move(bytes);
                         existing.stack_bytes = stack_bytes;
                         existing.resident = 0;
                         existing.lineage = 0;
@@ -8222,11 +8367,11 @@ int target_cli(int argc, char** argv) {
         lane.controller_state = has_speculative ? mtp_generation.controller_state() : StageAControllerState{};
 #endif
         if (has_logits) lane.logits = retained.get(pfx).logits;
-        lane.payload.resize(size_t(stack_bytes + mtp_bytes));
-        if (!stack.read_ssd_checkpoint_span(0, std::span<std::byte>(lane.payload).first(size_t(stack_bytes)), borrowed)) { ++parked.skips; return; }
+        lane.payload.allocate(size_t(stack_bytes + mtp_bytes));
+        if (!stack.read_ssd_checkpoint_span(0, lane.payload.view().first(size_t(stack_bytes)), borrowed)) { ++parked.skips; return; }
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (mtp_bytes > 0 && (!checkpoint_owner || !checkpoint_owner->read_ssd_cache_span(0,
-                std::span<std::byte>(lane.payload).subspan(size_t(stack_bytes), size_t(mtp_bytes))))) { ++parked.skips; return; }
+                lane.payload.view().subspan(size_t(stack_bytes), size_t(mtp_bytes))))) { ++parked.skips; return; }
 #endif
         lane.last_access_tick = ++shared_prefix_cache.tick;
         parked.lanes.push_back(std::move(lane));
@@ -8273,6 +8418,31 @@ int target_cli(int argc, char** argv) {
     PrefillTop10MixtureTelemetry last_prefill_top10_mixture_stats{};
     SavedPrefillTiming last_prefill_timing{};
 #endif
+    const size_t prefill_slice_cap =
+#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
+        (native_prefill_dense_nax && native_prefill_grouped_nax) ? size_t(stack_known_cap) : std::min<size_t>(known_token_capacity, 512u);
+#else
+        std::min<size_t>(known_token_capacity, 512u);
+#endif
+    const PrefillPartition prefill_partition{prefill_slice_cap, SharedPrefixCacheState::boundary_tokens,
+        use_prefill_nax_4k && geometry.fused_projections, ple_async_gather_enabled, ple_overlap && ple_host_cap >= 512};
+#if defined(TOKSPUR_PRIVATE_NATIVE_MTP) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL)
+    const auto prompt_checkpoint = [&](size_t length, size_t root) {
+        return first_prompt_boundary(std::min<size_t>(length, shared_prefix_cache.max_prefix_tokens),
+            SharedPrefixCacheState::boundary_tokens, root, [&](size_t point) {
+                const uint32_t rows = uint32_t(point);
+                const uint64_t target = stack.ssd_checkpoint_payload_bytes(rows, 0);
+                const uint64_t draft = dflash2->ssd_cache_bytes(std::min(rows, dflash2->sliding_window()));
+                const auto tokens = checked_mul(point, sizeof(uint32_t));
+                const auto logits = checked_mul(shape.vocabulary, sizeof(float));
+                return checked_add(checked_add(target, draft), checked_add(tokens, logits))
+                    <= shared_prefix_cache.max_ram_bytes;
+            });
+    };
+#endif
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+#include "live_lanes.inc"
+#endif
     const size_t max_wire_bytes = target_context_length > 131072 ? 8 * 1024 * 1024 : target_context_length > 65536 ? 4 * 1024 * 1024 : 1024 * 1024;
     const size_t max_wire_nodes = target_context_length > 131072 ? target_context_length + 65536 : target_context_length > 65536 ? 600000 : 300000;
     std::string line;
@@ -8289,6 +8459,24 @@ int target_cli(int argc, char** argv) {
             std::optional<BrokerCommand> ticket;
             if (broker) ticket = broker->admit(wire, position);
             const auto& body = ticket ? ticket->body : wire;
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+            if (body.find("live_switch") || body.find("live_prefill_plan") || body.find("live_release")
+                || body.find("live_suffix_stage") || body.find("live_cancel_page") || body.find("live_seal_latest")
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+                || body.find("live_digest") || body.find("live_prompt_digest")
+#endif
+            ) {
+                // Never use the ordinary command recovery path after a
+                // partially completed bank exchange. Invalidate this epoch.
+                try {
+                    std::cout << live_command(body).dump() << std::endl;
+                } catch (const std::exception& e) {
+                    emit_error(e, true);
+                    return 1;
+                }
+                continue;
+            }
+#endif
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
             if (const auto* inspect = body.find("carrier_warm_state")) {
                 const auto operation = inspect->string();
@@ -8591,6 +8779,13 @@ int target_cli(int argc, char** argv) {
 #endif
                 ); files.assert_unchanged();
             const auto* batch_spec = request_body->find("agent_batch");
+            const auto* retain_live_prompt = request_body->find("retain_live_prompt");
+            if (retain_live_prompt) {
+                require(live_prompt_marker && retain_live_prompt->boolean() && !job.tokens.empty() &&
+                        job.known_prefill && job.final_logits && job.prefill_final && !job.generate &&
+                        !job.transient_verifier && !job.lookup && !job.branch && !job.retry_prompt && !batch_spec,
+                        "prompt retention requires the final live input packet");
+            }
             const bool repeat_batch = batch_spec && job.tokens.empty();
             const bool prior_batch = last_batch_prefix && last_batch_prefix == position;
             last_batch_prefix = 0;
@@ -8635,21 +8830,143 @@ int target_cli(int argc, char** argv) {
 #else
             require(!batch_spec && !prior_batch && !repeat_batch, "batch not compiled");
 #endif
-            require(!job.transient_verifier || transient_enabled, "transient verifier not negotiated");
+            require(!job.transient_verifier || (transient_enabled && !live_gpu_lanes), "transient verifier not negotiated");
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+            const auto* generation_field = body.find("mtp_generation");
+            require(!generation_field || mtp_request_carry, "MTP generation command requires explicit startup consent");
+            const auto generation_command = generation_field ? std::optional<MtpGenerationCommand>(mtp_generation_command(*generation_field)) : std::nullopt;
+#endif
+            std::optional<LivePrefillChunk> live_chunk;
+            bool live_repeat = false, live_page_restore = false;
+            bool finish_suffix = false;
+            double staged_setup_ms = 0, staged_advance_ms = 0;
+            [[maybe_unused]] uint64_t staged_dispatches = 0;
+            const std::vector<uint32_t>* inherited_history = nullptr;
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+            const auto* inherited_field = request_body->find("live_inherited");
+            uint64_t live_target_copy = 0, live_draft_copy = 0;
+            require(!inherited_field || (live_gpu_lanes && job.reset && !job.tokens.empty()),
+                    "unexpected inherited live input");
+            if (live_gpu_lanes) {
+                auto& image = *live_images[*live_index];
+                auto& plan = image.prefill;
+                if (job.generate) require(!plan.pending(), "generation before live prefill completed");
+                if (live_suffix.group) {
+                    finish_suffix = live_suffix.slot == *live_index;
+                    if (finish_suffix) {
+                        require(live_suffix.group + 1 == live_suffix_groups && inherited_field &&
+                                job.reset && job.prefill_final && !job.tokens.empty() && !job.generate &&
+                                image.binding && position == image.binding->cut && dflash2->context_len() == position,
+                                "incomplete or invalid staged live suffix");
+                        staged_setup_ms = live_suffix.setup_ms;
+                        staged_advance_ms = live_suffix.advance_ms;
+                        staged_dispatches = live_suffix.dispatches;
+                    } else {
+                        require(generation_command && generation_command->allowed_during_peer_prefill(
+                                    job.reset, job.tokens.size(), job.generate, job.stops.size()),
+                                "only peer decode or generation abort is allowed during a live suffix");
+                    }
+                }
+                if (!job.tokens.empty()
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+                    // The direct isolation oracle can exercise unsliced logical packets.
+                    && plan.length()
+#endif
+                ) {
+                    require(!job.generate && job.known_prefill && job.final_logits && !job.retry_prompt &&
+                        !job.branch && !job.lookup && !broker && !overlap_prefill, "unexpected live prefill mode");
+                    const bool inherit = image.child(uint32_t(*live_index)) && !image.attached;
+                    require(bool(inherited_field) == inherit, "live child reset differs from its plan");
+                    if (inherit) {
+                        const auto& key = *image.binding;
+                        const auto& source = *live_images[key.slot];
+                        require(job.reset && !retain_live_prompt && !batch_spec && job.lane_prompt.empty() &&
+                                request_body->object().size() == 7 && request_body->find("seed") &&
+                                request_body->find("sampling") && job.sampling.policy.temperature == 0 &&
+                                plan.inherited() == key.cut && inherited_field->unsigned_integer() == key.cut &&
+                                source.owns(key) &&
+                                source.bound_ids.size() >= key.cut && image.bound_ids.size() == plan.length() &&
+                                std::equal(source.bound_ids.begin(), source.bound_ids.begin() + key.cut, image.bound_ids.begin()),
+                                "missing or stale live child binding");
+                        inherited_history = &image.bound_ids;
+                    }
+                    // Only the HTTP generation resets here. The first physical
+                    // suffix is an append at the independently checked cut.
+                    live_chunk = plan.consume(inherit ? plan.inherited() : position, job.reset && !inherit,
+                                              job.prefill_final, job.tokens, job.lane_prompt,
+                                              retain_live_prompt != nullptr);
+                    live_repeat = plan.restored();
+                    live_page_restore = job.reset && image.page_hit;
+                    if (job.reset && !live_repeat) {
+                        live_images[*live_index]->repeat_ids.clear();
+                        live_images[*live_index]->repeat_logits.clear();
+                    }
+                }
+            }
+#endif
+            // A cache hit may skip whole input packets but must stop by the
+            // final trusted assistant marker in the rendered lane history.
+            size_t restore_ceiling = std::numeric_limits<size_t>::max();
+            [[maybe_unused]] uint32_t point_end = 0;
+            if (live_prompt_marker && !job.generate && !job.tokens.empty() && job.known_prefill) {
+                // Reset supplies the complete ID history. A one-packet append
+                // carries its own trusted opener. Do not alter packet sizes.
+                if (job.reset || (!live_cut && job.prefill_final)) {
+                    const auto& ids = inherited_history ? *inherited_history :
+                        (job.lane_prompt.empty() ? job.tokens : job.lane_prompt);
+                    const auto marker = std::find(ids.rbegin(), ids.rend(), *live_prompt_marker);
+                    require(marker != ids.rend() && !job.retry_prompt && (job.prefill_final || inherited_history || !job.lane_prompt.empty()),
+                            "live input requires the rendered assistant header");
+                    const auto base = job.reset ? 0u : stack.position();
+                    const auto cut = size_t(base) + size_t(marker.base() - ids.begin()) - 1;
+                    require(cut && cut < target_context_length, "invalid live prompt position");
+                    require(ids.size() <= target_context_length - base, "live prompt exceeds context");
+                    point_end = base + uint32_t(ids.size());
+                    live_cut = uint32_t(cut);
+#ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+                    if (!live_repeat && !finish_suffix) stack.discard_prefill_point();
+#endif
+                }
+                if (live_cut) restore_ceiling = live_cut;
+            }
             if (job.reset) {
                 root_restored = false;
                 save_retry_boundary = job.retry_prompt.value_or(false);
-                const auto& history = job.lane_prompt.empty() ? job.tokens : job.lane_prompt;
-                if (references)
-                    gpu.configure_flash_reference(job.transient_verifier ? FlashReferenceRows{} : references->rows(history));
-                freeze_at = share_rows && !job.transient_verifier
-                    ? ResidentRows::boundary(history.size(), gpu.supports_metal4()) : 0;
-                fork_at = freeze_at && lane_tokens_valid
+                const auto& history = inherited_history ? *inherited_history :
+                    (job.lane_prompt.empty() ? job.tokens : job.lane_prompt);
+                freeze_at = !live_gpu_lanes && share_rows && !job.transient_verifier
+                    ? ResidentRows::boundary(live_prompt_marker ? restore_ceiling + 1 : history.size(), gpu.supports_metal4()) : 0;
+                first_prompt_at = 0;
+#if defined(TOKSPUR_PRIVATE_NATIVE_MTP) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL)
+                if (shared_prefix_cache_enabled && parked_lane_budget_bytes &&
+                    dflash2 && !ssd_manager && !broker && !job.branch && !job.lookup &&
+                    job.known_prefill && !job.generate && !job.transient_verifier &&
+                    job.sampling.policy.temperature == 0.0 && (job.prefill_final || inherited_history || !job.lane_prompt.empty())) {
+                    first_prompt_at = prompt_checkpoint(history.size(), live_prompt_marker ? 0 : freeze_at);
+                }
+#endif
+                // The live planner chose an affordable
+                // checkpoint on a 512-token boundary. Keep that partition
+                // for a live resident root as well. Splitting earlier at a
+                // 2K boundary can change the final logits, even on a miss.
+                if (live_prompt_marker && freeze_at)
+                    freeze_at = first_prompt_at >= (gpu.supports_metal4() ? 4096u : 12288u)
+                        ? uint32_t(first_prompt_at) : 0;
+                if (references) {
+                    const auto rows = job.transient_verifier ? FlashReferenceRows{} : references->rows(history);
+                    gpu.configure_flash_reference(rows);
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+                    live_reference = rows;
+#endif
+                }
+                // A sibling's LCP is not a numerical partition. A non-page
+                // split can change even the parent's answer on a fresh launch.
+                fork_at = !live_prompt_marker && freeze_at && lane_tokens_valid
                     ? ResidentRows::fork(history, lane_tokens, gpu.supports_metal4()) : 0;
                 // Keep the ordinary coarse checkpoint when the sibling
                 // extends this branch by many chunks.
                 if (fork_at && fork_at >= freeze_at) freeze_at = 0;
-                predecessor_at = fork_at ? 0 : ResidentRows::predecessor(history.size(), freeze_at);
+                predecessor_at = (live_prompt_marker || fork_at) ? 0 : ResidentRows::predecessor(history.size(), freeze_at);
             }
             require(!pressure_reset_required || job.reset, "host memory pressure requires a fresh input with reset");
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
@@ -8756,14 +9073,11 @@ int target_cli(int argc, char** argv) {
                 gpu.begin_task4_profile_window(position);
 #endif
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-            const auto* generation_field = body.find("mtp_generation");
             const auto* plain_start = body.find("plain_start_frames");
             std::array<uint32_t,4> start_frames{};
 #ifdef TOKSPUR_PRIVATE_MTP_OUTPUT64
             require(!mtp_output_packet_limit || job.generate <= *mtp_output_packet_limit, "native MTP output command exceeds startup packet bound");
 #endif
-            require(!generation_field || mtp_request_carry, "MTP generation command requires explicit startup consent");
-            const auto generation_command = generation_field ? std::optional<MtpGenerationCommand>(mtp_generation_command(*generation_field)) : std::nullopt;
             if (plain_start) {
                 require(share_rows && generation_command && generation_command->begin &&
                         !generation_command->abort && job.generate && !job.reset &&
@@ -8790,6 +9104,12 @@ int target_cli(int argc, char** argv) {
                         require(!job.generate && job.stops.empty(), "MTP abort cannot execute model work");
                         const auto discarded = mtp_generation.pending_overflow();
                         if (mtp_generation.abort(*generation_command)) ++mtp_discarded_anchors;
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+                        // A zero-overflow abort can leave the previous
+                        // frontier physically intact. It cannot be sealed
+                        // anew, but admitted children retain their point.
+                        if (live_gpu_lanes) live_images[*live_index]->aborted = true;
+#endif
                         if (discarded) invalidate_ssd_history();
                     } else {
                         if (generation_command->begin && !job.branch) {
@@ -8803,6 +9123,7 @@ int target_cli(int argc, char** argv) {
                             );
                     }
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+                    carrier_cost_replay.begin_packet(generation_command->id, generation_command->begin, bool(measured_controller));
                     if (!generation_command->abort && generation_command->begin && carrier_mode != CarrierDiagnosticMode::off && !measured_controller) {
                         const auto priming_started = Clock::now();
                         flush_mtp_deferred();
@@ -8866,7 +9187,7 @@ int target_cli(int argc, char** argv) {
             std::optional<Clock::time_point> prefill_loop_started, prefill_loop_finished;
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
             const uint64_t dispatches_before_prefill = gpu.lifetime_dispatches();
-            if (!job.tokens.empty() || job.reset) {
+            if (!finish_suffix && (!job.tokens.empty() || job.reset)) {
                 gpu.reset_prefill_top10_mixture_telemetry();
             }
 #endif
@@ -9007,7 +9328,7 @@ int target_cli(int argc, char** argv) {
                     park_live_lane(&job);
                     prefilled_prompt_tokens_this_turn = 0;
                     lane_tokens.clear(); lane_tokens_valid = track_lane;
-                    commit_recent_shared_prefix();
+                    if (!live_gpu_lanes) commit_recent_shared_prefix();
                     shared_prefix_cache.active_tokens.clear();
                     shared_prefix_cache.active_valid = shared_prefix_cache_enabled && !broker;
                     reset_session(retained, sampler, job.sampling, [&] {
@@ -9025,18 +9346,79 @@ int target_cli(int argc, char** argv) {
                     lookup_active = job.lookup;
                     if (lookup_active) lookup->reset(); else if (lookup) lookup->invalidate();
                 }
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+            } else if (live_repeat || live_page_restore) {
+                const auto restore_started = Clock::now();
+                const auto& image = *live_images[*live_index];
+                const auto length = uint32_t(job.tokens.size());
+                const std::array<uint32_t, 2> kernels{job.small_splits, job.block_formats};
+                require(job.reset && !retain_live_prompt && !image.binding && live_cut &&
+                        job.sampling.policy.temperature == 0, "incompatible live checkpoint reset");
+                auto fresh = TargetSampler::fresh_branch(job.sampling, length, target_context_length, &utf8_mask,
+                                                          utf8_mask.advance_span(0u, job.tokens));
+                if (live_page_restore) {
+                    require(!job.prefill_final && point_end == job.lane_prompt.size() && live_cut > length &&
+                            first_prompt_at == length && image.page_cut == length && live_page.published &&
+                            image.page_widths == live_page.widths &&
+                            image.page_hit && live_page.ids == job.tokens &&
+                            live_page.matches(kernels, job.execution, job.residual_reuse, live_reference) &&
+                            stack.live_page_position() == length && dflash2->live_page_position() == length,
+                            "stale or incompatible live document checkpoint");
+                    require(stack.restore_live_page() == length && dflash2->restore_live_page() == length,
+                            "live document restore lost its frontier");
+                    live_images[*live_index]->page_hit = false;
+                    retained.clear(); // Only the final suffix supplies logits.
+                } else {
+                    require(job.prefill_final && job.lane_prompt.empty() && point_end == length &&
+                            image.repeat_ids == job.tokens && image.repeat_logits.size() == shape.vocabulary &&
+                            image.repeat_execution == job.execution && image.repeat_residual == job.residual_reuse &&
+                            image.repeat_policy == kernels && stack.live_repeat_point_position() == length &&
+                            dflash2->live_repeat_point_position() == length,
+                            "stale or incompatible live prompt checkpoint");
+                    StackResult result{};
+                    result.position = length;
+                    result.logits_available = true;
+                    result.logits = image.repeat_logits;
+                    require(stack.restore_live_repeat_point() == length && dflash2->restore_live_repeat_point() == length,
+                            "live prompt restore lost its frontier");
+                    retained.commit(std::move(result), length);
+                    live_cut = point_end = 0;
+                }
+                sampler = std::move(fresh);
+                if (mtp_lookup) {
+                    static_cast<void>(mtp_lookup->reset());
+                    mtp_lookup->append(mtp_lookup->epoch(), 0, job.tokens);
+                    mtp_lookup_valid = true;
+                }
+                lookup_active = false;
+                lane_tokens.clear(); lane_tokens_valid = track_lane;
+                ssd_token_history.clear(); ssd_history_valid = true; last_ssd_spill_prefix = 0;
+                session_generated_since_reset = false;
+                prefilled_prompt_tokens_this_turn = 0;
+                shared_prefix_cache.active_tokens = job.tokens;
+                shared_prefix_cache.active_valid = true;
+                ++shared_prefix_cache.hits;
+                shared_prefix_cache.restored_tokens += length;
+                shared_prefix_restored_this_request = true;
+                mtp_prime_calls += length; // Logical packet rows, no model projection.
+                input_at = length;
+                first_prompt_at = 0;
+                restore_ms = milliseconds(restore_started);
+#endif
             } else if (job.reset) {
                 park_live_lane(&job);
                 prefilled_prompt_tokens_this_turn = 0;
                 lane_tokens.clear(); lane_tokens_valid = track_lane;
-                commit_recent_shared_prefix();
+                if (!live_gpu_lanes) commit_recent_shared_prefix();
                 shared_prefix_cache.active_tokens.clear();
                 shared_prefix_cache.active_valid = shared_prefix_cache_enabled && !broker;
                 reset_session(retained, sampler, job.sampling, [&] {
-                    stack.reset();
+                    // A staged child already owns the physical root. Still
+                    // reset the logical sampler, lookup and history once.
+                    if (!finish_suffix) stack.reset();
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                     if (mtp) mtp->reset(1);
-                    if (dflash2) dflash2->reset();
+                    if (dflash2 && !finish_suffix) dflash2->reset();
                     ssd_token_history.clear(); ssd_history_valid = true;
                     last_ssd_spill_prefix = 0;
                     if (mtp_lookup) { static_cast<void>(mtp_lookup->reset()); mtp_lookup_valid = true; }
@@ -9046,6 +9428,29 @@ int target_cli(int argc, char** argv) {
                 if (branches) branches->reset();
                 lookup_active = job.lookup;
                 if (lookup_active) lookup->reset(); else if (lookup) lookup->invalidate();
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+                if (inherited_history) {
+                    auto& image = *live_images[*live_index];
+                    const auto& key = *image.binding;
+                    const auto ids = std::span(*inherited_history).first(key.cut);
+                    const auto started_inherit = Clock::now();
+                    auto fresh = TargetSampler::fresh_branch(job.sampling, key.cut, target_context_length, &utf8_mask,
+                                                              utf8_mask.advance_span(0u, ids));
+                    require(track_lane && live_cut > key.cut && point_end == inherited_history->size() &&
+                            shared_prefix_cache.active_valid, "inconsistent live child marker");
+                    const bool latest = key.cut != live_images[key.slot]->binding->cut;
+                    live_target_copy = finish_suffix ? live_suffix.target_bytes : stack.inherit_live_prompt(key.slot, key.cut, latest);
+                    live_draft_copy = finish_suffix ? live_suffix.draft_bytes : dflash2->inherit_live_prompt(key.slot, key.cut, latest);
+                    require(stack.position() == key.cut && dflash2->context_len() == key.cut &&
+                            live_target_copy && live_draft_copy, "incomplete live child restore");
+                    sampler = std::move(fresh);
+                    lane_tokens.assign(ids.begin(), ids.end());
+                    shared_prefix_cache.active_tokens.assign(ids.begin(), ids.end());
+                    if (mtp_lookup) mtp_lookup->append(mtp_lookup->epoch(), 0, ids);
+                    image.attached = true;
+                    restore_ms = milliseconds(started_inherit);
+                }
+#endif
             }
             // Only switch after parking the outgoing lane. An inline check
             // may have interrupted an expensive, resumable draft.
@@ -9059,14 +9464,14 @@ int target_cli(int argc, char** argv) {
             if (job.block_formats != block_gemv_formats) { gpu.configure_block_gemv(job.block_formats); block_gemv_formats = job.block_formats; }
             uint32_t lane_restored = 0;
             size_t ssd_restored_prefix = 0;
-            const auto ram_eligible = parked_lane_budget_bytes && job.reset && !job.tokens.empty() && !job.branch && !broker &&
+            const auto ram_eligible = !live_gpu_lanes && parked_lane_budget_bytes && job.reset && !job.tokens.empty() && !job.branch && !broker &&
                 stack.position() == 0 && job.known_prefill;
             // A retry has a new sampling stream, even if this prompt is
             // identical to an earlier turn. Do not inherit its lane seed.
             bool exact_retry = false;
             if (ram_eligible && job.retry_prompt.has_value()) {
                 for (auto& saved : parked.lanes) {
-                    if (!job.exact_retry_match(saved)) continue;
+                    if (!job.exact_retry_match(saved, restore_ceiling)) continue;
                     const auto& prompt = saved.tokens;
                     const auto started = Clock::now();
                     const SamplingRng fresh_rng(job.sampling.seed);
@@ -9088,7 +9493,7 @@ int target_cli(int argc, char** argv) {
                     break;
                 }
             }
-            const auto [ram_best_idx, ram_best_match] = ram_eligible && !exact_retry ? parked.find(job) : std::pair<size_t, ParkedMatch>{parked.lanes.size(), ParkedMatch::miss};
+            const auto [ram_best_idx, ram_best_match] = ram_eligible && !exact_retry ? parked.find(job, restore_ceiling) : std::pair<size_t, ParkedMatch>{parked.lanes.size(), ParkedMatch::miss};
             [[maybe_unused]] const uint32_t ram_best_len = ram_best_idx != parked.lanes.size() ? uint32_t(parked.lanes[ram_best_idx].tokens.size()) : 0u;
             const auto try_ram_parked_restore = [&]() {
                 if (!ram_eligible || lane_restored || ssd_restored_this_request || ram_best_idx == parked.lanes.size()) return;
@@ -9217,14 +9622,15 @@ int target_cli(int argc, char** argv) {
             // Both DFlash2 models can capture a greedy, single-packet prompt.
             // A checkpoint restored from disk already owns this frontier.
             const bool short_prompt = shared_prefix_cache_enabled && parked_lane_budget_bytes &&
-                dflash2 && job.reset && job.known_prefill && job.prefill_final && !job.generate &&
+                dflash2 && job.reset && job.known_prefill && !job.generate &&
                 !job.branch && !job.lookup && !broker && !lane_restored && !ssd_restored_this_request &&
-                job.lane_prompt.empty() && !job.tokens.empty() && job.tokens.size() < SharedPrefixCacheState::boundary_tokens &&
+                job.prefill_final && job.lane_prompt.empty() &&
+                !job.tokens.empty() && job.tokens.size() < SharedPrefixCacheState::boundary_tokens &&
                 job.sampling.policy.temperature == 0.0;
 #else
             constexpr bool short_prompt = false;
 #endif
-            if (shared_prefix_cache_enabled && !ssd_restored_this_request && !job.branch && !broker && !lane_restored &&
+            if (!live_gpu_lanes && shared_prefix_cache_enabled && !ssd_restored_this_request && !job.branch && !broker && !lane_restored &&
                 !job.tokens.empty() && shared_prefix_cache.active_valid &&
                 shared_prefix_cache.active_tokens.size() == stack.position()) {
                 const uint32_t before_pos = stack.position();
@@ -9232,13 +9638,17 @@ int target_cli(int argc, char** argv) {
                     job.known_prefill && before_pos == 0 && job.lane_prompt.size() > 1;
                 std::vector<uint32_t> candidate_history = shared_prefix_cache.active_tokens;
                 if (sp_use_lane) {
-                    candidate_history.insert(candidate_history.end(), job.lane_prompt.begin(), job.lane_prompt.end() - 1);
+                    const auto limit = std::min(restore_ceiling, job.lane_prompt.size() - 1);
+                    candidate_history.insert(candidate_history.end(), job.lane_prompt.begin(), job.lane_prompt.begin() + ptrdiff_t(limit));
                 } else {
                     candidate_history.insert(candidate_history.end(), job.tokens.begin(), job.tokens.end());
                 }
                 SharedPrefixAnchor* best_anchor = nullptr;
                 for (auto& anchor : shared_prefix_cache.anchors) {
+                    if (anchor.tokens.size() > restore_ceiling) continue;
                     if (anchor.resident && before_pos) continue;
+                    if (anchor.greedy_only && (!job.known_prefill ||
+                        (job.reset ? job.sampling : sampler.options()).policy.temperature != 0.0)) continue;
                     // While extending a resident lineage, replacing it from
                     // an unrelated full anchor would overwrite shared rows.
                     if (resident.rows && before_pos) continue;
@@ -9310,10 +9720,21 @@ int target_cli(int argc, char** argv) {
 #endif
             // All anchor and lane iterators are now out of scope. A miss
             // must release descendants before the first new KV write.
-            if (job.reset && share_rows) {
+            if (job.reset && share_rows && !live_gpu_lanes) {
                 if (!root_restored) preserve_retry_roots(0);
                 prune_rows(root_restored ? resident.rows : 0u);
             }
+#if defined(TOKSPUR_PRIVATE_NATIVE_MTP) && defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL)
+            // Arm only after cache selection. A restored prefix may already
+            // own part or all of the pre-header draft window.
+            if (point_end) {
+                const auto started = Clock::now();
+                dflash2->discard_prefill_point();
+                const auto materialized = dflash2->begin_prefill_point(live_cut, point_end);
+                mtp_prime_gpu_ms += materialized.gpu_ms;
+                mtp_prime_wall_ms += milliseconds(started);
+            }
+#endif
             if (overlap_prefill && job.known_prefill
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
                 && job.prefill_final
@@ -9338,12 +9759,6 @@ int target_cli(int argc, char** argv) {
 #endif
                     && (job.tokens.size() - input_at > 16);
                 if (split_boundary_16) request_overlap_pipelined = true;
-                const size_t prefill_slice_cap =
-#ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-                    (native_prefill_dense_nax && native_prefill_grouped_nax) ? size_t(stack_known_cap) : std::min<size_t>(known_token_capacity, 512u);
-#else
-                    std::min<size_t>(known_token_capacity, 512u);
-#endif
                 const size_t base_pos_at_input = stack.position();
                 size_t prefill_shared_lcp = 0;
                 if (shared_prefix_cache_enabled && !job.branch && !broker && shared_prefix_cache.active_valid &&
@@ -9357,30 +9772,28 @@ int target_cli(int argc, char** argv) {
                 const auto chunk_count_at = [&](size_t offset) -> size_t {
                     if (offset >= job.tokens.size()) return 0;
                     const size_t abs_pos = base_pos_at_input + (offset - input_at);
-                    size_t n = std::min<size_t>(prefill_slice_cap, job.tokens.size() - offset);
-                    if (split_boundary_16 && job.tokens.size() - offset > 16) {
-                        n = std::min<size_t>(n, (job.tokens.size() - 16) - offset);
-                    } else if (ple_async_gather_enabled && ple_overlap && ple_host_cap >= 512 &&
-                               prefill_slice_cap >= 2048 && (abs_pos % 512 == 0) && (abs_pos % prefill_slice_cap != 0)) {
-                        n = std::min<size_t>(n, prefill_slice_cap - (abs_pos % prefill_slice_cap));
+                    // Replanning a short physical fragment would select different
+                    // kernels on the 4K path. It has already been checked against
+                    // the plan made from the complete logical packet.
+                    if (live_chunk) {
+                        require(!offset && !input_at && live_chunk->rows == job.tokens.size(),
+                                "live prefill advanced an unexpected prefix");
+                        return live_chunk->rows;
                     }
-                    if (abs_pos < short_split) n = std::min(n, short_split - abs_pos);
+                    const size_t remaining = job.tokens.size() - offset;
+                    size_t n = prefill_partition.rows(abs_pos, remaining, first_prompt_at, prefill_shared_lcp,
+                        short_split, split_boundary_16, [&](size_t rows) {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
-                    if (ssd_manager && ssd_manager->enabled() && ssd_history_valid && !job.branch && !broker) {
-                        n = clamp_chunk_to_ssd_milestone(abs_pos, n, job.tokens.size() - offset);
-                    }
+                            if (ssd_manager && ssd_manager->enabled() && ssd_history_valid && !job.branch && !broker)
+                                return clamp_chunk_to_ssd_milestone(abs_pos, rows, remaining);
 #endif
-                    const size_t clamped = clamp_chunk_to_shared_prefix_boundary(
-                        n, abs_pos, prefill_shared_lcp, SharedPrefixCacheState::boundary_tokens);
-                    const bool clamped_for_shared_prefix =
-                        clamped < n && (job.tokens.size() - offset - clamped != 1);
-                    if (clamped_for_shared_prefix) {
-                        n = clamped;
-                    }
-                    if (!clamped_for_shared_prefix && ple_async_gather_enabled && !split_boundary_16 && n > 2 &&
-                        (job.tokens.size() - offset - n == 1)) {
-                        --n;
-                    }
+                            return rows;
+                        });
+                    // Only publish the state of a completed prefix packet. A
+                    // cut taken inside a larger MoE dispatch can already
+                    // reflect tokens outside the checkpoint's cache key.
+                    if (abs_pos < first_prompt_at && prefill_shared_lcp < first_prompt_at)
+                        require(n <= first_prompt_at - abs_pos, "prefill crossed a reusable prompt boundary");
                     if (predecessor_at && !resident.rows && abs_pos < predecessor_at) {
                         n = std::min<size_t>(n, predecessor_at - abs_pos);
                     }
@@ -9396,6 +9809,9 @@ int target_cli(int argc, char** argv) {
                 for (size_t at = input_at; at < job.tokens.size();) {
                     if (parked_weight_residency) gpu.note_weight_activity();
                     const size_t count = chunk_count_at(at);
+#ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+                    if (live_cut && live_cut == stack.position()) stack.capture_current_prefill_point();
+#endif
                     const auto chunk_started = Clock::now();
                     PrefillChunkTiming chunk_timing{};
                     chunk_timing.tokens = uint32_t(count);
@@ -9417,6 +9833,22 @@ int target_cli(int argc, char** argv) {
                     const bool chunk_emit_logits = !job.final_logits || (job.prefill_final && at + count == job.tokens.size());
                     const size_t next_at = at + count;
                     const size_t next_count = chunk_count_at(next_at);
+                    const size_t remaining_after = live_chunk ? live_chunk->remaining_after : job.tokens.size() - next_at;
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+                    if (finish_suffix) {
+                        own_memory_guard();
+                        const auto base = stack.position();
+                        require(!at && count == job.tokens.size() && chunk_emit_logits && !remaining_after &&
+                                base == position && live_cut == base + live_suffix.marker && sampler.matches(base),
+                                "staged live suffix changed its partition");
+                        advance_started = Clock::now();
+                        auto result = stack.step_live_suffix(chunk_tokens, {}, {}, live_suffix_groups, live_suffix.marker);
+                        require(result.has_value(), "missing final live suffix group");
+                        publish_known(std::move(*result), chunk_tokens, base, true, 0);
+                        live_suffix = {};
+                        advance_finished = Clock::now();
+                    } else
+#endif
                     if (ple_overlap && ple_host_cap >= count && (count > 1 || next_count > 1)) {
                         own_memory_guard();
                         const auto base = stack.position();
@@ -9441,13 +9873,14 @@ int target_cli(int argc, char** argv) {
                         } else if (count > 1) {
                             const auto entry_history = stack.committed_history();
                             current_exit_history = gather_known_dedup(chunk_tokens, entry_history, ple_chunk_ids,
-                                ple_gather_scratch, known_rows, known_embeddings, true);
+                                ple_gather_scratch, known_rows, known_embeddings, true, inherited_history && !at,
+                                base && !next_count && count <= 256 && ple_nocache_file.valid());
                             require(entry_history == stack.committed_history(),
                                 "prefill window history assertion failed: entry_history == stack_committed_history");
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                             if (ple_async) cache.seed_from_dedup(ple_gather_scratch, std::span(known_embeddings).first(count * channels));
 #endif
-                            stateless_prefill_ple_rows += count * 16;
+                            stateless_prefill_ple_rows += ple_gather_scratch.pairs.size();
                         } else {
                             const auto lookups = stack.lookups(chunk_tokens);
                             for (size_t i = 0; i < count; ++i) {
@@ -9474,7 +9907,7 @@ int target_cli(int argc, char** argv) {
                                     }
                                 })};
                                 advance_started = Clock::now();
-                                advance_known_prepared(chunk_tokens, base, chunk_emit_logits, job.tokens.size() - next_at, command_timing);
+                                advance_known_prepared(chunk_tokens, base, chunk_emit_logits, remaining_after, command_timing);
                                 advance_finished = Clock::now();
                                 prefetch_worker.join();
                                 chunk_timing.prefetch_join_wait_ms = milliseconds(*advance_finished);
@@ -9487,16 +9920,18 @@ int target_cli(int argc, char** argv) {
                             prefetched_exit_history = next_exit_history;
                         } else {
                             advance_started = Clock::now();
-                            advance_known_prepared(chunk_tokens, base, chunk_emit_logits, job.tokens.size() - next_at, command_timing);
+                            advance_known_prepared(chunk_tokens, base, chunk_emit_logits, remaining_after, command_timing);
                             advance_finished = Clock::now();
                         }
                     } else {
                         advance_started = Clock::now();
-                        advance_known(chunk_tokens, chunk_emit_logits, job.tokens.size() - next_at, command_timing);
+                        advance_known(chunk_tokens, chunk_emit_logits, remaining_after, command_timing);
                         advance_finished = Clock::now();
                     }
-                    chunk_timing.pre_advance_ms = milliseconds_between(chunk_started, *advance_started);
-                    chunk_timing.advance_ms = milliseconds_between(*advance_started, *advance_finished);
+                    // Include all work on this packet, excluding time
+                    // suspended while another slot ran or the host waited.
+                    chunk_timing.pre_advance_ms = staged_setup_ms + milliseconds_between(chunk_started, *advance_started);
+                    chunk_timing.advance_ms = staged_advance_ms + milliseconds_between(*advance_started, *advance_finished);
                     chunk_timing.stack_wall_ms = last_known_step_batch.wall_ms;
                     chunk_timing.stack_gpu_ms = last_known_step_batch.gpu_ms;
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -9540,9 +9975,9 @@ int target_cli(int argc, char** argv) {
                                 (at + count == job.tokens.size() && chunk_emit_logits && retained.matches(pfx)));
                             const bool exact_fork = fork_at && pfx == fork_at;
                             const bool predecessor = pfx == predecessor_at && !resident.rows;
-                            const bool coarse = freeze_at && pfx >= freeze_at &&
+                            const bool coarse = ResidentRows::reached(freeze_at, pfx, live_prompt_marker.has_value()) &&
                                 (!resident.rows || resident.rows == predecessor_at || freeze_at > resident.rows + 8192);
-                            const bool begin_root = (exact_fork || predecessor || coarse) && pfx > resident.rows &&
+                            const bool begin_root = !live_gpu_lanes && (exact_fork || predecessor || coarse) && pfx > resident.rows &&
                                 !transient_lane && pfx < target_context_length;
                             if (begin_root) {
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -9556,16 +9991,18 @@ int target_cli(int argc, char** argv) {
                                 if (exact_fork) fork_at = 0;
                                 if (coarse) freeze_at = predecessor_at = 0;
                             }
-                            if (aligned_boundary || exact_packet_end || short_boundary || begin_root) {
+                            const bool early = pfx == first_prompt_at && pfx > prefill_shared_lcp;
+                            if (pfx >= first_prompt_at) first_prompt_at = 0;
+                            if (aligned_boundary || exact_packet_end || short_boundary || begin_root || early) {
                                 const auto cap_started = Clock::now();
-                                if (capture_shared_prefix(shared_prefix_cache.active_tokens, exact_packet_end || short_boundary || begin_root)) {
+                                if (capture_shared_prefix(shared_prefix_cache.active_tokens, exact_packet_end || short_boundary || begin_root || early, early)) {
                                     capture_ms += milliseconds(cap_started);
                                 }
                             }
                         }
                     }
                     chunk_timing.capture_ms = capture_ms - chunk_capture_before;
-                    chunk_timing.wall_ms = milliseconds(chunk_started);
+                    chunk_timing.wall_ms = staged_setup_ms + staged_advance_ms + milliseconds(chunk_started);
                     prefill_timing.add(chunk_timing);
                     at += count;
                 }
@@ -9590,6 +10027,100 @@ int target_cli(int argc, char** argv) {
                     shared_prefix_cache.active_tokens.push_back(job.tokens[at]);
                 }
             }
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+            if (live_prompt_marker && !live_repeat && !job.generate && !job.tokens.empty() && job.known_prefill && job.prefill_final) {
+                require(live_cut && stack.prefill_point_position() == live_cut,
+                        "missing live target checkpoint at the trusted assistant header");
+#ifdef TOKSPUR_PRIVATE_NATIVE_MTP
+                require(dflash2->prefill_point_position() == live_cut,
+                        "missing live draft checkpoint at the trusted assistant header");
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+                if (live_gpu_lanes && retain_live_prompt) {
+                    auto& image = *live_images[*live_index];
+                    if (image.binding) {
+                        require(image.binding->slot == *live_index && image.binding->cut == live_cut &&
+                                image.bound_ids.size() == stack.position() && !image.sealed,
+                                "retained prompt differs from live binding");
+                        image.sealed = true;
+                    }
+                }
+#endif
+                // Retention is decided only after both checkpoints are sealed.
+                // The header must never choose an arithmetic partition.
+                if (!retain_live_prompt) {
+                    dflash2->discard_prefill_point();
+                    stack.discard_prefill_point();
+                }
+#endif
+                live_cut = 0;
+            }
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+            if (live_chunk && !job.prefill_final && !live_page_restore &&
+                live_images[*live_index]->page_cut == stack.position() && !live_page_reserved()) {
+                const auto length = live_images[*live_index]->page_cut;
+                require(stack.position() == length && dflash2->context_len() == length && live_cut > length &&
+                        !inherited_history && !live_images[*live_index]->binding && length &&
+                        shared_prefix_cache.active_valid && shared_prefix_cache.active_tokens.size() == length &&
+                        sampler.options().policy.temperature == 0, "invalid live document capture");
+                const auto started_capture = Clock::now();
+                if (dflash2->deferred_context_rows()) {
+                    const auto flush = dflash2->flush_context();
+                    mtp_prime_gpu_ms += flush.gpu_ms;
+                    mtp_prime_wall_ms += milliseconds(started_capture);
+                }
+                discard_live_page();
+                stack.capture_live_page();
+                dflash2->capture_live_page();
+                live_page.slot = uint32_t(*live_index);
+                live_page.policy = gpu.kernel_policy();
+                live_page.execution = uint32_t(stack.execution());
+                live_page.residual = stack.known_residual_reuse();
+                live_page.reference = live_reference;
+                live_page.widths = live_images[*live_index]->page_widths;
+                live_page.ids = shared_prefix_cache.active_tokens;
+                live_page.published = false;
+                ++shared_prefix_cache.captures;
+                capture_ms += milliseconds(started_capture);
+            }
+            if (live_chunk && job.prefill_final) {
+                // Publish only after the same lane completes the input. A
+                // second lane may already have replaced a provisional image.
+                if (!live_page.published && !live_page.ids.empty() && live_page.slot == *live_index) {
+                    const auto cut = live_page.ids.size();
+                    require(!live_images[*live_index]->binding && live_images[*live_index]->page_cut == cut &&
+                            stack.live_page_position() == cut && dflash2->live_page_position() == cut,
+                            "live document checkpoint lost before prompt commit");
+                    live_page.published = true;
+                }
+                // A changed question must see the same earlier prompt whether
+                // or not an unrelated request occupied a different GPU slot.
+                // Partial and abandoned prompts never enter the shared history.
+                commit_recent_shared_prefix();
+                const auto length = stack.position();
+                if (!live_images[*live_index]->binding && !live_repeat && !retain_live_prompt &&
+                    length <= mtp_input_packet_max &&
+                    shared_prefix_cache.active_valid && shared_prefix_cache.active_tokens.size() == length &&
+                    sampler.options().policy.temperature == 0 && retained.matches(length)) {
+                    const auto started_capture = Clock::now();
+                    if (dflash2->deferred_context()) {
+                        const auto flush = dflash2->flush_context();
+                        mtp_prime_gpu_ms += flush.gpu_ms;
+                        mtp_prime_wall_ms += milliseconds(started_capture);
+                    }
+                    auto& image = *live_images[*live_index];
+                    stack.capture_live_repeat_point();
+                    dflash2->capture_live_repeat_point();
+                    image.repeat_policy = gpu.kernel_policy();
+                    image.repeat_execution = uint32_t(stack.execution());
+                    image.repeat_residual = stack.known_residual_reuse();
+                    image.repeat_logits = retained.get(length).logits;
+                    image.repeat_ids = shared_prefix_cache.active_tokens;
+                    ++shared_prefix_cache.captures;
+                    capture_ms += milliseconds(started_capture);
+                }
+            }
+#endif
+#endif
             if (broker && input_at < job.tokens.size()) broker->input();
             const bool prefill_packet_complete = !job.known_prefill
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
@@ -9633,10 +10164,11 @@ int target_cli(int argc, char** argv) {
             }
 #endif
             const auto prefill_finished = Clock::now();
-            const auto prefill_ms = milliseconds_between(started, prefill_finished); Json::Array generated; double batch_wall = 0, batch_gpu = 0;
+            const auto staged_ms = staged_setup_ms + staged_advance_ms;
+            const auto prefill_ms = staged_ms + milliseconds_between(started, prefill_finished); Json::Array generated; double batch_wall = 0, batch_gpu = 0;
             prefill_timing.finish(prefill_ms, started, prefill_loop_started, prefill_loop_finished, prefill_finished);
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
-            const uint64_t prefill_dispatches = gpu.lifetime_dispatches() - dispatches_before_prefill;
+            const uint64_t prefill_dispatches = staged_dispatches + (gpu.lifetime_dispatches() - dispatches_before_prefill);
             if (!job.tokens.empty()) {
                 last_prefill_timing = std::move(prefill_timing);
                 last_prefill_wall_ms = prefill_ms;
@@ -9663,6 +10195,13 @@ int target_cli(int argc, char** argv) {
                     if (use_prompt_delta) {
                         const bool complete = lane_tokens_valid && lane_tokens.size() == stack.position();
                         dflash2->refresh_prompt_vocab(complete ? std::span<const uint32_t>(lane_tokens) : std::span<const uint32_t>{});
+                    }
+#endif
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+                    if (live_index) {
+                        require(lane_tokens_valid && lane_tokens.size() == stack.position(),
+                                "live isolation requires the complete prompt history");
+                        live_test_prompt = lane_tokens;
                     }
 #endif
                     maybe_park_prompt_boundary();
@@ -9692,7 +10231,7 @@ int target_cli(int argc, char** argv) {
 #endif
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2
             // Restored lanes can carry a sampled request's costs and burst history.
-            // Start once per greedy request, after restoration, never at packet splits.
+            // Reset once per greedy request after restoration, never at packet splits.
             if (dflash2 && !measured_controller && generation_command && generation_command->begin &&
                 !generation_command->abort && sampler.options().policy.temperature == 0.0) {
                 dflash2->reset_controller_state();
@@ -10132,7 +10671,17 @@ int target_cli(int argc, char** argv) {
                 batch_wall += flush_wall; batch_gpu += flush.gpu_ms;
                 mtp_prime_wall_ms += flush_wall; mtp_prime_gpu_ms += flush.gpu_ms;
             }
-            if (dflash2 && dflash2->deferred_context()) {
+#if defined(TOKSPUR_LIVE_LANE_WORKER) && !defined(TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC)
+            // Keep verified taps in this slot's own staging buffer. The next
+            // draft projects them in its normal submission, even after other
+            // slots run. Final, stop, abort and diagnostic packets still drain.
+            const bool live_round = live_gpu_lanes && job.generate && generation_command &&
+                generation_command->v2 && !stop_id && generated.size() < mtp_generation.remaining() &&
+                !concurrent_state_proof && !profiling && counter_sampling == ProfileMode::disabled;
+#else
+            constexpr bool live_round = false;
+#endif
+            if (dflash2 && dflash2->deferred_context() && (!live_round || mtp_generation.stop_queued())) {
                 // Drain committed context before reporting completion so the generation clock includes its final priming work.
                 const auto flush_started = Clock::now();
                 const auto flush = dflash2->flush_context();
@@ -10154,6 +10703,7 @@ int target_cli(int argc, char** argv) {
                 if (mtp_generation.finish(uint32_t(generated.size()), stack.position(), stop_id.has_value())) ++mtp_discarded_anchors;
             } else if (!mtp_request_carry && mtp_lookahead_anchor && mtp_anchor.clear()) ++mtp_discarded_anchors;
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+            if (generation_command) carrier_cost_replay.end_packet(generation_command->id, !mtp_generation.active());
             if (carrier_packet_tail.open) gpu.end_carrier_diagnostic();
 #endif
 #endif
@@ -10248,6 +10798,13 @@ int target_cli(int argc, char** argv) {
                 auto fields = std::move(value).take_object();
 #if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
                 if (batch_result) fields.emplace_back("agent_batch", std::move(*batch_result));
+#ifdef TOKSPUR_LIVE_LANE_WORKER
+                if (inherited_history) {
+                    fields.emplace_back("live_inherited", Json::integer(live_images[*live_index]->prefill.inherited()));
+                    fields.emplace_back("live_target_copy_bytes", Json::integer(live_target_copy));
+                    fields.emplace_back("live_draft_copy_bytes", Json::integer(live_draft_copy));
+                }
+#endif
 #endif
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                 if (agent_plain_starts) {
@@ -10287,6 +10844,36 @@ int target_cli(int argc, char** argv) {
             }
 #endif
             if (parked_weight_residency && (!job.tokens.empty() || !generated.empty())) gpu.note_weight_activity();
+#if defined(TOKSPUR_LIVE_LANE_WORKER) && !defined(TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC)
+            // A V2 packet with generation still active has no final answer.
+            // Avoid a host scan, SHA and partial sort of the vocabulary per
+            // round. The final packet (including stop/overflow drain), abort,
+            // prefill, isolation probes and ordinary clients retain the full
+            // evidence record. Both wire validators check each transition.
+            if (live_round) {
+                require(mtp_generation.active() && !broker && !lookup && !branches && !ssd_manager && !stop_id &&
+                        job.tokens.empty() && !job.reset && !job.branch && !job.lookup,
+                        "unsupported active live generation");
+                static_cast<void>(gpu.last_profile());
+                Json::Object fields{
+                    {"event", Json("done")}, {"live_round", Json(true)},
+                    {"generated_ids", Json(std::move(generated))}, {"committed_prefix", Json::integer(stack.position())},
+                    {"status", Json("length")}, {"finish_reason", Json("length")}, {"stop_id", Json()},
+                    {"continuation_allowed", Json(retained.continuable(stack.position()))},
+                    {"sampling", sampling_json(sampler, stack.position())},
+                    {"small_gemv_column_splits", Json::integer(small_gemv_splits)},
+                    {"block_gemv_formats", Json::integer(block_gemv_formats)},
+                    {"mapped_weight_region_limit_bytes", Json::integer(pack_region_limit)},
+                    {"stack_execution", Json(execution_name(stack.execution()))},
+                    {"recurrent_replay_captures", Json::integer(stack.replay_capture_count())},
+                    {"replay_prepared", Json(stack.replay_prepared())},
+                    {"request_wall_ms", number(milliseconds(started))},
+                    {"generation_batch_wall_ms", number(batch_wall)}, {"generation_batch_gpu_ms", number(batch_gpu)}};
+                std::cout << math_envelope(Json(std::move(fields)), true).dump() << std::endl;
+                pressure_reset_required = false;
+                continue;
+            }
+#endif
             std::cout << decorate(lane_report(lookup_report(Json(Json::Object{{"event", Json("done")}, {"generated_ids", Json(std::move(generated))}, {"committed_prefix", Json::integer(stack.position())},
                 {"status", Json(stop_id ? "stopped" : job.generate ? "length" : "prefilled")}, {"finish_reason", stop_id ? Json("stop") : job.generate ? Json("length") : Json()},
                 {"stop_id", stop_id ? Json::integer(*stop_id) : Json()}, {"continuation_allowed", Json(retained.continuable(stack.position()))},
@@ -10295,7 +10882,7 @@ int target_cli(int argc, char** argv) {
                 {"last_prefill_wall_ms", number(last_prefill_wall_ms)},
                 {"last_prefill_timing", prefill_timing_record(last_prefill_timing)},
 #endif
-                {"request_wall_ms", number(milliseconds(started))}, {"generation_batch_wall_ms", number(batch_wall)}, {"generation_batch_gpu_ms", number(batch_gpu)},
+                {"request_wall_ms", number(staged_ms + milliseconds(started))}, {"generation_batch_wall_ms", number(batch_wall)}, {"generation_batch_gpu_ms", number(batch_gpu)},
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM
                 {"prefill_batch_top10_enabled", Json(gpu.prefill_batch_top10())},
                 {"prefill_batch_mixture_enabled", Json(gpu.prefill_batch_mixture())},
@@ -10359,7 +10946,7 @@ int target_cli(int argc, char** argv) {
                 {"wide_q8_many_routes", wide_many_routes_json(gpu.wide_q8_many_routes())},
                 {"wide_q8_many_request_routes", wide_many_routes_json(wide_many_routes_delta(gpu.wide_q8_many_routes(), wide_many_request_before))},
 #endif
-                {"checkpoint_reuse", Json(job.branch ? ((selected || ssd_restored_this_request) ? "restored" : "cold_miss") : (ssd_restored_this_request ? "ssd_restored" : "off"))},
+                {"checkpoint_reuse", Json((live_repeat || live_page_restore) ? "restored" : job.branch ? ((selected || ssd_restored_this_request) ? "restored" : "cold_miss") : (ssd_restored_this_request ? "ssd_restored" : "off"))},
                 {"checkpoint_ssd_restored", Json(ssd_restored_this_request)},
                 {"checkpoint_restored_tokens", Json::integer(input_at)}, {"replayed_input_tokens", Json::integer(job.tokens.size() - input_at)},
                 {"checkpoint_capture_wall_ms", number(capture_ms)}, {"checkpoint_restore_wall_ms", number(restore_ms)},
@@ -10402,7 +10989,8 @@ int target_cli(int argc, char** argv) {
 #endif
             pressure_reset_required = false;
         } catch (const FormatError& e) {
-            emit_error(e, false);
+            emit_error(e, live_gpu_lanes != 0);
+            if (live_gpu_lanes) return 1;
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
             if (carrier_mode != CarrierDiagnosticMode::off || carrier_cost_replay.enabled()) return 1;
 #endif
