@@ -9,9 +9,9 @@
 
 Use Qwen in Claude Code, Codex CLI or your editor. You can also check a contract against your policies and open the suggested edits in Word.
 
-**[What’s new in tokspur 1.0.0](https://github.com/san-digital/tokspur/releases/tag/v1.0.0)**
+**[Branch a chat while Qwen writes with tokspur v1.1.0](https://github.com/san-digital/tokspur/releases/tag/v1.1.0)**
 
-Ask which parts of your code still call an old API. Then ask which tests cover those calls. With DFlash2 at temperature zero, tokspur can [reuse the start of a long prompt](#get-faster-follow-ups) when you send the same files with a different question.
+Give Qwen a booking policy and ask it to draft a guest email. While it writes, [start a second chat](#branch-a-chat) from the same policy for a staff checklist. Qwen reads the policy once and writes two separate replies.
 
 [Install tokspur](#install-in-seconds) | [Choose a model](#choose-a-model) | [Connect a client](#connect-a-client) | [Review a contract](#review-a-contract) | [Benchmarks](#how-fast-is-it)
 
@@ -126,6 +126,23 @@ With DFlash2 running, set the temperature to zero in your client. Start with the
 When you change the question, tokspur can pick up from a saved point in the text. If you repeat the whole prompt while it’s still in memory, tokspur can skip reading it again. It generates a fresh reply each time.
 
 In our [v1.0.0 test on a 128 GB M5 Max](https://tokspur.com/results/#follow-ups), we changed the last instruction after 1,024 parcel records. With DFlash2 at temperature zero, both models reused **25,600 tokens**, leaving 91 for Qwen4 to read and 80 for Flash-Next.
+
+## Branch a chat
+
+With live KV forking you can start up to three more chats from the original prompt or a saved point in the reply. The first chat keeps going. You choose what each branch reads.
+
+Live forks are off by default. With DFlash2 installed, stop your usual server and run one of these commands.
+
+```sh
+tokspur --model qwen4 serve --speed-preset --drafter dflash2 --agents 4 --context-length 32768 --live-forks
+tokspur --model flash-next serve --speed-preset --drafter dflash2 --agents 4 --context-length 32768 --live-forks
+```
+
+[Try the guest email and checklist in Python](https://tokspur.com/guides/live-forks/) or [use the API](https://tokspur.com/docs/api/#live-forks). The example opens a chat, uses its handle to start a second one, then releases the handle.
+
+This mode accepts text through Chat Completions at temperature zero with thinking off. Leave out tools and custom stops. For editors, MCP, document review or SSD checkpoints, restart with your usual command.
+
+On a 128 GB M5 Max, [all 18 branches](https://tokspur.com/results/#live-forks) started returning text before the original reply finished. We tested nine branches per model with the signed v1.1.0 release.
 
 ## Connect a client
 

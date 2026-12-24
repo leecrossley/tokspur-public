@@ -4,6 +4,12 @@ How quickly can your Mac fix a line of Python? Ask Qwen to correct a basket tota
 
 For a generation test, try [Anubis](#reproduce-the-1-anubis-qwen4-result). Our Qwen4-35B-A3B entry led all 21 matching results on 19th December 2026. Anubis measures output speed, including thinking tokens.
 
+## Check that two chats overlap
+
+Try the [live forks example](https://tokspur.com/guides/live-forks/) with the signed v1.1.0 release. Start a guest email, then branch from the original booking policy to write a checklist. The example sends the second request as soon as the first reply starts.
+
+We checked that each branch generated tokens before the first reply finished. [See the overlap test](https://tokspur.com/results/methodology/#live-forks). Restart the server without `--live-forks` before running the edit test below.
+
 ## Run the two-edit speed test
 
 [Install tokspur](https://tokspur.com/get-started/), pull Qwen4 with DFlash2 and start a clean server.
