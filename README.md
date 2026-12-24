@@ -125,6 +125,8 @@ With DFlash2 running, set the temperature to zero in your client. Start with the
 
 When you change the question, tokspur can pick up from a saved point in the text. If you repeat the whole prompt while it’s still in memory, tokspur can skip reading it again. It generates a fresh reply each time.
 
+In our [v1.0.0 test on a 128 GB M5 Max](https://tokspur.com/results/#follow-ups), we changed the last instruction after 1,024 parcel records. With DFlash2 at temperature zero, both models reused **25,600 tokens**, leaving 91 for Qwen4 to read and 80 for Flash-Next.
+
 ## Connect a client
 
 Run `tokspur key` for the local API key and set the model name to `tokspur`. The server supports OpenAI Chat Completions and Responses, plus Anthropic Messages. For MCP tools, configure your client to launch `tokspur mcp` over standard input and output.
