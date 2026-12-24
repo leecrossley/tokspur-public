@@ -343,7 +343,7 @@
     },
     {
       "path": "native/kernels/qsa_prefill.metal",
-      "sha256": "d3e0fb3448bcdb37671dce45d0badb2aa5877ff4d4f5d34fdec786ae2474fa9e",
+      "sha256": "3077896ec40266c6762548d49772bc585a830c989874dbc6f3cf75bf6f2d4c36",
       "sources": [
         "llama.cpp"
       ],
@@ -351,7 +351,7 @@
         "kernel_mul_mm_id tile and quantisation adaptation"
       ],
       "status": "recorded-adaptation",
-      "lines": 1103
+      "lines": 1106
     },
     {
       "path": "native/kernels/qsa_prefill_nax.metal",
@@ -367,7 +367,7 @@
     },
     {
       "path": "native/kernels/nax_prefill.metal",
-      "sha256": "77cd29105a7966af6f11c3a3fadd291d71f9cc08d993f10f19370702706aadac",
+      "sha256": "9fd56dd0513aa266f4fa9710d054de82a2decfd14ee6edc73c8e88221d2304f6",
       "sources": [
         "llama.cpp",
         "Splash"
@@ -378,11 +378,11 @@
         "shared/gguf_float.metal three-part BF16 weight split and plane matmul"
       ],
       "status": "recorded-adaptation",
-      "lines": 12084
+      "lines": 12139
     },
     {
       "path": "native/kernels/verify_hc_gdn_fused.metal",
-      "sha256": "d95d8fb7b0e5364d9a8666a58a905cc723b6d2d62d9a2b7979c4dbdc0211e267",
+      "sha256": "e9c07a436a5551af76d290ea4533e1e2794e2c8a07a55ce4f6a61aebcb90428a",
       "sources": [
         "Splash"
       ],
@@ -390,7 +390,7 @@
         "common/split_reduce.h arrival and reduction"
       ],
       "status": "recorded-adaptation",
-      "lines": 1969
+      "lines": 2002
     },
     {
       "path": "native/kernels/raw_decode.metal",
@@ -419,7 +419,7 @@
     },
     {
       "path": "native/kernels/gdn_chunk.metal",
-      "sha256": "4029e30d364afbc7695034278a62af2dba86c3411f2013553a6af494d7c46d0f",
+      "sha256": "4161abf75b2580628418de13503167e256ac56de9bf66fe70a5f162f165ca596",
       "sources": [
         "llama.cpp"
       ],
@@ -427,11 +427,11 @@
         "CS64 delta-net algebra from src/models/delta-net-base.cpp"
       ],
       "status": "recorded-adaptation",
-      "lines": 1368
+      "lines": 1408
     },
     {
       "path": "native/src/gdn_chunk_math.cpp",
-      "sha256": "142a94c59494b99c79c0db08146059f6061b00b1a3465d9d6d7b5e4b3598679e",
+      "sha256": "2a028e8ee8f2c054aeb1ac49cf876ca1cedbfcc0a164f3d6719e45cdc151a8d9",
       "sources": [
         "llama.cpp"
       ],
@@ -439,7 +439,7 @@
         "CPU reference for the CS64 graph algebra in src/models/delta-net-base.cpp"
       ],
       "status": "recorded-adaptation",
-      "lines": 157
+      "lines": 165
     },
     {
       "path": "native/kernels/qsa_sparse_attention.metal",
@@ -479,7 +479,7 @@
     },
     {
       "path": "native/src/dflash2_drafter.cpp",
-      "sha256": "ae5ea0102457315cb5c0d92bf0f445aa5c8bfb63450665a1fa76d60d8839f62b",
+      "sha256": "c497dc96f0fed6882d136e693458180b070e42c7be51de152dd8dbd23bee54f8",
       "sources": [
         "Splash"
       ],
@@ -487,11 +487,11 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 2487
+      "lines": 3056
     },
     {
       "path": "native/include/tokspur/dflash2_drafter.hpp",
-      "sha256": "18f461293a093d96c6b2d1dcd2d4fd668e7a469c458b10c1bd2d7dfc3cdfc29c",
+      "sha256": "d4391655b79240b25aa32ac4afd1babe7aab4aa8a7ab579c4aba53f05f5cf1a5",
       "sources": [
         "Splash"
       ],
@@ -499,7 +499,7 @@
         "DFlash2VerifyBudget"
       ],
       "status": "recorded-adaptation",
-      "lines": 490
+      "lines": 567
     },
     {
       "path": "native/kernels/gemv.metal",

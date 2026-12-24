@@ -176,10 +176,11 @@ static inline void decode32_planar_v3(device const uchar* exp_base, uint out_row
         #pragma unroll
         for (ushort w = 0; w < 4; ++w) {
             const uint h0 = qh >> (uint(w) * 4u), h1 = qh >> (16u + uint(w) * 4u);
-            const uchar4 b0 = uchar4(h0 & 1u, (h0 >> 1u) & 1u, (h0 >> 2u) & 1u, (h0 >> 3u) & 1u) << uchar4(4u);
-            const uchar4 b1 = uchar4(h1 & 1u, (h1 >> 1u) & 1u, (h1 >> 2u) & 1u, (h1 >> 3u) & 1u) << uchar4(4u);
-            const uchar4 q0 = (as_type<uchar4>(q4[w]) & uchar4(15u)) | b0;
-            const uchar4 q1 = (as_type<uchar4>(q4[w]) >> uchar4(4u)) | b1;
+            // Spread bits 0..3 to bit 4 of four consecutive bytes.
+            const uint b0 = ((h0 & 15u) * 0x02040810u) & 0x10101010u;
+            const uint b1 = ((h1 & 15u) * 0x02040810u) & 0x10101010u;
+            const uchar4 q0 = as_type<uchar4>((q4[w] & 0x0f0f0f0fu) | b0);
+            const uchar4 q1 = as_type<uchar4>(((q4[w] >> 4u) & 0x0f0f0f0fu) | b1);
             lo[w] = half4(float4(q0) * d + m);
             hi[w] = half4(float4(q1) * d + m);
         }
@@ -210,20 +211,16 @@ static inline void decode32_planar_v3(device const uchar* exp_base, uint out_row
 static inline void unpack_q4k_u8_pair_v3(uint2 q_u2, uint2 qh_u2, uint grp0, uint grp1,
                                          thread uchar4& q0_lo, thread uchar4& q0_hi,
                                          thread uchar4& q1_lo, thread uchar4& q1_hi) {
-    const uchar4 b0 = as_type<uchar4>(q_u2.x);
-    const uchar4 b1 = as_type<uchar4>(q_u2.y);
-    q0_lo = b0 & uchar4(15u);
-    q1_lo = b0 >> uchar4(4u);
-    q0_hi = b1 & uchar4(15u);
-    q1_hi = b1 >> uchar4(4u);
+    uint2 q0 = q_u2 & uint2(0x0f0f0f0fu);
+    uint2 q1 = (q_u2 >> 4u) & uint2(0x0f0f0f0fu);
     if (planar_encoding == 13u) {
-        const uchar4 h0 = as_type<uchar4>(qh_u2.x);
-        const uchar4 h1 = as_type<uchar4>(qh_u2.y);
-        q0_lo |= ((h0 >> uchar4(grp0)) & uchar4(1u)) << uchar4(4u);
-        q1_lo |= ((h0 >> uchar4(grp1)) & uchar4(1u)) << uchar4(4u);
-        q0_hi |= ((h1 >> uchar4(grp0)) & uchar4(1u)) << uchar4(4u);
-        q1_hi |= ((h1 >> uchar4(grp1)) & uchar4(1u)) << uchar4(4u);
+        q0 |= ((qh_u2 >> grp0) & uint2(0x01010101u)) << 4u;
+        q1 |= ((qh_u2 >> grp1) & uint2(0x01010101u)) << 4u;
     }
+    q0_lo = as_type<uchar4>(q0.x);
+    q0_hi = as_type<uchar4>(q0.y);
+    q1_lo = as_type<uchar4>(q1.x);
+    q1_hi = as_type<uchar4>(q1.y);
 }
 
 static inline float dot8_u8_f32_v3(uchar4 q_lo, uchar4 q_hi, float4 x_lo, float4 x_hi) {
@@ -468,11 +465,11 @@ static inline void run_nax_grouped_moe_gate_up_swiglu_v3(
             const float ml0 = dmin * float(sm_u4.z & 0xffu);
             #pragma unroll
             for (ushort w = 0; w < 4; ++w) {
-                uchar4 q0 = as_type<uchar4>(qlo[w]) & uchar4(15u);
-                uchar4 q1 = as_type<uchar4>(qhi[w]) & uchar4(15u);
+                uchar4 q0 = as_type<uchar4>(qlo[w] & 0x0f0f0f0fu);
+                uchar4 q1 = as_type<uchar4>(qhi[w] & 0x0f0f0f0fu);
                 if (planar_encoding == 13u) {
-                    q0 |= (as_type<uchar4>(hlo[w]) & uchar4(1u)) << uchar4(4u);
-                    q1 |= (as_type<uchar4>(hhi[w]) & uchar4(1u)) << uchar4(4u);
+                    q0 |= as_type<uchar4>((hlo[w] & 0x01010101u) << 4u);
+                    q1 |= as_type<uchar4>((hhi[w] & 0x01010101u) << 4u);
                 }
                 w_lo[w] = half4(float4(q0) * dl0 - ml0);
                 w_hi[w] = half4(float4(q1) * dl0 - ml0);
@@ -501,11 +498,11 @@ static inline void run_nax_grouped_moe_gate_up_swiglu_v3(
                 const float ml1 = dmin * float((mn01 >> 8u) & 0xffu);
                 #pragma unroll
                 for (ushort w = 0; w < 4; ++w) {
-                    uchar4 q0 = (as_type<uchar4>(qlo[w]) >> uchar4(4u)) & uchar4(15u);
-                    uchar4 q1 = (as_type<uchar4>(qhi[w]) >> uchar4(4u)) & uchar4(15u);
+                    uchar4 q0 = as_type<uchar4>((qlo[w] >> 4u) & 0x0f0f0f0fu);
+                    uchar4 q1 = as_type<uchar4>((qhi[w] >> 4u) & 0x0f0f0f0fu);
                     if (planar_encoding == 13u) {
-                        q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(grp1)) & uchar4(1u)) << uchar4(4u);
-                        q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(grp1)) & uchar4(1u)) << uchar4(4u);
+                        q0 |= as_type<uchar4>(((hlo[w] >> grp1) & 0x01010101u) << 4u);
+                        q1 |= as_type<uchar4>(((hhi[w] >> grp1) & 0x01010101u) << 4u);
                     }
                     w_lo[w] = half4(float4(q0) * dl1 - ml1);
                     w_hi[w] = half4(float4(q1) * dl1 - ml1);
@@ -546,11 +543,11 @@ static inline void run_nax_grouped_moe_gate_up_swiglu_v3(
                 const float ml0 = dmin * float(next_mn);
                 #pragma unroll
                 for (ushort w = 0; w < 4; ++w) {
-                    uchar4 q0 = as_type<uchar4>(qlo[w]) & uchar4(15u);
-                    uchar4 q1 = as_type<uchar4>(qhi[w]) & uchar4(15u);
+                    uchar4 q0 = as_type<uchar4>(qlo[w] & 0x0f0f0f0fu);
+                    uchar4 q1 = as_type<uchar4>(qhi[w] & 0x0f0f0f0fu);
                     if (planar_encoding == 13u) {
-                        q0 |= ((as_type<uchar4>(hlo[w]) >> uchar4(next_grp0)) & uchar4(1u)) << uchar4(4u);
-                        q1 |= ((as_type<uchar4>(hhi[w]) >> uchar4(next_grp0)) & uchar4(1u)) << uchar4(4u);
+                        q0 |= as_type<uchar4>(((hlo[w] >> next_grp0) & 0x01010101u) << 4u);
+                        q1 |= as_type<uchar4>(((hhi[w] >> next_grp0) & 0x01010101u) << 4u);
                     }
                     w_lo[w] = half4(float4(q0) * dl0 - ml0);
                     w_hi[w] = half4(float4(q1) * dl0 - ml0);
@@ -693,14 +690,11 @@ static void run_col_grouped_moe_down_q51_v3(
                     float dot1 = 0.0f, sx1 = 0.0f;
                     #pragma unroll
                     for (ushort w = 0; w < 4; ++w) {
-                        const uchar4 qb = as_type<uchar4>(q4[w]);
-                        const uint qh_lo = qh >> (uint(w) * 4u);
-                        const uint qh_hi = qh >> (16u + uint(w) * 4u);
-                        const uchar4 q_lo = (qb & uchar4(15u)) |
-                            (uchar4(qh_lo & 1u, (qh_lo >> 1u) & 1u, (qh_lo >> 2u) & 1u, (qh_lo >> 3u) & 1u) << uchar4(4u));
-                        const uchar4 q_hi = (qb >> uchar4(4u)) |
-                            (uchar4(qh_hi & 1u, (qh_hi >> 1u) & 1u, (qh_hi >> 2u) & 1u, (qh_hi >> 3u) & 1u) << uchar4(4u));
-
+                        const uint h0 = qh >> (uint(w) * 4u), h1 = qh >> (16u + uint(w) * 4u);
+                        const uint b0 = ((h0 & 15u) * 0x02040810u) & 0x10101010u;
+                        const uint b1 = ((h1 & 15u) * 0x02040810u) & 0x10101010u;
+                        const uchar4 q_lo = as_type<uchar4>((q4[w] & 0x0f0f0f0fu) | b0);
+                        const uchar4 q_hi = as_type<uchar4>(((q4[w] >> 4u) & 0x0f0f0f0fu) | b1);
                         const float4 xv0_lo = float4(*reinterpret_cast<device const bfloat4*>(x0 + uint(w) * 4u));
                         const float4 xv0_hi = float4(*reinterpret_cast<device const bfloat4*>(x0 + 16u + uint(w) * 4u));
                         sx0 += (xv0_lo.x + xv0_lo.y + xv0_lo.z + xv0_lo.w) + (xv0_hi.x + xv0_hi.y + xv0_hi.z + xv0_hi.w);

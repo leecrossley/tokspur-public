@@ -43,7 +43,7 @@ if (dflash2 && mtp_depth == 7) {
         (dflash2_verify16 && burst_cap_k > 7u) ? 16u : 8u);
     MeasuredRoundObserver measured_observer(
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
-        carrier_mode == CarrierDiagnosticMode::off ? measured_controller.get() : nullptr,
+        carrier_mode == CarrierDiagnosticMode::off ? measured_controller.get() : nullptr, carrier_cost_replay,
 #else
         measured_controller.get(),
 #endif
@@ -63,7 +63,7 @@ if (dflash2 && mtp_depth == 7) {
                 ~OrdinaryStepFlagGuard() { flag = false; }
             } flag_guard{dflash2_ordinary_step};
             dflash2_ordinary_step = geometry.fused_projections;
-            advance(anchor);
+            advance(anchor, live_prompt_marker.has_value());
         }
         sampler.publish(std::move(random));
         if (pending) ++mtp_carried_anchors;
@@ -181,6 +181,13 @@ if (dflash2 && mtp_depth == 7) {
             ple_hist = ple_guard.finish();
         }
     }
+    const auto observation_ms = [&](double wall) {
+        if (measured_controller) return 0.0;
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+        if (carrier_cost_replay.enabled()) return carrier_cost_replay.observation(mtp_generation.id(), base, wall);
+#endif
+        return dflash2_observation_ms(wall, sampler.options().policy.temperature == 0.0);
+    };
     const uint32_t k = draft.count;
     if (!lookup_round) {
         mtp_head_calls += k;
@@ -193,7 +200,7 @@ if (dflash2 && mtp_depth == 7) {
         if (mtp_lookup && mtp_lookup_valid) {
             static_cast<void>(mtp_lookup->truncate(mtp_lookup->epoch(), base));
         }
-        advance(anchor);
+        advance(anchor, live_prompt_marker.has_value());
         sampler.publish(std::move(random));
         if (pending) ++mtp_carried_anchors;
         static_cast<void>(mtp_anchor.clear());
@@ -203,7 +210,7 @@ if (dflash2 && mtp_depth == 7) {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         if (carrier_mode == CarrierDiagnosticMode::off) {
 #endif
-        dflash2->observe_verify_round_any(draft.confidences, 1u, 0u, measured_controller ? 0 : dflash2_observation_ms(round_wall, sampler.options().policy.temperature == 0.0), true);
+        dflash2->observe_verify_round_any(draft.confidences, 1u, 0u, observation_ms(round_wall), true);
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         }
 #endif
@@ -212,6 +219,10 @@ if (dflash2 && mtp_depth == 7) {
         { TOKSPUR_CARRIER_PHASE(publication);
         std::cout << decorate(Json(Json::Object{{"event", Json("token")}, {"id", Json::integer(anchor)},
             {"source_logit", number(anchor_score)}, {"committed_prefix", Json::integer(stack.position())},
+#ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
+            // This draft updates the controller but has no mtp_round record.
+            {"round_wall_ms", number(round_wall)},
+#endif
             {"entropy_words", Json::integer(sampler.random().words_consumed())}, {"gpu_profile", Json()}})).dump() << std::endl; }
         if (is_v2) {
             mtp_generation.commit_round(1, std::span(&anchor, 1), std::span(&anchor_score, 1),
@@ -321,7 +332,7 @@ if (dflash2 && mtp_depth == 7) {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         if (carrier_mode == CarrierDiagnosticMode::off) {
 #endif
-        dflash2->observe_verify_round_any(draft.confidences, 1u + k, decision.accepted, measured_controller ? 0 : dflash2_observation_ms(round_wall, sampler.options().policy.temperature == 0.0), !decision.stopped);
+        dflash2->observe_verify_round_any(draft.confidences, 1u + k, decision.accepted, observation_ms(round_wall), !decision.stopped);
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         }
 #endif

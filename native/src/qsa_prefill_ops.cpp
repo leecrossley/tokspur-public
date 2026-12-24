@@ -60,8 +60,8 @@ QsaPrefillDispatchSpec qsa_prefill_spec(QsaPrefillOp op,const QsaPrefillParams& 
         out.buffers=2;out.writable_mask=2;out.groups={div_up(p[0]*p[1],128),1,1};break;
     case QsaPrefillOp::index_pool:
         rows(p[0],p[1],p[3],allow_nax_2k);need(p[1]<=256 && p[2]<maximum_qwen4_context && p[0]<=maximum_qwen4_context-p[2] && p[6]==4 &&
-            p[5]==(p[2]+p[0])/4-p[2]/4 && p[4]>=p[1] && p[4]<=1048576,"invalid QSA pool geometry");tail_zero(p,7);
-        out.buffers=4;out.writable_mask=12;out.groups={div_up((p[5]+1)*p[1],128),1,1};break;
+            p[5]==(p[2]+p[0])/4-p[2]/4 && p[4]>=p[1] && p[4]<=1048576 && p[7]<=1,"invalid QSA pool geometry");tail_zero(p,8);
+        out.buffers=4;out.writable_mask=12;out.groups={div_up((p[7]?1u:p[5]+1)*p[1],128),1,1};break;
     case QsaPrefillOp::index_scores:
         stripe(p, allow_nax_2k);need(p[2] && p[2]<=8 && p[3] && p[3]<=256 && p[4]>=blocks(p) && p[4]<=maximum_qsa_blocks &&
             p[6] && p[6]<=512 && blocks(p)>p[6],"invalid QSA index score geometry");

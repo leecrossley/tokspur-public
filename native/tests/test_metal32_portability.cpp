@@ -1492,6 +1492,191 @@ void test_end_to_end_dflash2_drafter(const std::filesystem::path& full_owned,
     std::cout << "PASS Metal 3.2 end-to-end DFlash2Drafter (Qwen4 causal & Flash-Next non-causal) parity vs Metal 4 NAX\n";
 }
 
+// Mirror the parent's exact projection boundaries on an independent drafter.
+// The reference consumes its checkpoint. The live parent must survive two
+// siblings overwriting their own windows and controller state.
+void test_dflash2_live_prompt(MetalGraph& g, DFlash2Drafter& live, DFlash2Drafter& solo,
+                              GpuView clean, GpuView poison, std::span<const float> anchor_row) {
+    const auto image = [](DFlash2Drafter& d) {
+        std::vector<std::byte> result(d.ssd_cache_bytes());
+        need(d.ring_window_clean() && d.read_ssd_cache_span(0, result), "dirty live DFlash2 image");
+        return result;
+    };
+    need(solo.context_len() == 2049, "missing wrapped DFlash2 seed");
+    const auto seed = image(solo);
+    for (auto* d : {&live, &solo}) {
+        d->reset();
+        d->prepare_prefill_point(d->prefill_point_bytes());
+    }
+    const auto budget = live.live_lane_bytes(3);
+    const auto before = g.memory().live_bytes;
+    refuses([&] { (void)live.prepare_live_lanes(3, budget - 1); }, "DFlash2 underfunded live snapshots");
+    need(g.memory().live_bytes == before, "DFlash2 rejected budget allocated Metal views");
+    need(live.prepare_live_lanes(3, budget) <= budget, "DFlash2 live charge escaped budget");
+    const auto bytes = g.memory().live_bytes;
+    constexpr uint32_t parent = 2;
+    const std::array<float, 7> confidence{.2f, .4f, .5f, .6f, .7f, .8f, .9f};
+    live.select_live_lane(parent);
+    static_cast<void>(live.begin_prefill_point(9, 16));
+    live.select_live_lane(0);
+    refuses([&] { (void)live.inherit_live_prompt(parent, 9); }, "DFlash2 fork used an unsealed prompt");
+    for (const uint32_t base : {0u, 2049u}) {
+        const uint32_t cut = base + 9, end = base + 16;
+        live.select_live_lane(parent);
+        for (auto* d : {&live, &solo}) {
+            d->reset();
+            if (base) need(d->write_ssd_cache_span(1, 2048, 0, seed), "wrapped live prompt seed");
+            d->observe_verify_round(confidence, 8, 7, 5.0);
+            static_cast<void>(d->begin_prefill_point(cut, end));
+            static_cast<void>(d->commit_context(clean, 16, base));
+            need(d->prefill_point_position() == cut, "missing DFlash2 prompt marker");
+        }
+        need(solo.restore_prefill_point() == cut, "missing isolated DFlash2 marker");
+        const auto expected = image(solo);
+        live.reset_controller_state();
+        static_cast<void>(live.commit_context(poison, 13, end));
+        const auto advanced = image(live);
+        for (uint32_t child : {0u, 1u}) {
+            live.select_live_lane(child);
+            live.reset();
+            const auto inherit = [&](uint32_t slot, uint32_t at) {
+                return live.inherit_live_prompt(slot, at);
+            };
+            refuses([&] { (void)inherit(child, cut); }, "DFlash2 admitted a self-fork");
+            refuses([&] { (void)inherit(3, cut); }, "DFlash2 admitted an invalid parent lane");
+            refuses([&] { (void)inherit(parent, cut + 1); }, "DFlash2 admitted the wrong cut");
+            need(!live.context_len() && live.ring_window_clean(), "rejected fork changed DFlash2 child");
+#ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH
+            const auto dispatches = g.lifetime_dispatches();
+#endif
+            need(inherit(parent, cut) == live.ssd_cache_bytes(live.sliding_window()),
+                 "inherited DFlash2 copy charge");
+#ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH
+            need(g.lifetime_dispatches() == dispatches + 10, "DFlash2 fork expected five K/V copy pairs");
+#endif
+            need(live.context_len() == cut && !live.prefill_point_position() && image(live) == expected,
+                 "inherited DFlash2 bytes differ from isolated restore");
+            need(live.verify_budget().cycles() == 1 && live.verify_budget().label_count() == 7 &&
+                 live.verify_budget().costs() == solo.verify_budget().costs() &&
+                 live.consecutive_full_accepts() == 1 && live.optimistic_burst(),
+                 "lost inherited DFlash2 controller");
+            refuses([&] { (void)inherit(parent, cut); }, "DFlash2 overwrote a live child");
+            live.reset_controller_state();
+            static_cast<void>(live.commit_context(poison, 8, cut));
+        }
+        live.select_live_lane(parent);
+        need(live.context_len() == end + 13 && !live.verify_budget().cycles() && image(live) == advanced,
+             "DFlash2 child changed the live parent");
+        need(live.restore_prefill_point() == cut && image(live) == expected && live.verify_budget().cycles() == 1,
+             "DFlash2 child consumed the parent checkpoint");
+        live.capture_live_repeat_point();
+        live.select_live_lane(0);
+        live.reset();
+        refuses([&] { (void)live.inherit_live_prompt(parent, cut); }, "DFlash2 fork accepted a repeat point");
+        need(g.memory().live_bytes == bytes, "DFlash2 prompt fork grew the Metal allocation");
+    }
+    live.select_live_lane(parent);
+    live.reset();
+    need(live.write_ssd_cache_span(0, 2048, 0, seed), "live document seed");
+    live.observe_verify_round(confidence, 8, 7, 5.0);
+    const auto document = image(live);
+    static_cast<void>(live.begin_prefill_point(2057, 2064));
+    live.capture_live_page();
+    refuses([&] { live.capture_live_page(); }, "overwrote a reserved document checkpoint");
+    static_cast<void>(live.commit_context(clean, 16, 2048));
+    need(live.prefill_point_position() == 2057, "document capture displaced header marker");
+    const auto source = image(live);
+    live.select_live_lane(0);
+    live.reset();
+    need(live.restore_live_page() == 2048 && image(live) == document &&
+         live.verify_budget().label_count() == 7 && live.consecutive_full_accepts() == 1,
+         "foreign document missed ring or controller");
+    refuses([&] { live.capture_live_page(); }, "overwrote foreign document");
+    static_cast<void>(live.commit_context(poison, 13, 2048));
+    live.select_live_lane(parent);
+    need(live.prefill_point_position() == 2057 && image(live) == source,
+         "foreign restore changed original marker or ring");
+    live.reset();
+    need(live.live_page_position() == 2048, "recycling source revoked a shared page");
+    for (int i = 0; i < 2; ++i) {
+        live.set_verify_budget({});
+        need(live.restore_live_page() == 2048 && image(live) == document &&
+             !live.prefill_point_position() && live.verify_budget().cycles() == 1 &&
+             live.verify_budget().label_count() == 7 && live.consecutive_full_accepts() == 1,
+             "document restore changed DFlash2 ring or controller");
+        static_cast<void>(live.commit_context(poison, 13, 2048));
+    }
+    live.reset();
+    live.select_live_lane(0);
+    need(live.restore_live_page() == 2048 && image(live) == document, "lost detached document");
+    live.discard_live_page();
+    refuses([&] { (void)live.restore_live_page(); }, "restored a discarded document");
+    live.capture_live_page();
+    live.discard_live_page();
+    need(!live.live_page_position() && g.memory().live_bytes == bytes, "live document leak");
+
+    // Compare snapshot-time materialization with an ordinary inline draft.
+    // Keep the pre-header checkpoint alive across both sibling restores.
+    constexpr uint32_t marker = 2057, prompt = 2064, latest = prompt + 5;
+    live.select_live_lane(parent);
+    for (auto* d : {&live, &solo}) {
+        d->reset();
+        need(d->write_ssd_cache_span(1, 2048, 0, seed), "wrapped DFlash2 latest seed");
+        static_cast<void>(d->begin_prefill_point(marker, prompt));
+        static_cast<void>(d->commit_context(clean, 15, 2049));
+    }
+    live.capture_live_latest_point();
+    need(live.live_latest_point_position() == prompt, "missing materialized latest frontier");
+    for (auto* d : {&live, &solo}) {
+        d->stage_context_commit(poison, 5, prompt);
+        d->observe_verify_round(confidence, 8, 7, 5.0);
+    }
+    live.capture_live_latest_point();
+    need(!live.deferred_context_rows() && solo.deferred_context_rows() == 5 &&
+         live.live_latest_point_position() == latest && live.prefill_point_position() == marker &&
+         live.context_len() == latest, "latest capture moved the frontier or displaced the prompt");
+    SamplingPolicy greedy{};
+    greedy.temperature = 0;
+    const SamplingRng rng(0x55aa1234deadbeefull);
+    const auto a = live.draft_block(7, latest, 3, anchor_row, greedy, rng, false);
+    const auto b = solo.draft_block(7, latest, 3, anchor_row, greedy, rng, false);
+    need(a.count == 7 && b.count == a.count, "latest capture changed draft depth");
+    for (uint32_t i = 0; i < a.count; ++i) {
+        need(a.proposals[i].selected == b.proposals[i].selected && a.confidences[i] == b.confidences[i],
+             "latest capture changed parent continuation");
+    }
+    const auto snapshot = image(solo);
+    need(image(live) == snapshot && live.verify_budget().costs() == solo.verify_budget().costs(),
+         "latest materialization changed parent ring or controller");
+    const auto costs = solo.verify_budget().costs();
+    need(solo.restore_prefill_point() == marker, "isolated DFlash2 prompt lost");
+    const auto original = image(solo);
+    live.reset_controller_state();
+    static_cast<void>(live.commit_context(clean, 13, latest));
+    const auto continuation = image(live);
+    for (uint32_t child : {0u, 1u}) {
+        live.select_live_lane(child);
+        live.reset();
+        refuses([&] { (void)live.inherit_live_prompt(parent, prompt, true); }, "obsolete latest accepted");
+        refuses([&] { (void)live.inherit_live_prompt(parent, latest); }, "latest used as prompt");
+        need(live.inherit_live_prompt(parent, latest, true) == live.ssd_cache_bytes(live.sliding_window()) &&
+             image(live) == snapshot && !live.deferred_context_rows() && !live.live_latest_point_position() &&
+             live.verify_budget().costs() == costs && live.verify_budget().label_count() == 7 &&
+             live.consecutive_full_accepts() == 1, "latest sibling missed draft state");
+        static_cast<void>(live.commit_context(poison, 8, latest));
+    }
+    live.select_live_lane(parent);
+    need(live.live_latest_point_position() == latest && image(live) == continuation &&
+         live.restore_prefill_point() == marker && image(live) == original &&
+         !live.live_latest_point_position(), "latest sibling damaged parent or prompt");
+    live.reset();
+    refuses([&] { live.capture_live_latest_point(); }, "empty slot captured latest");
+    live.select_live_lane(0);
+    live.reset();
+    refuses([&] { (void)live.inherit_live_prompt(parent, latest, true); }, "released latest accepted");
+    need(g.memory().live_bytes == bytes, "latest grew the DFlash2 Metal allocation");
+}
+
 // 7A-2. Hardware checkpoint & failure-transaction regressions (#126 / #133 / #136):
 //   - Full-2048-slot-poisoned partial & wrapped V-cache restores across 2-head (Qwen4) and 8-head (Flash-Next),
 //     lengths {1, 512, 2047, 2048, 2049}, and Metal 3.2 / NAX / NAX M8.
@@ -1576,11 +1761,11 @@ void test_dflash2_checkpoint_and_failure_transactions(const std::filesystem::pat
             const auto poison_gpu = g.upload(std::as_bytes(std::span(poison_tap_bf16)), "ckpt poison tap");
             {
                 DFlash2Drafter src(g, dir.path, borrowed_out, 512u, embed_fn,
-                                   DFlash2Precision::q8_0, /*defer_context=*/false,
+                                   DFlash2Precision::q8_0, /*defer_context=*/true,
                                    /*bind_checkpoint_identity=*/true, 8192u,
                                    DFlash2TapDtype::bf16, DFlash2ProposalSchedule::stock);
                 DFlash2Drafter dst(g, dir.path, borrowed_out, 512u, embed_fn,
-                                   DFlash2Precision::q8_0, /*defer_context=*/false,
+                                   DFlash2Precision::q8_0, /*defer_context=*/true,
                                    /*bind_checkpoint_identity=*/true, 8192u,
                                    DFlash2TapDtype::bf16, DFlash2ProposalSchedule::stock);
                 src.configure_draft_vocab_slice(slice_vocab);
@@ -1624,6 +1809,7 @@ void test_dflash2_checkpoint_and_failure_transactions(const std::filesystem::pat
                              "poisoned partial/wrapped restore changed greedy draft output");
                     }
                 }
+                test_dflash2_live_prompt(g, src, dst, clean_gpu, poison_gpu, anchor_row);
             }
             g.release(poison_gpu);
             g.release(clean_gpu);

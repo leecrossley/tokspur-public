@@ -1249,6 +1249,8 @@ where
                             | "--request-timeout-seconds"
                             | "--tool-enum-validation"
                             | "--tool-arg-validation"
+                            | "--live-forks"
+                            | "--private-qualify-live-forks"
                             | "--private-prefix-trace"
                             | "--telemetry-stdout"
                             | "--diagnostic-errors"
@@ -1939,6 +1941,14 @@ where
                         opts.tool_arg_validation = val;
                         tool_arg_explicit = true;
                     }
+                    "--live-forks" => {
+                        forbid_val(flag, inline_val)?;
+                        opts.live_forks = true;
+                    }
+                    "--private-qualify-live-forks" => {
+                        forbid_val(flag, inline_val)?;
+                        opts.qualify_live_forks = true;
+                    }
                     "--private-prefix-trace" => {
                         forbid_val(flag, inline_val)?;
                         opts.private_prefix_trace = true;
@@ -2244,7 +2254,17 @@ where
                 }
             }
             if !parked_lanes_explicit && opts.shared_prefix_cache.unwrap_or(true) {
-                opts.parked_lanes_mib = SPEED_PRESET_PARKED_LANES_MIB;
+                // Four independent Flash-Next banks plus the prompt and
+                // answer checkpoints exceed 4 GiB. This is a sub-budget
+                // within the existing worker limit. Respect explicit caps.
+                opts.parked_lanes_mib = if opts.live_forks
+                    && model == layout::ModelProfile::FlashNext
+                    && opts.context_length == 32_768
+                {
+                    5120
+                } else {
+                    SPEED_PRESET_PARKED_LANES_MIB
+                };
             }
             serve::validate_worker_budget(&opts, model).map_err(CliError::Usage)?;
             Command::Serve(Box::new(opts))
@@ -4331,6 +4351,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn answer_checkpoints_only_raise_the_default_flash_live_allowance() {
+        let allowance = |model, args: &[&str]| {
+            let mut full = vec![
+                "--model",
+                model,
+                "serve",
+                "--speed-preset",
+                "--context-length",
+                "32768",
+            ];
+            full.extend_from_slice(args);
+            let Command::Serve(opts) = parse_args_with_metal4(full, true).unwrap().command else {
+                panic!("expected Serve");
+            };
+            opts.parked_lanes_mib
+        };
+        assert_eq!(allowance("flash-next", &[]), 4096);
+        assert_eq!(allowance("flash-next", &["--live-forks"]), 5120);
+        assert_eq!(allowance("qwen4", &["--live-forks"]), 4096);
+        assert_eq!(
+            allowance(
+                "flash-next",
+                &["--live-forks", "--parked-lanes-mib", "4096"]
+            ),
+            4096
+        );
     }
 
     #[test]

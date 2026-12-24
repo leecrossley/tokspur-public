@@ -96,6 +96,7 @@ Request parse(std::string_view body, uint32_t prefix = 0, bool has_logits = fals
 struct FakeParkedLane { std::vector<uint32_t> tokens; bool has_logits; TargetSampling lane_sampling;
     bool retry_boundary = false, retry_root = false;
     uint64_t last_access_tick = 0;
+    bool prompt_boundary = false;
     uint64_t ram_bytes() const { return 10; }
 };
 void check_parked_lanes() {
@@ -116,32 +117,74 @@ void check_parked_lanes() {
     const auto same = short_job.sampling;
     auto other = same; other.seed = 99;
     auto retuned = same; retuned.policy.top_k = 3;
+    constexpr size_t unlimited = std::numeric_limits<size_t>::max();
     ParkedLanes<FakeParkedLane> parked;
     parked.lanes = {{{2,4}, false, same}, {{2,4,6}, true, retuned}};
-    check(parked.find(short_job) == std::pair<size_t, ParkedMatch>{0, ParkedMatch::without_logits}, "one-packet hit with a longer retuned neighbor");
+    check(parked.find(short_job, unlimited) == std::pair<size_t, ParkedMatch>{0, ParkedMatch::without_logits}, "one-packet hit with a longer retuned neighbor");
     short_job.lane_inherit_seed = true;
-    check(parked.find(short_job).first == 0, "seed inheritance cannot match a changed policy");
+    check(parked.find(short_job, unlimited).first == 0, "seed inheritance cannot match a changed policy");
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
-    check(parked.find(long_job).second == ParkedMatch::miss, "packet boundary must retain required logits");
+    check(parked.find(long_job, unlimited).second == ParkedMatch::miss, "packet boundary must retain required logits");
     parked.lanes[0].has_logits = true;
-    check(parked.find(long_job).second == ParkedMatch::with_logits, "packet boundary publishes saved logits");
+    check(parked.find(long_job, unlimited).second == ParkedMatch::with_logits, "packet boundary publishes saved logits");
     parked.lanes[0].has_logits = false; long_job.final_logits = true; long_job.prefill_final = false;
-    check(parked.find(long_job).second == ParkedMatch::without_logits, "deferred packet boundary requires no logits");
+    check(parked.find(long_job, unlimited).second == ParkedMatch::without_logits, "deferred packet boundary requires no logits");
 #endif
     parked.lanes.push_back({{2,4,6}, false, same});
-    check(parked.find(long_job) == std::pair<size_t, ParkedMatch>{2, ParkedMatch::without_logits}, "past-packet restoration defers logits");
+    check(parked.find(long_job, unlimited) == std::pair<size_t, ParkedMatch>{2, ParkedMatch::without_logits}, "past-packet restoration defers logits");
+    // A live point may be inside the longest matching parked history.
+    check(parked.find(short_job, 1).second == ParkedMatch::miss, "no match below the first parked prefix");
+    check(parked.find(short_job, 2).first == 0, "a live cut must skip the longer parked history");
+    check(parked.find(short_job, 3).first == 2, "the prefix ending exactly at the live cut is eligible");
     parked.lanes.push_back({{2,4,6}, false, other});
-    check(parked.find(long_job).first == 2, "explicit seed selects its own stream");
-    check(parked.find(inherited).second == ParkedMatch::miss, "ambiguous identical histories cannot adopt a seed");
+    check(parked.find(long_job, unlimited).first == 2, "explicit seed selects its own stream");
+    check(parked.find(inherited, unlimited).second == ParkedMatch::miss, "ambiguous identical histories cannot adopt a seed");
     parked.lanes.pop_back();
-    check(parked.find(inherited).first == 2, "unique longest history can adopt its seed");
+    check(parked.find(inherited, unlimited).first == 2, "unique longest history can adopt its seed");
     parked.lanes.push_back({{2,4,6,8}, true, same});
-    check(parked.find(long_job).first == 2, "a parked conversation cannot consume the final input");
+    check(parked.find(long_job, unlimited).first == 2, "a parked conversation cannot consume the final input");
     auto retry = input(R"({"tokens":[2,4],"lane_prompt":[2,4,6,8],"generate":0,"reset":true,"seed":9,"retry_prompt":false})");
     refuses([&] { input(R"({"tokens":[2],"generate":0,"reset":true,"retry_prompt":true})", false); }, "unnegotiated retry");
     refuses([&] { input(R"({"tokens":[2],"generate":0,"reset":false,"retry_prompt":true})"); }, "retry on append");
     auto& root = parked.lanes.back();
     check(!retry.exact_retry_match(root), "unrelated boundary");
+    auto repeat = retry;
+    auto prompt = root;
+    repeat.sampling.policy.temperature = 0;
+    prompt.lane_sampling.policy.temperature = 0;
+    check(!repeat.exact_retry_match(prompt), "continuation cannot supply prompt logits");
+    prompt.prompt_boundary = true;
+    check(repeat.exact_retry_match(prompt), "greedy prompt hit with a fresh seed");
+    check(!repeat.exact_retry_match(prompt, prompt.tokens.size() - 1), "repeat crossed the live restore ceiling");
+    auto capture = repeat;
+    capture.retry_prompt = true;
+    check(!capture.exact_retry_match(prompt), "an explicit retry root cannot use an ordinary boundary");
+    auto packet = repeat;
+    packet.tokens = packet.lane_prompt;
+    packet.lane_prompt.clear();
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+    packet.final_logits = true;
+    packet.prefill_final = false;
+    check(!packet.exact_retry_match(prompt), "a non-final packet needs the rest of the prompt");
+    packet.prefill_final = true;
+    check(packet.exact_retry_match(prompt), "single packet prompt hit");
+    packet.tokens.back() = 11;
+    check(!packet.exact_retry_match(prompt), "different last token");
+    packet.tokens = prompt.tokens;
+#else
+    check(!packet.exact_retry_match(prompt), "legacy prefill does not emit logits");
+#endif
+    packet = repeat;
+    packet.retry_prompt.reset();
+    check(!packet.exact_retry_match(prompt), "exact prompt restore needs negotiation");
+    prompt.has_logits = false;
+    check(!repeat.exact_retry_match(prompt), "greedy repeat needs saved logits");
+    prompt.has_logits = true;
+    prompt.lane_sampling.policy.top_k += 1;
+    check(!repeat.exact_retry_match(prompt), "retuned policy");
+    prompt.lane_sampling.policy.top_k = repeat.sampling.policy.top_k;
+    repeat.sampling.policy.temperature = prompt.lane_sampling.policy.temperature = 0.7;
+    check(!repeat.exact_retry_match(prompt), "ordinary sampled request");
     root.retry_boundary = root.retry_root = true;
     check(retry.exact_retry_match(root) && !long_job.exact_retry_match(root), "retry requires explicit opt-in");
     root.has_logits = false;

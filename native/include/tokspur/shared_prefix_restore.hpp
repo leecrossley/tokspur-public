@@ -14,6 +14,30 @@
 
 namespace tokspur {
 
+// Leave a private suffix for the question and logits. Select just one
+// checkpoint per new document, even if the input spans several packets.
+template<class Fits>
+[[nodiscard]] size_t first_prompt_boundary(size_t length, size_t page, size_t resident_root, Fits fits) {
+    // Short shared prompts have no resident root. Use the RAM checkpoint
+    // for those prompts without splitting longer resident prefixes twice.
+    if (resident_root) return 0;
+    constexpr size_t tail = 64;
+    if (page < 512 || length <= tail) return 0;
+    size_t high = (length - tail) / page;
+    if (high * page < 2048) return 0;
+    if (fits(high * page)) return high * page;
+    // Checkpoint storage grows monotonically. Find the last affordable page
+    // without copying the prefix, changing the RAM budget or probing the GPU.
+    size_t low = 2047 / page;
+    --high;
+    while (low < high) {
+        const size_t mid = low + (high - low + 1) / 2;
+        if (fits(mid * page)) low = mid;
+        else high = mid - 1;
+    }
+    return low * page >= 2048 ? low * page : 0;
+}
+
 // Maximum exact common prefix length (capped at max_prefix_tokens) shared with any recent session, or 0 when below boundary_tokens.
 template<class RecentPrefixes>
 [[nodiscard]] inline size_t shared_prefix_best_lcp(const RecentPrefixes& recent_prefixes, std::span<const uint32_t> prefix,

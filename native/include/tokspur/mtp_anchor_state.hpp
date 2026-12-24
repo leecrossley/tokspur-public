@@ -418,6 +418,14 @@ struct MtpGenerationCommand {
     uint32_t total_budget = 0;
     std::optional<StageAControllerState> stage_a_controller{};
     bool v2 = false;
+
+    // A peer may decode or abandon its own generation while a child owns
+    // prefill scratch. Neither operation may reset a lane or submit input.
+    // The carry still validates generation identity and counters.
+    [[nodiscard]] bool allowed_during_peer_prefill(bool reset, size_t inputs,
+                                                   size_t outputs, size_t stops) const {
+        return !reset && !inputs && (abort ? !outputs && !stops : outputs != 0);
+    }
 };
 inline MtpGenerationCommand mtp_generation_command(const Json& value) {
     MtpGenerationCommand out;

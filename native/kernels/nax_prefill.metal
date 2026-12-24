@@ -1819,6 +1819,93 @@ kernel void nax_repack_q8_tile64(device const uchar* src [[buffer(0)]], device u
     }
 }
 
+// Thin Flash-Next projections leave a 128x64 tile with only five groups
+// on the 320-output HC down pass. K=32 and K=64 retain the same FP32 reduction order.
+// Each group stages one 16x32 or 32x64 weight panel, even on a row tail.
+template <ushort Width, ushort Groups>
+static inline void project_short_q8(device const uchar* plane0, device const ushort* meta,
+    device bfloat* input, device float* output, constant nax_detail::GroupedMmArgs& a,
+    device atomic_uint* error, uint2 group, ushort tid, ushort sg, threadgroup half* stage) {
+    constexpr ushort Rows = 16, K = Width == 16 ? 32 : 64, Tile = Rows * Groups;
+    static_assert((Width == 16 && Groups == 1) || (Width == 32 && Groups == 4));
+    if (!a.tokens || !a.columns || a.columns % K || !a.rows || a.rows % Width) {
+        if (!tid) atomic_fetch_or_explicit(error, 4u, memory_order_relaxed);
+        return;
+    }
+    const uint panels = (a.tokens + Tile - 1u) / Tile;
+    const uint linear = group.y * (a.rows / Width) + group.x;
+    const uint col = linear / panels * Width;
+    const uint row = (linear % panels) * Tile + uint(sg) * Rows;
+    const bool active = row < a.tokens;
+    auto x = tensor(input + ulong(active ? row : 0u) * a.columns,
+        dextents<int, 2>{int(a.columns), Rows}, array<int, 2>{1, int(a.columns)});
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> weights(stage, dextents<int, 2>{K, Width}, array<int, 2>{1, K});
+    constexpr auto descriptor = matmul2d_descriptor(Rows, Width, K, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    static_assert(!descriptor.relaxed_precision);
+    matmul2d<descriptor, execution_simdgroups<1>> op;
+    auto b = weights.template slice<K, Width>(0, 0);
+    auto first = x.template slice<K, Rows>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(first), decltype(b), float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    uint bad = 0;
+    const uint blocks = a.columns / 32u, steps = a.columns / K;
+    constexpr ushort Span = 16;
+    const uint offset = uint(tid) * Span;
+    const uint source = (col & 63u) + offset / K;
+    const uint part = (offset % K) / 32u;
+    const auto read_panel = [&](uint step) {
+        return nax_detail::load_q8_t64_half(plane0, meta, blocks, col / 64u,
+                                            step * (K / 32u) + part, source, tid & 1u);
+    };
+    auto next = read_panel(0u);
+    for (uint k = 0; k < steps; ++k) {
+        nax_detail::store_q8_t64_half(next, stage + offset, bad);
+        if constexpr (Groups == 1) simdgroup_barrier(mem_flags::mem_threadgroup);
+        else threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k + 1u < steps) next = read_panel(k + 1u);
+        if (active) {
+            auto panel = x.template slice<K, Rows>(int(k * K), 0);
+            op.run(panel, b, acc);
+        }
+        if (k + 1u < steps) {
+            if constexpr (Groups == 1) simdgroup_barrier(mem_flags::mem_threadgroup);
+            else threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (active) {
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto ix = acc.get_multidimensional_index(i);
+            const uint out_row = row + uint(ix[1]);
+            if (out_row < a.tokens) {
+                const float val = float(acc[i]);
+                bad |= nax_detail::nonfinite_bit(val);
+                device float* y = reinterpret_cast<device float*>(reinterpret_cast<device uchar*>(output) + ulong(out_row) * a.output_stride_bytes);
+                y[col + uint(ix[0])] = val;
+            }
+        }
+    }
+    if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
+}
+
+kernel void nax_prefill_dense_q8_t64_short16(device const uchar* plane0 [[buffer(0)]], device const ushort* meta [[buffer(1)]],
+    device bfloat* x_bf16 [[buffer(2)]], device float* output [[buffer(3)]], constant nax_detail::GroupedMmArgs& a [[buffer(4)]],
+    device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    alignas(16) threadgroup half stage[16 * 32];
+    project_short_q8<16, 1>(plane0, meta, x_bf16, output, a, error, group, tid, sg, stage);
+}
+
+kernel void nax_prefill_dense_q8_t64_short32(device const uchar* plane0 [[buffer(0)]], device const ushort* meta [[buffer(1)]],
+    device bfloat* x_bf16 [[buffer(2)]], device float* output [[buffer(3)]], constant nax_detail::GroupedMmArgs& a [[buffer(4)]],
+    device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    alignas(16) threadgroup half stage[32 * 64];
+    project_short_q8<32, 4>(plane0, meta, x_bf16, output, a, error, group, tid, sg, stage);
+}
+
 kernel void nax_prefill_dense_q8_t64_m32(device const uchar* plane0 [[buffer(0)]], device const ushort* meta [[buffer(1)]],
     device bfloat* x_bf16 [[buffer(2)]], device float* output [[buffer(3)]], constant nax_detail::GroupedMmArgs& a [[buffer(4)]],
     device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
@@ -1899,8 +1986,9 @@ kernel void nax_prefill_dense_q8_t64_m32_n32(device const uchar* plane0 [[buffer
         }
     }
 
+    // All SIMD groups must finish reading the last weight panel before reuse.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (owns_rows0) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup float* sg_epi = reinterpret_cast<threadgroup float*>(stage) + uint(sg) * (8u * 32u);
         const ushort lane = tid & 31u;
         const uint col_out = first_col + uint(lane);
@@ -1931,13 +2019,12 @@ kernel void nax_prefill_dense_q8_t64_m32_n32(device const uchar* plane0 [[buffer
             }
             if (r_base + 8u < 32u) simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-    } else {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (bad) atomic_fetch_or_explicit(error, bad, memory_order_relaxed);
 }
 
-// High-occupancy 128-thread (4 KiB SRAM, 8 TGs/core) fused prefill HC up + 4-branch gated read + injection scales + BF16 activation emit Q8_tile64 NAX kernel.
+// Accumulate the four gated branches in the same cooperative-tensor layout
+// as the HC projection. Only the 4 KiB weight tile uses threadgroup storage.
 kernel void nax_prefill_hc_up_read_q8_t64_m32(
     device const uchar* plane0 [[buffer(0)]],
     device const ushort* meta [[buffer(1)]],
@@ -1954,11 +2041,7 @@ kernel void nax_prefill_hc_up_read_q8_t64_m32(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
     constexpr ushort SM = 16, BN = 32, SN = 32, KS = 64, StageStride = 64;
-    union HcUpReadStage4K {
-        half w[SN * StageStride];
-        float epi[4][8][32];
-    };
-    alignas(16) threadgroup HcUpReadStage4K smem;
+    alignas(16) threadgroup half smem[SN * StageStride];
     static_assert(sizeof(smem) == 4096, "nax_prefill_hc_up_read_q8_t64_m32 4 KiB 8-TG/core occupancy budget");
 
     const uint channels = a.rows;
@@ -1986,12 +2069,12 @@ kernel void nax_prefill_hc_up_read_q8_t64_m32(
     static_assert(!descriptor.relaxed_precision, "BF16/FP16 inputs with exact FP32 accumulation");
     matmul2d<descriptor, execution_simdgroups<1>> operation;
 
-    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(smem.w, dextents<int, 2>{KS, SN}, array<int, 2>{1, StageStride});
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(smem, dextents<int, 2>{KS, SN}, array<int, 2>{1, StageStride});
     auto b_tile0 = bt0.slice<KS, SN>(0, 0);
     auto a0_init = a_tensor0.template slice<KS, SM>(0, 0);
-    float tot[SM];
+    auto tot = operation.template get_destination_cooperative_tensor<decltype(a0_init), decltype(b_tile0), float>();
     #pragma unroll
-    for (ushort r = 0; r < SM; ++r) tot[r] = 0.0f;
+    for (ushort r = 0; r < tot.get_capacity(); ++r) tot[r] = 0.0f;
 
     uint bad = 0u;
     const uint G = a.columns / 32u;
@@ -2016,7 +2099,7 @@ kernel void nax_prefill_hc_up_read_q8_t64_m32(
             nax_detail::Q8Tile64Half w_next = nax_detail::load_q8_t64_half(
                 plane0, meta, G, tile_n, uint(gi), col_in_tile64, half_k);
             for (uint step = 0u; step < steps; ++step) {
-                nax_detail::store_q8_t64_half(w_next, smem.w + stage_off, bad);
+                nax_detail::store_q8_t64_half(w_next, smem + stage_off, bad);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (step + 1u < steps) {
                     w_next = nax_detail::load_q8_t64_half(
@@ -2029,60 +2112,45 @@ kernel void nax_prefill_hc_up_read_q8_t64_m32(
                 if (step + 1u < steps) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
         if (owns_rows0) {
-            for (ushort r_base = 0u; r_base < SM; r_base += 8u) {
-                #pragma unroll
-                for (ushort i = 0; i < acc0.get_capacity(); ++i) {
-                    if (!acc0.is_valid_element(i)) continue;
-                    const auto idx = acc0.get_multidimensional_index(i);
-                    const ushort c_idx = ushort(idx[0]), r_idx = ushort(idx[1]);
-                    if (r_idx >= r_base && r_idx < r_base + 8u) {
-                        smem.epi[sg][r_idx - r_base][c_idx] = float(acc0[i]);
-                    }
+            #pragma unroll
+            for (ushort i = 0; i < acc0.get_capacity(); ++i) {
+                if (!acc0.is_valid_element(i)) continue;
+                const auto idx = acc0.get_multidimensional_index(i);
+                const uint x = first_ch + uint(idx[0]);
+                const uint r = row_base0 + uint(idx[1]);
+                if (r < a.tokens) {
+                    const ulong pos = (ulong(r) * 4ul + branch) * channels + x;
+                    const float n_val = (a.broadcast == 2u)
+                        ? as_type<float>(uint(reinterpret_cast<device const ushort*>(normalized)[pos]) << 16u)
+                        : normalized[pos];
+                    const float s_val = float(acc0[i]);
+                    bad |= nax_detail::nonfinite_bit(n_val) | nax_detail::nonfinite_bit(s_val);
+                    tot[i] = fma(n_val, nax_detail::sigmoid_f32(s_val), float(tot[i]));
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                if (ch < channels) {
-                    #pragma unroll
-                    for (ushort r_sub = 0u; r_sub < 8u; ++r_sub) {
-                        const uint r = row_base0 + uint(r_base + r_sub);
-                        if (r < a.tokens) {
-                            const float n_val = (a.broadcast == 2u)
-                                ? as_type<float>(uint(reinterpret_cast<device const ushort*>(normalized)[(ulong(r) * 4ul + branch) * channels + ch]) << 16u)
-                                : normalized[(ulong(r) * 4ul + branch) * channels + ch];
-                            const float s_val = smem.epi[sg][r_sub][lane];
-                            bad |= nax_detail::nonfinite_bit(n_val) | nax_detail::nonfinite_bit(s_val);
-                            tot[r_base + r_sub] = fma(n_val, nax_detail::sigmoid_f32(s_val), tot[r_base + r_sub]);
-                        }
-                    }
-                }
-                if (r_base + 8u < SM) simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
 
     if (owns_rows0) {
-        if (ch < channels) {
-            #pragma unroll
-            for (ushort r_sub = 0u; r_sub < SM; ++r_sub) {
-                const uint r = row_base0 + uint(r_sub);
-                if (r < a.tokens) {
-                    const float out_v = tot[r_sub] * 0.25f;
-                    if (isfinite(out_v)) {
-                        output[ulong(r) * channels + ch] = out_v;
-                        if (a.maximum_tasks) {
-                            uint bf_bad = 0u;
-                            out_bf16[ulong(r) * channels + ch] = nax_detail::clean_bf16(out_v, bf_bad);
-                            bad |= bf_bad;
-                        }
-                    } else {
-                        bad |= 1u;
-                        if (a.maximum_tasks) out_bf16[ulong(r) * channels + ch] = bfloat(0.0f);
-                    }
-                } else if (a.maximum_tasks && r < a.maximum_tasks) {
-                    out_bf16[ulong(r) * channels + ch] = bfloat(0.0f);
+        #pragma unroll
+        for (ushort i = 0; i < tot.get_capacity(); ++i) {
+            if (!tot.is_valid_element(i)) continue;
+            const auto idx = tot.get_multidimensional_index(i);
+            const uint x = first_ch + uint(idx[0]);
+            const uint r = row_base0 + uint(idx[1]);
+            const ulong pos = ulong(r) * channels + x;
+            if (r < a.tokens) {
+                const float out_v = float(tot[i]) * 0.25f;
+                if (isfinite(out_v)) {
+                    output[pos] = out_v;
+                    if (a.maximum_tasks) out_bf16[pos] = nax_detail::clean_bf16(out_v, bad);
+                } else {
+                    bad |= 1u;
+                    if (a.maximum_tasks) out_bf16[pos] = bfloat(0.0f);
                 }
+            } else if (a.maximum_tasks && r < a.maximum_tasks) {
+                out_bf16[pos] = bfloat(0.0f);
             }
         }
         if (col_tile32 == 0u && lane < SM) {
@@ -4361,7 +4429,7 @@ kernel void nax_router_f32(device const float* weights [[buffer(0)]], device bfl
     device float* output [[buffer(2)]], constant nax_detail::MoeRouterWindowArgs& p [[buffer(3)]],
     device atomic_uint* error [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr ushort RowsPerSG = 16, Simdgroups = 4, Rows = RowsPerSG * Simdgroups, Cols = 32, KS = 32, StageStride = 40, Parts = 3;
+    constexpr ushort RowsPerSG = 16, Simdgroups = 4, Rows = RowsPerSG * Simdgroups, Cols = 16, KS = 32, StageStride = 36, Parts = 3;
     constexpr uint Plane = uint(Cols) * StageStride, Buffer = Parts * Plane;
     alignas(16) threadgroup bfloat stage[2 * Buffer];
     const ushort tid = sg * 32 + lane;
@@ -4374,7 +4442,7 @@ kernel void nax_router_f32(device const float* weights [[buffer(0)]], device bfl
     if (col0 >= p.experts || group.y * Rows >= p.tokens) return;
 
     const bool owns_rows = row0 < p.tokens;
-    const ushort col = tid >> 2, first_k = (tid & 3) * 8;
+    const ushort col = tid >> 3, first_k = (tid & 7) * 4;
     const bool live_col = col0 + col < p.experts;
     device const float4* w_ptr = reinterpret_cast<device const float4*>(weights + ulong(live_col ? col0 + col : 0) * p.columns + first_k);
 
@@ -4399,26 +4467,17 @@ kernel void nax_router_f32(device const float* weights [[buffer(0)]], device bfl
 
     uint bad = 0;
     const uint steps = p.columns / KS;
-    float4 next[2];
-    next[0] = live_col ? w_ptr[0] : float4(0);
-    next[1] = live_col ? w_ptr[1] : float4(0);
-
+    float4 next = w_ptr[0];
     for (uint step = 0; step < steps; ++step) {
         threadgroup ushort* parts = reinterpret_cast<threadgroup ushort*>(stage + (step & 1) * Buffer) + uint(col) * StageStride + first_k;
+        const ushort3 sx = nax_detail::split_f32_bf16(next.x, bad);
+        const ushort3 sy = nax_detail::split_f32_bf16(next.y, bad);
+        const ushort3 sz = nax_detail::split_f32_bf16(next.z, bad);
+        const ushort3 sw = nax_detail::split_f32_bf16(next.w, bad);
         #pragma unroll
-        for (ushort j = 0; j < 2; ++j) {
-            const ushort3 sx = nax_detail::split_f32_bf16(next[j].x, bad);
-            const ushort3 sy = nax_detail::split_f32_bf16(next[j].y, bad);
-            const ushort3 sz = nax_detail::split_f32_bf16(next[j].z, bad);
-            const ushort3 sw = nax_detail::split_f32_bf16(next[j].w, bad);
-            #pragma unroll
-            for (ushort part = 0; part < Parts; ++part)
-                *reinterpret_cast<threadgroup ushort4*>(parts + part * Plane + 4 * j) = ushort4(sx[part], sy[part], sz[part], sw[part]);
-        }
-        if (step + 1 < steps && live_col) {
-            next[0] = w_ptr[(step + 1) * 8 + 0];
-            next[1] = w_ptr[(step + 1) * 8 + 1];
-        }
+        for (ushort part = 0; part < Parts; ++part)
+            *reinterpret_cast<threadgroup ushort4*>(parts + part * Plane) = ushort4(sx[part], sy[part], sz[part], sw[part]);
+        if (step + 1 < steps) next = w_ptr[(step + 1) * 8];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (owns_rows) {
             auto a_slice = a.template slice<KS, RowsPerSG>(int(step * KS), 0);
@@ -7415,6 +7474,8 @@ kernel void nax_qsa_attention_g12_r1(device bfloat* q_bf16 [[buffer(0)]], device
                 }
             }
         } else {
+            uint4 next_v[2];
+            #pragma unroll
             for (ushort pass = 0; pass < 2; ++pass) {
                 const uint chunk = uint(tid) + uint(pass) * 256u;
                 const uint token = chunk >> 5, vec8 = (chunk & 31u) * 8u;
@@ -7422,10 +7483,12 @@ kernel void nax_qsa_attention_g12_r1(device bfloat* q_bf16 [[buffer(0)]], device
                 const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
                 threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + token * 256u + vec8);
                 if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
+                    next_v[pass] = qsa_kv::read8(values, phys_tok, kv_width, kv_head * 256u + vec8, false);
                     const uint4 raw = qsa_kv::read8(keys, phys_tok, kv_width, kv_head * 256u + vec8, false);
                     dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
                     dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
                 } else {
+                    next_v[pass] = 0;
                     dst[0] = ushort4(0);
                     dst[1] = ushort4(0);
                 }
@@ -7437,20 +7500,12 @@ kernel void nax_qsa_attention_g12_r1(device bfloat* q_bf16 [[buffer(0)]], device
             step_scores.store(st.slice<N, M>(0, 0));
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
+            #pragma unroll
             for (ushort pass = 0; pass < 2; ++pass) {
                 const uint chunk = uint(tid) + uint(pass) * 256u;
-                const uint token = chunk >> 5, vec8 = (chunk & 31u) * 8u;
-                const uint entry = simd_broadcast(my_e, ushort(token >> 2));
-                const uint phys_tok = (entry >> 8u) * 4u + (token & 3u);
                 threadgroup ushort4* dst = reinterpret_cast<threadgroup ushort4*>(scratch.stage + chunk * 8u);
-                if (entry != nax_qsa_g12_detail::kNoEntry && phys_tok < max_valid_tok) {
-                    const uint4 raw = qsa_kv::read8(values, phys_tok, kv_width, kv_head * 256u + vec8, false);
-                    dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.xy), bad);
-                    dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(raw.zw), bad);
-                } else {
-                    dst[0] = ushort4(0);
-                    dst[1] = ushort4(0);
-                }
+                dst[0] = nax_detail::clean_bf16_bits4(as_type<ushort4>(next_v[pass].xy), bad);
+                dst[1] = nax_detail::clean_bf16_bits4(as_type<ushort4>(next_v[pass].zw), bad);
             }
         }
         {

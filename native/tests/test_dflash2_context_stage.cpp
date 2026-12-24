@@ -606,6 +606,7 @@ int main(int argc, char** argv) {
         constexpr uint32_t width = 32;
         const auto source = graph.zeros(8 * width * sizeof(float), "generated target tap");
         const auto owned = graph.zeros(source.bytes, "generated owned pending context");
+        const auto other = graph.zeros(source.bytes, "generated peer pending context");
         DFlash2ContextStage stage;
         stage.prepare(owned, width);
         rejects([&] { stage.prepare(owned, width); });
@@ -618,6 +619,31 @@ int main(int argc, char** argv) {
         graph.write(source, std::as_bytes(std::span(replacement)));
         graph.read(stage.storage(), std::as_writable_bytes(std::span(actual)));
         check(std::equal(original.begin(), original.begin() + 3 * width, actual.begin()), "target tap overwrite corrupted pending context");
+        // Reuse the same target scratch in a peer, then rebind both
+        // incomplete blocks without a GPU operation or copying their rows.
+        DFlash2ContextStage peer;
+        peer.prepare(other, width);
+        peer.stage(graph, source, 5, 299);
+#ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH
+        const auto commands = graph.lifetime_command_buffers();
+        const auto dispatches = graph.lifetime_dispatches();
+#endif
+        std::swap(stage, peer);
+        check(stage.rows() == 5 && stage.start() == 299 && peer.rows() == 3 && peer.start() == 100,
+              "draft switch changed staged intervals");
+#ifdef TOKSPUR_PRIVATE_CONCURRENT_DISPATCH
+        check(graph.lifetime_command_buffers() == commands && graph.lifetime_dispatches() == dispatches,
+              "draft switch submitted GPU work");
+#endif
+        graph.read(stage.storage(), std::as_writable_bytes(std::span(actual)));
+        check(std::equal(replacement.begin(), replacement.begin() + 5 * width, actual.begin()),
+              "draft switch lost peer payload");
+        stage.clear();
+        std::swap(stage, peer);
+        check(!peer.rows() && stage.rows() == 3 && stage.start() == 100, "peer clear changed pending draft");
+        graph.read(stage.storage(), std::as_writable_bytes(std::span(actual)));
+        check(std::equal(original.begin(), original.begin() + 3 * width, actual.begin()),
+              "peer publication damaged pending draft");
         rejects([&] { stage.stage(graph, source, 1, 103); });
         stage.truncate(103);
         check(stage.rows() == 3 && stage.start() == 100, "same-frontier truncate lost pending context");
@@ -644,6 +670,7 @@ int main(int argc, char** argv) {
         stage.clear();
         stage.truncate(0);
         check(!stage.rows() && graph.memory().allocations == allocations, "idempotent lazy flush/clear altered allocations");
+        graph.release(other);
         graph.release(owned); graph.release(source);
         check(graph.memory().live_bytes == initial_bytes, "pending fixture leaked GPU storage");
         std::cout << "DFlash2 pending context: owned copy, tap overwrite, truncate, reset, idempotent flush-clear and refusal passed; generated buffers only\n";

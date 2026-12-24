@@ -18,8 +18,8 @@ namespace tokspur {
 // end at each planned boundary. Count only the intervening rows when
 // discarding positions that will be overwritten before the next capture.
 [[nodiscard]] inline uint64_t dflash2_rows_until_capture(uint64_t remaining, uint32_t frontier,
-    uint32_t predecessor, uint32_t fork, uint32_t freeze) noexcept {
-    for (const auto end : {predecessor, fork, freeze}) {
+    uint32_t predecessor, uint32_t fork, uint32_t freeze, uint32_t first_prompt = 0) noexcept {
+    for (const auto end : {predecessor, fork, freeze, first_prompt}) {
         if (end && end >= frontier) remaining = std::min<uint64_t>(remaining, end - frontier);
     }
     return remaining;

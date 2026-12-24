@@ -107,7 +107,7 @@ inline ushort round_clean_bf16_gdn(float v, thread uint& bad) {
 }
 
 // Four value columns per SIMD group (sixteen per threadgroup) within each head. Token order is serial inside this fused kernel. There is no per-token state tape.
-static inline void gdn_chunk_fused_body(device const float* accepted,device const float* q,device const float* k,device const float* v,device const float* logg,device const float* beta,device float* next,device float* y,GdnChunkParams p,device atomic_uint* e,uint g,ushort sg,ushort lane,threadgroup GdnFusedStage4& stg){
+static inline void gdn_chunk_fused_body(device const float* accepted,device const float* q,device const float* k,device const float* v,device const float* logg,device const float* beta,device float* next,device float* y,GdnChunkParams p,device atomic_uint* e,uint g,ushort sg,ushort lane,threadgroup GdnFusedStage4& stg,device float* checkpoint=nullptr){
     constexpr uint C=4u;
     if(!p.value_width)return;
     const uint tiles_per_head=(p.value_width+C-1u)/C;
@@ -344,6 +344,14 @@ static inline void gdn_chunk_fused_body(device const float* accepted,device cons
                     *reinterpret_cast<device packed_float4*>(grow(y,t,p.output_stride)+v_base)=packed_float4(out4);
                 }
 
+                // Short, 128-wide scans use the ordinary four-column path.
+                if(checkpoint && t+1u==p.count){
+                    #pragma unroll
+                    for(uint j=0;j<4;++j){
+                        device float* dst=checkpoint+(ulong(h)*128ul+ulong(lane)*4ul+j)*128ul+col0;
+                        *reinterpret_cast<device packed_float4*>(dst)=state4[j];
+                    }
+                }
                 if(has_next){
                     exp_cur=exp_nxt;b_cur=b_nxt;
                     kv4_cur=kv4_nxt;qv4_cur=qv4_nxt;vc4_cur=vc4_nxt;
@@ -414,10 +422,30 @@ static inline void gdn_chunk_fused_body(device const float* accepted,device cons
         if(!lane)bad_gdn(e);
     }
 }
-kernel void gdn_chunk_fused_c8(device const float* accepted[[buffer(0)]],device const float* q[[buffer(1)]],device const float* k[[buffer(2)]],device const float* v[[buffer(3)]],device const float* logg[[buffer(4)]],device const float* beta[[buffer(5)]],device float* next[[buffer(6)]],device float* y[[buffer(8)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
-    threadgroup GdnFusedStage4 stg;
+
+static inline void gdn_save_c8(device float* next, thread const float4* state4,
+                               uint h, uint key_lane, uint my_col, thread uint& bad){
+    #pragma unroll
+    for(uint j=0;j<8;++j){
+        const ulong r0=ulong(h)*128ul+ulong(key_lane)*32ul+ulong(j)*4ul;
+        const float4 sv=state4[j];
+        bad|=nonfin_gdn(sv.x)|nonfin_gdn(sv.y)|nonfin_gdn(sv.z)|nonfin_gdn(sv.w);
+        next[(r0+0ul)*128ul+my_col]=sv.x;
+        next[(r0+1ul)*128ul+my_col]=sv.y;
+        next[(r0+2ul)*128ul+my_col]=sv.z;
+        next[(r0+3ul)*128ul+my_col]=sv.w;
+    }
+}
+
+// Use the same per-token updates in both kernels. Only the checkpoint
+// entry point binds a second matrix. Its contents are tentative until commit.
+static inline void gdn_chunk_c8_body(device const float* accepted, device const float* q,
+        device const float* k, device const float* v, device const float* logg,
+        device const float* beta, device float* next, device float* y, GdnChunkParams p,
+        device atomic_uint* e, uint g, ushort sg, ushort lane, threadgroup GdnFusedStage4& stg,
+        device float* checkpoint){
     if(p.value_width!=128u || p.rows<8u){
-        gdn_chunk_fused_body(accepted,q,k,v,logg,beta,next,y,p,e,g,sg,lane,stg);
+        gdn_chunk_fused_body(accepted,q,k,v,logg,beta,next,y,p,e,g,sg,lane,stg,checkpoint);
         return;
     }
     const uint sg_tile=g*4u+uint(sg);
@@ -527,6 +555,8 @@ kernel void gdn_chunk_fused_c8(device const float* accepted[[buffer(0)]],device 
             out+=simd_shuffle_xor(out,1u);
             out+=simd_shuffle_xor(out,2u);
 
+            if(checkpoint && t0+uint(s)+1u==p.count)
+                gdn_save_c8(checkpoint, state4, h, key_lane, my_col, bad);
             if(key_lane==0u){
                 bad|=nonfin_gdn(out);
                 grow(y,t0+s,p.output_stride)[v_base+val_lane]=out;
@@ -572,24 +602,34 @@ kernel void gdn_chunk_fused_c8(device const float* accepted[[buffer(0)]],device 
         }
         out+=simd_shuffle_xor(out,1u);
         out+=simd_shuffle_xor(out,2u);
+        if(checkpoint && t+1u==p.count)
+            gdn_save_c8(checkpoint, state4, h, key_lane, my_col, bad);
         if(key_lane==0u){
             bad|=nonfin_gdn(out);
             grow(y,t,p.output_stride)[v_base+val_lane]=out;
         }
     }
-    #pragma unroll
-    for(uint j=0;j<8;++j){
-        const ulong r0=ulong(h)*128ul+ulong(key_lane)*32ul+ulong(j)*4ul;
-        const float4 sv=state4[j];
-        bad|=nonfin_gdn(sv.x)|nonfin_gdn(sv.y)|nonfin_gdn(sv.z)|nonfin_gdn(sv.w);
-        next[(r0+0ul)*128ul+my_col]=sv.x;
-        next[(r0+1ul)*128ul+my_col]=sv.y;
-        next[(r0+2ul)*128ul+my_col]=sv.z;
-        next[(r0+3ul)*128ul+my_col]=sv.w;
-    }
+    gdn_save_c8(next, state4, h, key_lane, my_col, bad);
     if(simd_or(bad)){
         if(!lane)bad_gdn(e);
     }
+}
+
+kernel void gdn_chunk_fused_c8(device const float* accepted[[buffer(0)]],device const float* q[[buffer(1)]],device const float* k[[buffer(2)]],device const float* v[[buffer(3)]],device const float* logg[[buffer(4)]],device const float* beta[[buffer(5)]],device float* next[[buffer(6)]],device float* y[[buffer(8)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){
+    threadgroup GdnFusedStage4 stg;
+    gdn_chunk_c8_body(accepted,q,k,v,logg,beta,next,y,p,e,g,sg,lane,stg,nullptr);
+}
+
+kernel void gdn_chunk_fused_checkpoint(
+    device const float* accepted [[buffer(0)]], device const float* q [[buffer(1)]],
+    device const float* k [[buffer(2)]], device const float* v [[buffer(3)]],
+    device const float* logg [[buffer(4)]], device const float* beta [[buffer(5)]],
+    device float* next [[buffer(6)]], device atomic_uint* e [[buffer(7)]],
+    device float* y [[buffer(8)]], device float* checkpoint [[buffer(9)]],
+    constant GdnChunkParams& p [[buffer(14)]], uint g [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]){
+    threadgroup GdnFusedStage4 stg;
+    gdn_chunk_c8_body(accepted,q,k,v,logg,beta,next,y,p,e,g,sg,lane,stg,checkpoint);
 }
 
 kernel void gdn_chunk_fused(device const float* accepted[[buffer(0)]],device const float* q[[buffer(1)]],device const float* k[[buffer(2)]],device const float* v[[buffer(3)]],device const float* logg[[buffer(4)]],device const float* beta[[buffer(5)]],device float* next[[buffer(6)]],device float* y[[buffer(8)]],constant GdnChunkParams& p[[buffer(14)]],device atomic_uint* e[[buffer(7)]],uint g[[threadgroup_position_in_grid]],ushort sg[[simdgroup_index_in_threadgroup]],ushort lane[[thread_index_in_simdgroup]]){

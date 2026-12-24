@@ -244,6 +244,26 @@ int main() {
             dequantize_rows_sorted_dedup(bytes_span, 0, width, stored, logical, batch_ids, got_dedup, s2, 4u, ncf.source());
             require(ref_dedup == got_dedup, "pread stateless deduplicated gather differs from in-memory reference");
 
+            // Short child gathers straddle both reader thresholds. A long run of row 7 spans several partitions.
+            auto resident = ncf.source();
+            resident.ram_resident = true;
+            for (const size_t count : {255u, 256u, 432u, 511u, 512u}) {
+                std::vector<uint64_t> child_ids(batch_ids.begin(), batch_ids.begin() + count);
+                for (size_t i = 0; i < count; i += 3) child_ids[i] = 7;
+                std::vector<float> expected(count * width);
+                PleGatherScratch serial_scratch, child_scratch;
+                dequantize_rows_sorted_dedup(bytes_span, 0, width, stored, logical, child_ids, expected, serial_scratch);
+                for (const PreadSource source : {PreadSource{}, resident, ncf.source()}) {
+                    for (const uint32_t readers : {1u, 4u, 16u}) {
+                        std::vector<float> rows(expected.size(), -1.0f);
+                        dequantize_rows_sorted_dedup(bytes_span, 0, width, stored, logical, child_ids, rows,
+                                                     child_scratch, readers, source, true);
+                        require(rows == expected && child_scratch.pairs == serial_scratch.pairs,
+                                "short child gather changed row values or sorted positions");
+                    }
+                }
+            }
+
             // Duplicate runs cross several nominal worker partitions and must never share output slots between workers.
             for (const uint32_t worker_count : {4u, 12u, 16u}) {
                 std::vector<uint64_t> repeated_ids(32768, 7);
@@ -300,6 +320,24 @@ int main() {
             require(ds.hits == ms.hits && ds.misses == ms.misses && ds.evictions == ms.evictions && ds.failures == ms.failures, "default pread cache stats differ");
             require(pread_cache.charged_bytes() <= 2048 && default_pread_cache.charged_bytes() <= 2048 && mem_cache.charged_bytes() <= 2048, "gather mode exceeded its cache budget");
 
+            {
+                EmbeddingRows warm(bytes_span, 0, width, stored, logical, 4096, ncf.source(), true);
+                std::vector<uint64_t> suffix(1296, 7);
+                suffix[5] = 11;
+                for (size_t i = 1; i <= 80; ++i) suffix[suffix.size() - i] = i % 29;
+                std::vector<float> actual(width * suffix.size(), -1.0f), expected(actual.size());
+                require(!warm.gather_warm_suffix(suffix, actual) && actual.front() == -1.0f,
+                        "cold suffix must fall back without copying");
+                warm.copy(7, std::span(actual).first(width));
+                require(warm.gather_warm_suffix(suffix, actual), "resident suffix prefix missed");
+                PleGatherScratch oracle;
+                dequantize_rows_sorted_dedup(bytes_span, 0, width, stored, logical, suffix, expected, oracle);
+                require(actual == expected, "warm suffix with changed tail differs from cold gather");
+                suffix.back() = logical;
+                reject([&] { static_cast<void>(warm.gather_warm_suffix(suffix, actual)); });
+                warm.reclaim();
+                require(!warm.gather_warm_suffix(suffix, actual), "reclaimed suffix must fall back");
+            }
             EmbeddingRows seeded_cache(bytes_span, 0, width, stored, logical, 4096, ncf.source());
             seeded_cache.seed_from_dedup(s2, got_dedup);
             const uint64_t mru_seeded_row = s2.pairs.back().first;

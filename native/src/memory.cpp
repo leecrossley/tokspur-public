@@ -246,7 +246,7 @@ void dequantize_row_at(std::span<const std::byte> source, uint32_t encoding_type
 void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t encoding_type, uint32_t row_width,
                                   uint64_t stored_rows, uint64_t logical_rows, std::span<const uint64_t> ids,
                                   std::span<float> destination, PleGatherScratch& scratch, uint32_t max_threads,
-                                  PreadSource pread_source) {
+                                  PreadSource pread_source, bool short_child) {
     const auto& e = encoding(encoding_type);
     if (!can_decode(encoding_type) || !row_width || row_width > 65536 || row_width % e.elements_per_block ||
         !logical_rows || logical_rows > stored_rows) {
@@ -361,9 +361,14 @@ void dequantize_rows_sorted_dedup(std::span<const std::byte> source, uint32_t en
         }
     };
     const size_t total = scratch.pairs.size();
-    const size_t workers = (max_threads > 1 && total >= 512)
-        ? std::min<size_t>(std::min<uint32_t>(max_threads, 16u), total / 256)
-        : 1;
+    size_t workers = 1;
+    if (max_threads > 1 && total >= 512) {
+        workers = std::min<size_t>(std::min<uint32_t>(max_threads, 16u), total / 256);
+    } else if (max_threads > 1 && short_child && total >= 256 && total < 512 &&
+               pread_source.valid() && !pread_source.ram_resident) {
+        // Overlap independent reads on the first child packet, using the same duplicate-safe partitions.
+        workers = std::min<uint32_t>(max_threads, 8u);
+    }
     if (workers <= 1) {
         decode_range(0, total);
         return;
@@ -742,6 +747,27 @@ void EmbeddingRows::gather(std::span<const uint64_t> ids, std::span<float> out) 
         std::memcpy(out.data() + uint64_t(i) * width_, rows_.data() + uint64_t(slot) * width_, width_ * sizeof(float));
     }
 }
+// For an edited prompt, the row cache can often serve most of the suffix.
+// Probe first so that a cold packet keeps its parallel, deduplicated I/O.
+// gather() rechecks each hit after insertions that may have evicted rows.
+bool EmbeddingRows::gather_warm_suffix(std::span<const uint64_t> ids, std::span<float> out) {
+    if (thread_ != std::this_thread::get_id()) throw FormatError("embedding cache used from another host thread");
+    constexpr size_t batch = 256;
+    if (!capacity_ || ids.size() <= batch || ids.size() > 4096) return false;
+    if (out.size() != ids.size() * width_) throw FormatError("invalid embedding suffix shape");
+    size_t misses = 0;
+    for (const auto row : ids) {
+        if (row >= logical_rows_) throw FormatError("invalid embedding suffix row");
+        if (table_[find(row)] == none) ++misses;
+    }
+    if (misses > std::min(batch, ids.size() / 4)) return false;
+    for (size_t i = 0; i < ids.size(); i += batch) {
+        const auto n = std::min(batch, ids.size() - i);
+        gather(ids.subspan(i, n), out.subspan(i * width_, n * width_));
+    }
+    return true;
+}
+
 void EmbeddingRows::gather_chunk_dedup(std::span<const uint64_t> ids, std::span<float> out, PleGatherScratch& scratch) {
     if (thread_ != std::this_thread::get_id()) throw FormatError("embedding cache used from another host thread");
     if (ids.empty() || ids.size() > 65536 || out.size() != uint64_t(ids.size()) * width_) throw FormatError("invalid embedding chunk gather shape");

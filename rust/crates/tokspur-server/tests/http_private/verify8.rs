@@ -1582,6 +1582,7 @@ pub fn copy_options(options: &WorkerOptions) -> WorkerOptions {
         library: options.library.clone(),
         shards: options.shards.clone(),
         qwen4: options.qwen4,
+        live_prompt_marker: options.live_prompt_marker,
         stack_execution: options.stack_execution.clone(),
         checkpoint_slots: options.checkpoint_slots,
         checkpoint_budget_bytes: options.checkpoint_budget_bytes,

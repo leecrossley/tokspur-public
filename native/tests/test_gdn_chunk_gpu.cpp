@@ -2,6 +2,7 @@
 #include "tokspur/gguf.hpp"
 #include "tokspur/operators.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -119,5 +120,140 @@ void independent_scans(MetalGraph& g, uint32_t heads, uint32_t keys) {
     }
     a.guards();
 }
+
+// Keep the full scan's launch geometry and four-row groups. With log decay
+// and beta both zero, each remaining row leaves the matrix unchanged. This
+// gives a candidate reference for an in-scan checkpoint without a model.
+void checkpoint_probe(MetalGraph& g, uint32_t n) {
+    constexpr uint32_t width = 128, heads = 3, values = heads * width;
+    Arena inputs{g, {}};
+    const auto data = [](size_t count, uint32_t step, float scale) {
+        std::vector<float> x(count);
+        for (size_t i = 0; i < count; ++i) x[i] = generated(i * step, step) * scale;
+        return x;
+    };
+    const auto initial = data(width * values, 7, 0.02f);
+    const auto accepted = inputs.values(initial);
+    const auto query = inputs.values(data(n * width, 11, 0.015f));
+    const auto key = inputs.values(data(n * width, 17, 0.15f));
+    const auto value = inputs.values(data(n * values, 23, 0.1f));
+    struct Result { std::vector<float> raw, matrix, checkpoint; };
+    const auto scan = [&](uint32_t rows, uint32_t active, uint32_t cut = 0) {
+        Arena a{g, {}};
+        std::vector<float> log_decay(rows * heads), beta(rows * heads);
+        for (size_t i = 0; i < active * heads; ++i) {
+            log_decay[i] = -float(i % 13 + 1) / 251;
+            beta[i] = float(i % 17 + 1) / 19;
+        }
+        const auto decay = a.values(log_decay), gain = a.values(beta);
+        const auto next = a.output(initial.size()), raw = a.output(rows * values);
+        GdnChunkParams p{};
+        p.rows = rows;
+        p.heads = heads;
+        p.key_heads = 1;
+        p.key_width = p.value_width = width;
+        p.mode = 1;
+        p.input_stride = width * sizeof(float);
+        p.auxiliary_stride = p.output_stride = values * sizeof(float);
+        p.gate_stride = heads * sizeof(float);
+        const auto checkpoint = cut ? a.output(initial.size()) : GpuView{};
+        p.count = cut;
+        GdnChunkDispatch d{};
+        d.op = cut ? GdnChunkOp::fused_checkpoint : GdnChunkOp::fused;
+        d.params = p;
+        d.buffers = {accepted,query,key,value,decay,gain,next,{},raw,checkpoint};
+        if (cut == 1) {
+            for (int trial = 0; trial < 5; ++trial) {
+                auto bad = d;
+                if (trial == 0) bad.params.count = 0;
+                if (trial == 1) bad.params.count = rows;
+                if (trial == 2) bad.buffers[9] = next;
+                if (trial == 3) bad.buffers[9] = accepted;
+                if (trial == 4) bad.buffers[9].bytes -= 4;
+                bool refused = false;
+                try { validate_gdn_chunk_dispatch(bad); }
+                catch (const FormatError&) { refused = true; }
+                need(refused, "GDN accepted invalid checkpoint");
+            }
+        }
+        g.begin();
+        g.gdn_chunk(d);
+        submit(g, 1);
+        Result result{read(g, raw), read(g, next), {}};
+        if (cut) result.checkpoint = read(g, checkpoint);
+        const auto valid = [](float x) { return std::isfinite(x) && x != sentinel; };
+        need(std::all_of(result.raw.begin(), result.raw.end(), valid) &&
+             std::all_of(result.matrix.begin(), result.matrix.end(), valid), "incomplete GDN checkpoint scan");
+        a.guards();
+        return result;
+    };
+    const auto differences = [](std::span<const float> prefix, std::span<const float> other) {
+        size_t changed = 0;
+        for (size_t i = 0; i < prefix.size(); ++i)
+            changed += std::bit_cast<uint32_t>(prefix[i]) != std::bit_cast<uint32_t>(other[i]);
+        return changed;
+    };
+    const auto full = scan(n, n);
+    need(full.matrix != initial, "GDN checkpoint fixture did not update state");
+    need(scan(n, 0).matrix == initial, "GDN identity gates changed state");
+    for (uint32_t suffix = 1; suffix <= 7 && suffix < n; ++suffix) {
+        const uint32_t cut = n - suffix;
+        const auto masked = scan(n, cut);
+        const auto prefix = std::span<const float>(full.raw).first(cut * values);
+        need(differences(prefix, masked.raw) == 0, "GDN identity suffix changed prefix output bits");
+        const auto snapshot = scan(n, n, cut);
+        need(differences(full.raw, snapshot.raw) == 0, "GDN checkpoint changed parent output");
+        need(differences(full.matrix, snapshot.matrix) == 0, "GDN checkpoint changed parent state");
+        need(differences(masked.matrix, snapshot.checkpoint) == 0, "GDN checkpoint matrix differs");
+        // A shorter launch can move rows to a different reduction or kernel.
+        // Report differing FP32 elements without making equality a requirement.
+        const auto shortened = scan(cut, cut);
+        std::cout << "GDN checkpoint rows=" << n << " cut=" << cut
+                  << " shortened_output_diffs=" << differences(prefix, shortened.raw)
+                  << " shortened_state_diffs=" << differences(masked.matrix, shortened.matrix) << '\n';
+    }
+    need(read(g, accepted) == initial, "GDN checkpoint changed accepted matrix");
+    inputs.guards();
 }
-int main(int argc,char**argv){try{if(argc!=4||std::string(argv[1])!="--allow-gpu"||(std::string(argv[3])!="quick"&&std::string(argv[3])!="target"))throw std::runtime_error("usage: --allow-gpu OWNED_METALLIB quick|target; requires the root exclusive GPU owner");MetalGraph g(argv[2],512ull*1024*1024);g.prepare_gdn_chunk();independent_scans(g,4,2);independent_scans(g,48,16);const auto initial=g.memory().live_bytes;for(uint32_t n:{1,2,3,7,8,31,63,64,65,127,128,129,255,256,511,512}){convolution(g,n,31);projection_and_rms(g,n);core(g,n,3,7,false);core(g,n,3,7,true);}for(uint32_t n:{1,3,65})preparation_and_gates(g,n);core(g,65,1,3,false,true);core(g,65,1,3,true,true);active_nonfinite(g);if(std::string(argv[3])=="target"){convolution(g,512,10240);core(g,512,48,128,false);core(g,512,48,128,true);}need(g.memory().live_bytes==initial,"GDN component leaked buffers");std::cout<<"GDN generated GPU checks "<<checks<<", batches "<<batches<<", worst scaled error "<<worst<<", fixed gate "<<gate<<" pass; no model or admission\n";}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+}
+int main(int argc, char** argv) {
+    try {
+        const std::string mode = argc == 4 ? argv[3] : "";
+        if (argc != 4 || std::string(argv[1]) != "--allow-gpu" ||
+            (mode != "quick" && mode != "target" && mode != "checkpoint"))
+            throw std::runtime_error("usage: --allow-gpu OWNED_METALLIB quick|target|checkpoint; requires the root exclusive GPU owner");
+        MetalGraph g(argv[2], 512ull * 1024 * 1024);
+        g.prepare_gdn_chunk();
+        if (mode == "checkpoint") {
+            const auto initial = g.memory().live_bytes;
+            for (uint32_t n : {2, 7, 8, 9, 11, 51, 128, 148, 327, 512}) checkpoint_probe(g, n);
+            need(g.memory().live_bytes == initial, "GDN checkpoint probe leaked buffers");
+            std::cout << "GDN checkpoint prefix checks passed, " << batches << " batches\n";
+            return 0;
+        }
+        independent_scans(g, 4, 2);
+        independent_scans(g, 48, 16);
+        const auto initial = g.memory().live_bytes;
+        for (uint32_t n : {1,2,3,7,8,31,63,64,65,127,128,129,255,256,511,512}) {
+            convolution(g,n,31);
+            projection_and_rms(g,n);
+            core(g,n,3,7,false);
+            core(g,n,3,7,true);
+        }
+        for (uint32_t n : {1,3,65}) preparation_and_gates(g,n);
+        core(g,65,1,3,false,true);
+        core(g,65,1,3,true,true);
+        active_nonfinite(g);
+        if (mode == "target") {
+            convolution(g,512,10240);
+            core(g,512,48,128,false);
+            core(g,512,48,128,true);
+        }
+        need(g.memory().live_bytes == initial, "GDN component leaked buffers");
+        std::cout << "GDN generated GPU checks " << checks << ", batches " << batches
+                  << ", worst scaled error " << worst << ", fixed gate " << gate << " pass; no model or admission\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

@@ -21,6 +21,7 @@
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
 #include "tokspur/prefill_gdn.hpp"
 #include "tokspur/prefill_attention.hpp"
+#include "tokspur/resident_rows.hpp"
 #endif
 #ifdef TOKSPUR_PRIVATE_VERIFY_QSA_ROWS
 #include "tokspur/attention_tile.hpp"
@@ -43,6 +44,9 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+#include <unistd.h>
+#endif
 
 namespace tokspur {
 namespace {
@@ -76,10 +80,80 @@ void require_all_finite(std::span<const float> vals, const char* message) {
 struct AgentState {
     std::vector<LayerState> layers;
     GpuView memory, next_memory;
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+    // Stays indexed by logical slot, even while layers are bound to the stack.
+    ResidentFamily family{};
+    uint32_t parent = 0;
+    uint64_t borrowed_epoch = 0;
+#endif
 };
 struct ChunkedPrefillStore {
     MetalGraph& g;
     std::vector<AgentState> agents;
+    struct PrefillPoint {
+        GpuView state{}, hc{}, memory{};
+        // Matrix and convolution for recurrent layers, sum in slot 0 for attention.
+        std::vector<std::array<GpuView, 2>> layers;
+        // A sealed point is either a consuming cut or a repeatable full prompt.
+        uint32_t capturing = 0, position = 0, repeat_position = 0;
+        NgramHistory history{};
+        bool empty() const { return !capturing && !position && !repeat_position; }
+    } point;
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+    struct LiveLanes {
+        struct Checkpoint {
+            GpuView state{};
+            NgramHistory history{};
+            uint32_t cut = 0;
+        };
+        struct Slot {
+            AgentState state;
+            PrefillPoint point;
+            // Always indexed by logical slot. The accepted KV stays in
+            // the parent's bank, as it does for an interior prompt point.
+            Checkpoint latest;
+            NgramHistory history{};
+            uint32_t prefix = 0;
+            bool suspended = false;
+        };
+        MetalGraph& g;
+        // The active slot is held in Impl. Allocation ownership never moves.
+        std::array<Slot, 4> slots{};
+        std::array<GpuView, 3> banks{};
+        GpuView latest_bank{};
+        Checkpoint page;
+        uint32_t count, active = 0;
+        bool poisoned = false;
+        struct PendingSuffix {
+            uint32_t slot = 0, base = 0, steps = 0, marker = 0, groups = 0, completed = 0;
+            size_t layers = 0;
+            uint64_t epoch = 0;
+            std::array<uint32_t, 32> tokens{};
+            BatchResult batch{};
+        } suffix;
+        bool staging() const { return suffix.steps && suffix.slot == active; }
+        // A paused packet keeps its rollback image at the end of each
+        // backup. Ordinary verification and tail exchange use the front.
+        uint64_t reserved(size_t k, uint64_t stride, uint32_t compression) const {
+            return stride * (k == 2 ? (suffix.base + suffix.steps) / compression - suffix.base / compression
+                                    : suffix.steps);
+        }
+        LiveLanes(MetalGraph& graph, uint32_t n) : g(graph), count(n) {}
+        void use_suspended_banks() const {
+            // Slot zero uses the original stack allocations. Each additional
+            // slot has one charged bank. Keep paused generations in the Metal
+            // working set while another slot performs a long prefill or decode.
+            for (uint32_t i = 1; i < count; ++i)
+                if (slots[i].suspended) g.use_suspended_live_bank(banks[i - 1]);
+        }
+        ~LiveLanes() {
+            if (latest_bank.owner) try { g.release(latest_bank); } catch (...) {}
+            if (page.state.owner) try { g.release(page.state); } catch (...) {}
+            for (auto v : banks) if (v.owner) try { g.release(v); } catch (...) {}
+        }
+    };
+    std::unique_ptr<LiveLanes> live;
+#endif
     GpuView agent_mixed, agent_logits;
     GdnChunkMode mode = GdnChunkMode::fused;
     bool legacy_order = false;
@@ -265,6 +339,10 @@ void shape_check(StackShape s, StackPolicy p, const NgramSpec& n, size_t layers)
     require(p.recurrent.rms_epsilon == p.attention.rms_epsilon, "stack RMS policies differ");
 }
 }
+struct TextStack::MaskedLane {
+    GpuView streams[2], embedding, logits;
+};
+
 struct TextStack::Impl {
     MetalGraph& g;
     StackWeights weights;
@@ -366,6 +444,9 @@ struct TextStack::Impl {
     void check_thread() const {
         require(thread == std::this_thread::get_id(), "text stack used from another host thread");
         require(!pending_verification, "nested text stack operation during verification");
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        require(!chunked || !chunked->live || !chunked->live->poisoned, "failed live exchange requires worker reset");
+#endif
         require(g.hc_q8_policy().splits == hc_q8_splits, "immutable stack HC Q8 policy changed");
         require(g.q8_three_rows_enabled() == q8_three_rows, "immutable stack three-row Q8 policy changed");
         require(g.swiglu_fused_enabled() == swiglu_fused, "immutable stack fused SwiGLU policy changed");
@@ -807,48 +888,247 @@ struct TextStack::Impl {
 #endif
     }
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+    void bind_prefill_point(ChunkedPrefillStore::PrefillPoint& point, GpuView block) const {
+        const auto payload = checkpoint_payload_bytes();
+        const auto bytes = block.bytes;
+        point.layers.resize(states.size());
+        const auto storage = g.slice(block, 0, payload);
+        std::array<GraphCopy, 257> spans{};
+        const auto count = checkpoint_copies(storage, false, spans);
+        size_t slot = 0;
+        point.memory = spans[slot++].destination;
+        for (size_t i = 0; i < states.size(); ++i) {
+            point.layers[i][0] = spans[slot++].destination;
+            if (std::holds_alternative<RecurrentPair>(states[i]))
+                point.layers[i][1] = spans[slot++].destination;
+        }
+        require(slot == count, "prefill point packed-state layout mismatch");
+        if (bytes > payload) point.hc = g.slice(block, payload, bytes - payload);
+        point.state = storage;
+    }
+    ChunkedPrefillStore::PrefillPoint& point_for_capture() {
+        check_thread(); check_known_policy();
+        require(chunked && prefix, "capture requires an idle populated stack");
+        auto& point = chunked->point;
+        require(point.empty() && point.state.owner && bool(point.hc.owner) == bool(final_hc_tap),
+                "missing or busy prefill point");
+        return point;
+    }
+    // Both short shared-prefix tails and full independent contexts need
+    // their own accepted and candidate state, including the unfinished pool.
+    uint64_t layout_agent(uint32_t tail, GpuView bank, AgentState& lane) const {
+        const auto& q = shape.attention;
+        const uint64_t kv = uint64_t(tail) * q.kv_row_bytes();
+        const uint64_t idx = ((uint64_t(tail) + q.compression - 1) / q.compression) * q.index_width * 2;
+        uint64_t offset = 0;
+        const auto take = [&](uint64_t bytes) {
+            const auto start = offset;
+            offset = checked_add(start, checked_add(bytes, 255) & ~uint64_t(255));
+            return bank.owner ? g.slice(bank, start, bytes) : GpuView{};
+        };
+        lane.layers.clear();
+        lane.memory = take(current_memory.bytes);
+        lane.next_memory = take(current_memory.bytes);
+        for (const auto& layer : states) {
+            if (const auto* r = std::get_if<RecurrentPair>(&layer)) {
+                const auto state = [&] {
+                    return GdnState{take(r->current.matrix.bytes), take(r->current.convolution.bytes)};
+                };
+                lane.layers.emplace_back(RecurrentPair{state(), state()});
+            } else {
+                const auto bytes = std::get<AttentionPair>(layer).current.bytes;
+                lane.layers.emplace_back(AttentionPair{{take(kv), take(kv), take(idx)}, take(bytes), take(bytes)});
+            }
+        }
+        return offset;
+    }
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+    uint64_t live_page_bytes(const LivePageLayout& layout) const {
+        uint64_t bytes = checkpoint_payload_bytes();
+        for (const auto& state : states)
+            if (std::holds_alternative<AttentionPair>(state)) bytes = checked_add(bytes, layout.layer_bytes);
+        return bytes;
+    }
+    // Prompt checkpoints use the existing physical rows. A document page
+    // appends its own immutable KV and complete pools after the packed state.
+    void copy_live_state(GpuView storage, bool restore, uint32_t page_rows = 0) {
+        std::array<GraphCopy, 257> copies{};
+        const auto layout = page_rows ? live_page_layout(shape.attention, page_rows) : LivePageLayout{};
+        const auto total = page_rows ? live_page_bytes(layout) : storage.bytes;
+        require(total <= storage.bytes, "live page exceeds reserved storage");
+        uint64_t offset = page_rows ? checkpoint_payload_bytes() : storage.bytes;
+        const auto count = checkpoint_copies(page_rows ? g.slice(storage, 0, offset) : storage, restore, copies);
+        g.begin();
+        // A failed restore can partially overwrite the selected slot's KV.
+        if (page_rows && restore) chunked->live->poisoned = true;
+        try {
+            for (const auto& copy : std::span(copies).first(count))
+                g.copy_words(copy.source, copy.destination);
+            if (page_rows) {
+                const auto transfer = [&](GpuView bank, uint64_t bytes) {
+                    if (!bytes) return;
+                    const auto packed = g.slice(storage, offset, bytes);
+                    const auto rows = g.slice(bank, 0, bytes);
+                    if (restore) g.copy_words(packed, rows);
+                    else g.copy_words(rows, packed);
+                    offset = checked_add(offset, bytes);
+                };
+                for (const auto& state : states) {
+                    if (const auto* a = std::get_if<AttentionPair>(&state)) {
+                        transfer(a->cache.keys, layout.kv_bytes);
+                        transfer(a->cache.values, layout.kv_bytes);
+                        transfer(a->cache.index_keys, layout.index_bytes);
+                    }
+                }
+                require(offset == total, "live page copy geometry mismatch");
+            }
+            static_cast<void>(g.submit());
+            if (page_rows && restore) chunked->live->poisoned = false;
+        } catch (...) {
+            try { g.abort(); } catch (const FormatError&) {}
+            throw;
+        }
+    }
+    // Keep the single-sequence kernels and their original reduction order.
+    // The parent's contiguous KV bank always owns [0,cut). While a child is
+    // active, private tails trade places and it borrows that bank.
+    // A suspended child also owns tentative rows in each finished layer.
+    // The inverse exchange restores both bank bindings before another slot
+    // runs. Scratch is the already charged prefill rollback allocation.
+    uint64_t exchange_live_tail(uint32_t owner, uint32_t cut, uint32_t child_end, bool discard = false) {
+        auto& live = *chunked->live;
+        auto& parent = live.slots[owner];
+        const auto& q = shape.attention;
+        require(owner != live.active && cut && (parent.point.position == cut || parent.latest.cut == cut) &&
+                parent.prefix >= cut && child_end >= cut && parent.state.layers.size() == states.size(),
+                "invalid live prompt geometry");
+        const auto committed = QsaBranches::tail(cut, child_end, q.compression);
+        const auto staged = QsaBranches::tail(cut, child_end + (live.staging() && !discard ? live.suffix.steps : 0), q.compression);
+        const auto b = QsaBranches::tail(cut, parent.prefix, q.compression);
+        uint64_t bytes = 0;
+        const auto exchange = [&](GpuView x, GpuView y, GpuView scratch, uint64_t offset,
+                                  uint64_t left, uint64_t right) {
+            const auto common = std::min(left, right);
+            for (uint64_t at = 0; at < common;) {
+                const auto n = std::min(scratch.bytes, common - at);
+                require(n != 0, "missing live KV exchange scratch");
+                const auto one = g.slice(x, offset + at, n);
+                const auto two = g.slice(y, offset + at, n);
+                const auto tmp = g.slice(scratch, 0, n);
+                g.copy_words(one, tmp);
+                g.copy_words(two, one);
+                g.copy_words(tmp, two);
+                bytes = checked_add(bytes, checked_mul(n, 3));
+                at += n;
+            }
+            if (left == right) return;
+            const auto n = std::max(left, right) - common;
+            g.copy_words(g.slice(left > right ? x : y, offset + common, n),
+                         g.slice(left > right ? y : x, offset + common, n));
+            bytes = checked_add(bytes, n);
+        };
+        // At the current decode frontier neither side need have a tail.
+        // Early suffix groups may also have finished only recurrent layers.
+        // Exchange the views below but never submit an empty copy command.
+        const bool move_rows = b.rows || committed.rows ||
+            (staged.rows && std::ranges::any_of(std::span(states).first(live.suffix.layers),
+                [](const LayerState& layer) { return std::holds_alternative<AttentionPair>(layer); }));
+        // A failed submission may have already overwritten private rows.
+        // Do not let the worker observe either lane again in that case.
+        live.poisoned = true;
+        if (move_rows) {
+            g.begin();
+            try {
+                for (size_t i = 0; i < states.size(); ++i) {
+                    auto* self = std::get_if<AttentionPair>(&states[i]);
+                    if (!self) continue;
+                    const auto x = self->cache.views();
+                    const auto y = std::get<AttentionPair>(parent.state.layers[i]).cache.views();
+                    for (size_t k = 0; k < x.size(); ++k) {
+                        const auto stride = k == 2 ? uint64_t(q.index_width) * 2 : q.kv_row_bytes();
+                        const auto& a = i < live.suffix.layers ? staged : committed;
+                        auto scratch = chunked->cache_backup[i][k];
+                        const auto reserved = live.reserved(k, stride, q.compression);
+                        require(reserved < scratch.bytes, "live exchange backup exhausted");
+                        if (reserved) scratch = g.slice(scratch, 0, scratch.bytes - reserved);
+                        exchange(x[k], y[k], scratch,
+                                 stride * (k == 2 ? a.first_pool : a.first),
+                                 stride * (k == 2 ? a.pools : a.rows),
+                                 stride * (k == 2 ? b.pools : b.rows));
+                    }
+                }
+                static_cast<void>(g.submit());
+            } catch (...) {
+                try { g.abort(); } catch (const FormatError&) {}
+                throw;
+            }
+        }
+        for (size_t i = 0; i < states.size(); ++i)
+            if (auto* self = std::get_if<AttentionPair>(&states[i]))
+                std::swap(self->cache, std::get<AttentionPair>(parent.state.layers[i]).cache);
+        live.poisoned = false;
+        return bytes;
+    }
+
+    uint64_t bind_live_tail(bool discard = false) {
+        auto& live = *chunked->live;
+        auto& child = live.slots[live.active].state;
+        if (!child.borrowed_epoch) return 0;
+        auto& family = live.slots[child.parent].state.family;
+        require(family.owns(live.active, child.borrowed_epoch), "stale live target branch");
+        const auto cut = family.root.rows;
+        const auto bytes = exchange_live_tail(child.parent, cut, discard ? cut : prefix, discard);
+        if (discard) {
+            family.release(live.active, child.borrowed_epoch);
+            if (live.staging()) live.suffix = {};
+            child.borrowed_epoch = 0;
+            child.parent = 0;
+        }
+        return bytes;
+    }
+    struct LivePlan {
+        uint64_t point_offset, point_bytes, bank_bytes, snapshot_bytes, latest_bytes, host_bytes, total;
+    };
+    LivePlan plan_live_lanes(uint32_t count) const {
+        check_thread();
+        check_verification8_policy();
+        require(count >= 2 && count <= 4 && sampled_verification_prepared && !checkpoints &&
+                chunked && chunked->point.state.owner && chunked->agents.empty() &&
+                !shape.attention.compact_kv, "live lanes require 2-4 independent full KV slots and prepared prompt points");
+        AgentState layout;
+        layout.layers.reserve(states.size());
+        const auto offset = layout_agent(shape.attention.capacity, {}, layout);
+        const auto point_bytes = checked_add(chunked->point.state.bytes, chunked->point.hc.bytes);
+        const auto page = uint64_t(getpagesize());
+        const auto bytes = checked_mul(checked_add(checked_add(offset, point_bytes), page - 1) / page, page);
+        const auto layer_bytes = checked_mul(states.size(), sizeof(LayerState) + sizeof(std::array<GpuView, 2>));
+        const auto host = checked_add(sizeof(ChunkedPrefillStore::LiveLanes), checked_mul(count - 1, layer_bytes));
+        const auto payload = live_page_bytes(live_page_layout(shape.attention, live_page_capacity(shape.attention.capacity)));
+        const auto snapshot = checked_mul(checked_add(payload, page - 1) / page, page);
+        const auto packed = checked_mul(count, checkpoint_payload_bytes());
+        const auto latest = checked_mul(checked_add(packed, page - 1) / page, page);
+        return {offset, point_bytes, bytes, snapshot, latest, host,
+                checked_add(checked_add(host, snapshot), checked_add(latest, checked_mul(count - 1, bytes)))};
+    }
+#endif
     // One independent bank per admitted branch, reused on subsequent
     // calls. No allocation here scales with the length of the shared prefix.
     void prepare_agents(size_t count, bool speculate) {
         auto& work = *chunked;
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+        require(!work.live, "shared agent tails cannot reuse independent live lanes");
+#endif
         const uint64_t picks = speculate ? 32 : 8;
         if (work.agent_mixed.bytes < picks * shape.residual.channels * 4)
             work.agent_mixed = work.zeros(picks * shape.residual.channels * 4, "agent mixer");
         if (work.agent_logits.bytes < picks * shape.vocabulary * 4)
             work.agent_logits = work.zeros(picks * shape.vocabulary * 4, "agent logits");
-        const auto& q = shape.attention;
         constexpr uint32_t tail = 256; // 128 suffix rows + at most 128 reply rows
-        const uint64_t kv = uint64_t(tail) * q.kv_row_bytes();
-        const uint64_t idx = uint64_t((tail + q.compression - 1) / q.compression) * q.index_width * 2;
         while (work.agents.size() < count) {
-            // Compute the aligned layout before allocating a single Metal buffer.
-            const auto layout = [&](GpuView bank, AgentState& lane) {
-                uint64_t offset = 0;
-                const auto take = [&](uint64_t bytes) {
-                    const auto start = offset;
-                    offset = checked_add(start, checked_add(bytes, 255) & ~uint64_t(255));
-                    return bank.owner ? g.slice(bank, start, bytes) : GpuView{};
-                };
-                lane.layers.clear();
-                lane.memory = take(current_memory.bytes);
-                lane.next_memory = take(current_memory.bytes);
-                for (const auto& layer : states) {
-                    if (const auto* r = std::get_if<RecurrentPair>(&layer)) {
-                        const auto state = [&] {
-                            return GdnState{take(r->current.matrix.bytes), take(r->current.convolution.bytes)};
-                        };
-                        lane.layers.emplace_back(RecurrentPair{state(), state()});
-                    } else {
-                        const auto bytes = std::get<AttentionPair>(layer).current.bytes;
-                        lane.layers.emplace_back(AttentionPair{{take(kv), take(kv), take(idx)}, take(bytes), take(bytes)});
-                    }
-                }
-                return offset;
-            };
             AgentState lane;
             lane.layers.reserve(states.size());
-            const auto bytes = layout({}, lane);
-            layout(work.zeros(bytes, "agent recurrent state and private KV tail"), lane);
+            const auto bytes = layout_agent(tail, {}, lane);
+            layout_agent(tail, work.zeros(bytes, "agent recurrent state and private KV tail"), lane);
             work.agents.push_back(std::move(lane));
         }
     }
@@ -940,7 +1220,8 @@ struct TextStack::Impl {
                 policy.normalize_selected, std::get<AttentionPrefillLayouts>(work.layouts[i]), {}, std::span(seq).first(n));
         }
     }
-    size_t chunked_cache_copies(uint32_t steps, std::span<GraphCopy, 384> save, std::span<GraphCopy, 384> restore) const {
+    size_t chunked_cache_copies(uint32_t steps, std::span<GraphCopy, 384> save, std::span<GraphCopy, 384> restore,
+                                bool suffix = false) const {
         if (!chunked) return 0;
         require(steps && steps <= known_capacity && prefix < shape.attention.capacity && steps <= shape.attention.capacity - prefix,
             "QSA prefill cache backup step bound");
@@ -957,7 +1238,16 @@ struct TextStack::Impl {
                 g.slice(state->cache.values, key_append_offset, key_append_bytes),
                 pool_count ? g.slice(state->cache.index_keys, index_append_offset, index_append_bytes) : GpuView{}};
             for (size_t k = 0; k < sources.size(); ++k) if (sources[k].owner) {
-                const auto saved = g.slice(backup[k], 0, sources[k].bytes);
+                const auto bytes = sources[k].bytes;
+                require(bytes <= backup[k].bytes, "insufficient prefill backup");
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+                if (!suffix && chunked->live && chunked->live->suffix.steps) {
+                    const auto stride = k == 2 ? uint64_t(shape.attention.index_width) * 2 : kv_stride;
+                    require(bytes <= backup[k].bytes - chunked->live->reserved(k, stride, shape.attention.compression),
+                            "verification would overwrite paused prefill");
+                }
+#endif
+                const auto saved = g.slice(backup[k], suffix ? backup[k].bytes - bytes : 0, bytes);
                 save[count] = {sources[k], saved}; restore[count++] = {saved, sources[k]};
             }
         }
@@ -980,12 +1270,36 @@ struct TextStack::Impl {
             chunked->prefill_core_arena.bytes >= checked_mul(checked_mul(uint64_t(std::min(steps, ple_cap)), 3 * width + shape.memory.channels), 4);
     }
 #endif
+    bool live_pinned() const {
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (chunked && chunked->live) {
+            const auto& live = *chunked->live;
+            const auto& state = live.slots[live.active].state;
+            return state.family.borrowers || state.borrowed_epoch;
+        }
+#endif
+        return false;
+    }
+    void invalidate_prefill_point() noexcept {
+#ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+        if (chunked) chunked->point.position = chunked->point.repeat_position = 0;
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+        if (chunked && chunked->live) chunked->live->slots[chunked->live->active].latest.cut = 0;
+#endif
+#endif
+    }
     void publish_pairs() noexcept {
         for (auto& state : states) {
             if (auto* pair = std::get_if<RecurrentPair>(&state)) std::swap(pair->current, pair->next);
             else { auto& attention = std::get<AttentionPair>(state); std::swap(attention.current, attention.next); }
         }
         std::swap(current_memory, next_memory);
+    }
+    void invalidate_output_taps() noexcept {
+        if (final_hc_tap) final_hc_tap->count = 0;
+        final_hc_current_gpu = {}; final_hc_candidate_gpu = {};
+        final_hc_gpu_valid = false; final_hc_host_valid = false; final_hc_candidate_host_valid = false;
+        publish_dflash_tap({}, 0);
     }
     void capture_final_hc(GpuView rows, uint32_t count) {
         if (!final_hc_tap) return;
@@ -1218,17 +1532,23 @@ struct TextStack::Impl {
                 ? uint64_t((steps + ple_cap - 1) / ple_cap) * (g.dense_mm_q8_dispatches(shape.memory.embedding) + 6ull)
                 : uint64_t(steps) * ple_dispatches();
             uint64_t count = ple_total + final_dispatches();
+            const auto cut = chunked->point.capturing;
+            if (cut) {
+                const uint32_t depth = (shape.memory.kernel - 1) * shape.memory.dilation;
+                count += 1 + uint64_t(chunked_batched_ple(steps) && (cut - 1) % ple_cap + 1 < depth);
+                if (chunked->point.hc.owner) ++count;
+            }
             for (size_t i = 0; i < weights.layers.size(); ++i) {
                 const auto& layer = weights.layers[i];
                 if (const auto* w = std::get_if<RecurrentWeights>(&layer)) {
-                    const auto layer_count = gdn_prefill_layer_dispatches(g, *w, {shape.residual, shape.recurrent, shape.experts}, steps, chunked->mode);
+                    const auto layer_count = gdn_prefill_layer_dispatches(g, *w, {shape.residual, shape.recurrent, shape.experts}, steps, chunked->mode, cut);
                     count += layer_count;
 #if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_GDN_PORTED)
                     if (chunked->mode == GdnChunkMode::fused && g.gdn_route_attribution_prefill(prefix, steps))
                         count += layer_count;
 #endif
                 } else count += attention_prefill_dispatches(g, std::get<AttentionLayerWeights>(layer),
-                    {shape.residual, shape.attention, shape.experts}, prefix, steps);
+                    {shape.residual, shape.attention, shape.experts}, prefix, steps, cut);
                 if (chunked_interlayer_prenorm_fused(i, steps)) --count;
             }
 #ifdef TOKSPUR_PRIVATE_ROUTE_ATTRIBUTION
@@ -1523,6 +1843,20 @@ struct TextStack::Impl {
                     const auto next = known_destination(next_memory, known_memory_work, s_idx, num_slices);
                     g.ple_conv_write_rows(history, buf0, w.convolution, in_slice, buf2, next, out_slice,
                         uint32_t(width), shape.memory.kernel, shape.memory.dilation, chunk, width * 4, width * 4);
+                    // The batched PLE appends normalized, gated rows to history.
+                    // Capture the same trailing window before buf0 is reused.
+                    if (const auto at = chunked->point.capturing; at > offset && at <= offset + chunk) {
+                        const auto cut = at - offset;
+                        const uint32_t depth = (shape.memory.kernel - 1) * shape.memory.dilation;
+                        const auto keep = std::min(cut, depth);
+                        const uint64_t stride = width * 4;
+                        const auto dst = chunked->point.memory;
+                        if (keep < depth)
+                            g.copy_words(g.slice(history, keep * stride, (depth - keep) * stride),
+                                         g.slice(dst, 0, (depth - keep) * stride));
+                        g.copy_words(g.slice(buf0, (cut - keep) * stride, keep * stride),
+                                     g.slice(dst, (depth - keep) * stride, keep * stride));
+                    }
                     history = next;
                 }
             } else
@@ -1532,6 +1866,10 @@ struct TextStack::Impl {
                 encode_ple(g, weights.memory, p, known_row(known_embeddings, shape.memory.embedding, t),
                     known_row(input, width, t), history, next, known_row(known_memory_streams, width, t),
                     shape.memory, policy.attention.rms_epsilon);
+#ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+                if (chunked && chunked->point.capturing == t + 1)
+                    g.copy_words(next, chunked->point.memory);
+#endif
                 history = next;
             }
             input = known_memory_streams;
@@ -1558,20 +1896,23 @@ struct TextStack::Impl {
             }
             const NextLayerHcPrenorm* next_ptr = fuse_next_out ? &next_hc : nullptr;
             const auto encode_layer = [&] {
+            const auto cut = chunked->point.capturing;
+            const auto dst = cut ? chunked->point.layers[i] : std::array<GpuView, 2>{};
             if (const auto* w = std::get_if<RecurrentWeights>(&weights.layers[i])) {
+                const GdnSequence point{cut, {}, {dst[0], dst[1]}};
                 const auto& state = std::get<RecurrentPair>(states[i]);
                 encode_gdn_prefill_layer(g, *w, chunked->layer, chunked->gdn, chunked->moe, state.current, state.next, in, out,
                     {shape.residual, shape.recurrent, shape.experts}, policy.recurrent, policy.router, policy.normalize_selected,
                     chunked->mode, std::get<GdnPrefillLayouts>(chunked->layouts[i]), chunked->legacy_order,
                     chunked->gdn_work.matrix.owner ? &chunked->gdn_work : nullptr, mixed_attention_tap(i, steps, true),
-                    {}, prenormed_in, next_ptr);
+                    {}, prenormed_in, next_ptr, cut ? &point : nullptr);
             } else {
                 const auto& state = std::get<AttentionPair>(states[i]);
                 encode_attention_prefill(g, std::get<AttentionLayerWeights>(weights.layers[i]), chunked->layer, chunked->qsa,
                     chunked->moe, state.cache, state.current, state.next, in, out, prefix,
                     {shape.residual, shape.attention, shape.experts}, policy.attention, policy.router, policy.normalize_selected,
                     std::get<AttentionPrefillLayouts>(chunked->layouts[i]), known_index_work,
-                    {}, prenormed_in, next_ptr);
+                    {}, prenormed_in, next_ptr, cut, dst[0]);
             }
             };
 #ifdef TOKSPUR_PRIVATE_ROUTE_ATTRIBUTION
@@ -1889,7 +2230,7 @@ struct TextStack::Impl {
 #endif
     GpuView layer_input(size_t i) const { return i % 2 ? second_streams : token_streams; }
     GpuView layer_output(size_t i) const { return i % 2 ? token_streams : second_streams; }
-    void encode_layer(size_t i, bool reverse = false) {
+    void encode_layer(size_t i, bool reverse = false, const MaskedLane* pad = nullptr) {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         g.set_carrier_diagnostic_layer(uint32_t(i));
 #endif
@@ -1897,16 +2238,17 @@ struct TextStack::Impl {
 #ifdef TOKSPUR_PRIVATE_TASK4_PROFILE
         g.set_task4_profile_tag({Task4ProfilePhase::decode_layer, int32_t(i), prefix, 1});
 #endif
-        auto input = layer_input(i); const auto output = layer_output(i);
+        auto input = pad ? pad->streams[i % 2] : layer_input(i);
+        const auto output = pad ? pad->streams[(i + 1) % 2] : layer_output(i);
         if (i == shape.memory_layer) {
-            encode_ple(g, weights.memory, p, embedding, input, reverse ? next_memory : current_memory,
+            encode_ple(g, weights.memory, p, pad ? pad->embedding : embedding, input, reverse ? next_memory : current_memory,
                 reverse ? current_memory : next_memory, memory_streams, shape.memory, policy.attention.rms_epsilon);
             input = memory_streams;
         }
         if (const auto* w = std::get_if<RecurrentWeights>(&weights.layers[i])) {
             const auto& state = std::get<RecurrentPair>(states[i]);
             const auto encode_single = [&] {
-                single_recurrent.mixed_tap = mixed_attention_tap(i, 1, false);
+                single_recurrent.mixed_tap = pad ? GpuRowsF32{} : mixed_attention_tap(i, 1, false);
                 encode_recurrent_layer(g, *w, single_recurrent, reverse ? state.next : state.current, reverse ? state.current : state.next,
                     input, output, {shape.residual, shape.recurrent, shape.experts}, policy.recurrent, policy.router, policy.normalize_selected);
             };
@@ -1976,6 +2318,351 @@ uint32_t TextStack::position() const { impl_->check_thread(); return impl_->pref
 StackExecution TextStack::execution() const { impl_->check_thread(); return impl_->execution; }
 bool TextStack::replay_prepared() const { impl_->check_thread(); return impl_->replay_prepared; }
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+uint64_t TextStack::prefill_point_bytes() const {
+    auto& p = *impl_; p.check_thread();
+    require(p.chunked && p.chunked->mode == GdnChunkMode::fused && !p.chunked->legacy_order &&
+            p.shape.recurrent.value_width == 128 && p.shape.memory.kernel > 1 &&
+            p.shape.memory.dilation, "prefill point requires 128-wide fused chunked input");
+    return checked_add(p.checkpoint_payload_bytes(), p.final_hc_tap ? uint64_t(p.final_hc_tap->width) * 4 : 0);
+}
+
+void TextStack::prepare_prefill_point(uint64_t budget) {
+    auto& p = *impl_;
+    const auto bytes = prefill_point_bytes();
+    ChunkedPrefillStore::PrefillPoint point;
+    require(!p.chunked->point.state.owner && !p.prefix && !p.pending_verification && bytes <= budget &&
+            p.states.size() <= 128, "prefill point requires an empty stack and a sufficient budget");
+    // Pack the same recurrence and unfinished index pools as ordinary P2
+    // recovery. Only the optional final HC row follows that packed payload.
+    const auto before = p.g.memory().live_bytes;
+    const auto block = p.g.zeros(bytes, "interior prefill checkpoint");
+    struct Release {
+        MetalGraph& graph;
+        GpuView view;
+        ~Release() { if (view.owner) graph.release(view); }
+    } rollback{p.g, block};
+    const auto charged = p.g.memory().live_bytes - before;
+    require(charged <= budget, "actual prefill checkpoint allocation exceeds budget");
+    p.bind_prefill_point(point, block);
+    const auto total = checked_add(p.chunked->charged, charged);
+    p.chunked->owned.push_back(block);
+    rollback.view = {};
+    p.chunked->charged = total;
+    p.chunked->point = std::move(point);
+}
+
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+TextStack::LivePageLayout TextStack::live_page_layout(QsaShape shape, uint32_t rows) {
+    require(rows && rows <= live_page_capacity(shape.capacity) && shape.compression && !shape.compact_kv,
+            "invalid live document page geometry");
+    const auto kv = checked_mul(checked_mul(rows, shape.kv_heads), uint64_t(shape.head_width) * 2);
+    const auto index = checked_mul(rows / shape.compression, uint64_t(shape.index_width) * 2);
+    return {kv, index, checked_add(checked_mul(kv, 2), index)};
+}
+
+uint64_t TextStack::live_lane_bytes(uint32_t count) const {
+    return impl_->plan_live_lanes(count).total;
+}
+
+uint64_t TextStack::prepare_live_lanes(uint32_t count, uint64_t budget) {
+    auto& p = *impl_;
+    const auto plan = p.plan_live_lanes(count);
+    require(!p.chunked->live && !p.prefix && p.chunked->point.empty(),
+            "live lane preparation requires an empty stack");
+    const auto before = p.g.memory();
+    require(plan.total <= budget && std::max({plan.bank_bytes, plan.snapshot_bytes, plan.latest_bytes}) <= before.max_buffer_bytes &&
+            plan.total - plan.host_bytes <= before.budget - before.live_bytes, "live target lanes exceed budget");
+    // Keep all allocations private until even the last slot has passed the
+    // actual Metal charge check. A refusal leaves lane zero untouched.
+    using Lanes = ChunkedPrefillStore::LiveLanes;
+    auto live = std::make_unique<Lanes>(p.g, count);
+    live->page.state = p.g.zeros(plan.snapshot_bytes, "live document checkpoint and KV");
+    live->latest_bank = p.g.zeros(plan.latest_bytes, "live decode checkpoints");
+    const auto payload = p.checkpoint_payload_bytes();
+    for (uint32_t i = 0; i < count; ++i)
+        live->slots[i].latest.state = p.g.slice(live->latest_bank, checked_mul(i, payload), payload);
+    uint64_t host = sizeof(Lanes);
+    for (uint32_t i = 1; i < count; ++i) {
+        auto& slot = live->slots[i];
+        auto& bank = live->banks[i - 1];
+        slot.history = empty_ngram_history(p.spec);
+        slot.state.layers.reserve(p.states.size());
+        bank = p.g.zeros(plan.bank_bytes, "live target state, KV and prompt point");
+        require(p.layout_agent(p.shape.attention.capacity, bank, slot.state) == plan.point_offset,
+                "live lane layout changed during preparation");
+        p.bind_prefill_point(slot.point, p.g.slice(bank, plan.point_offset, plan.point_bytes));
+        host = checked_add(host, checked_mul(slot.state.layers.capacity(), sizeof(LayerState)));
+        host = checked_add(host, checked_mul(slot.point.layers.capacity(), sizeof(std::array<GpuView, 2>)));
+        require(checked_add(host, p.g.memory().live_bytes - before.live_bytes) <= budget,
+                "actual live target lane charge exceeds budget");
+    }
+    const auto charged = checked_add(host, p.g.memory().live_bytes - before.live_bytes);
+    p.g.prepare_live_write_spans();
+    p.chunked->live = std::move(live);
+    return charged;
+}
+
+uint64_t TextStack::select_live_lane(uint32_t slot, bool suspend_generation) {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.chunked && p.chunked->live && slot < p.chunked->live->count && !p.chunked->point.capturing,
+            "invalid or busy live target lane");
+    auto& live = *p.chunked->live;
+    if (live.active == slot) return 0;
+    const auto copied = p.bind_live_tail();
+    // Direct execution binds views afresh. No captured command references
+    // these buffers, and the accepted and candidate orientations move together.
+    const auto exchange = [&](ChunkedPrefillStore::LiveLanes::Slot& lane) noexcept {
+        using std::swap;
+        swap(p.states, lane.state.layers);
+        swap(p.current_memory, lane.state.memory);
+        swap(p.next_memory, lane.state.next_memory);
+        swap(p.history, lane.history);
+        swap(p.prefix, lane.prefix);
+        swap(p.chunked->point, lane.point);
+    };
+    exchange(live.slots[live.active]);
+    exchange(live.slots[slot]);
+    live.slots[live.active].suspended = suspend_generation || live.staging();
+    live.slots[slot].suspended = false;
+    live.active = slot;
+    p.invalidate_output_taps();
+    return checked_add(copied, p.bind_live_tail());
+}
+
+std::optional<StackResult> TextStack::step_live_suffix(std::span<const uint32_t> tokens,
+        std::span<const float> rows, std::span<const float> memory, uint32_t groups, uint32_t marker) {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.chunked && p.chunked->live && groups >= 2 && groups <= 6 && groups <= p.weights.layers.size() &&
+            marker && marker < tokens.size() && tokens.size() <= p.chunked->gdn.capacity,
+            "invalid live suffix geometry");
+    auto& live = *p.chunked->live;
+    auto& point = p.chunked->point;
+    const auto& work = live.suffix;
+    const auto& child = live.slots[live.active].state;
+    require(tokens.size() <= work.tokens.size() && point.state.owner && point.empty() &&
+            bool(point.hc.owner) == bool(p.final_hc_tap) && child.borrowed_epoch &&
+            live.slots[child.parent].state.family.root.rows == p.prefix,
+            "live suffix requires a fresh inherited prompt");
+    if (work.steps) {
+        require(live.staging() && work.epoch == child.borrowed_epoch && work.base == p.prefix &&
+                work.groups == groups && marker == work.marker && work.steps == tokens.size() &&
+                std::equal(tokens.begin(), tokens.end(), work.tokens.begin()) && rows.empty() && memory.empty(),
+                "live suffix resume does not match the paused packet");
+    }
+    struct Disarm {
+        uint32_t& rows;
+        ~Disarm() { rows = 0; }
+    } guard{point.capturing};
+    point.capturing = marker;
+    return step_known_range(tokens, rows, memory, true, nullptr, groups);
+}
+
+uint64_t TextStack::release_live_lane() {
+    auto& p = *impl_; p.check_thread();
+    require(p.chunked && p.chunked->live, "release requires a live lane");
+    return reset_state();
+}
+
+uint32_t TextStack::live_prompt_children(uint32_t slot) const {
+    auto& p = *impl_; p.check_thread();
+    require(p.chunked && p.chunked->live && slot < p.chunked->live->count, "invalid live root slot");
+    return std::popcount(p.chunked->live->slots[slot].state.family.borrowers);
+}
+
+void TextStack::capture_live_latest_point() {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.chunked && p.chunked->live && !p.live_pinned() && !p.chunked->live->suffix.steps &&
+            !p.chunked->point.capturing && p.chunked->point.position && p.chunked->point.position < p.prefix,
+            "live decode capture requires an idle parent past its retained prompt");
+    auto& live = *p.chunked->live;
+    auto& latest = live.slots[live.active].latest;
+    // A failed replacement must not expose a partially overwritten image.
+    latest.cut = 0;
+    p.copy_live_state(latest.state, false);
+    latest.history = p.history;
+    latest.cut = p.prefix;
+}
+
+uint32_t TextStack::live_latest_point_position() const {
+    auto& p = *impl_; p.check_thread();
+    if (!p.chunked || !p.chunked->live) return 0;
+    const auto& live = *p.chunked->live;
+    return live.slots[live.active].latest.cut;
+}
+
+uint64_t TextStack::inherit_live_prompt(uint32_t parent_slot, uint32_t cut, bool latest) {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.chunked && p.chunked->live && !p.prefix && p.chunked->point.empty() &&
+            !p.live_pinned(), "live inheritance requires a reset target lane");
+    auto& live = *p.chunked->live;
+    require(parent_slot < live.count && parent_slot != live.active && cut, "invalid live target parent");
+    auto& parent = live.slots[parent_slot];
+    const auto& point = parent.point;
+    const auto state = latest ? parent.latest.state : point.state;
+    require(!parent.state.borrowed_epoch && point.position && !point.capturing && !point.repeat_position &&
+            cut == (latest ? parent.latest.cut : point.position) && cut <= parent.prefix &&
+            state.bytes == p.checkpoint_payload_bytes(),
+            "missing or mismatched live target point");
+    auto family = parent.state.family;
+    require(!family.borrowers || family.root.rows == cut, "live siblings must share one cut");
+    const auto epoch = family.acquire(live.active, cut);
+    p.copy_live_state(state, true);
+    const auto transferred = p.exchange_live_tail(parent_slot, cut, cut);
+    parent.state.family = family;
+    auto& child = live.slots[live.active].state;
+    child.parent = parent_slot;
+    child.borrowed_epoch = epoch;
+    p.publish_pairs();
+    p.history = latest ? parent.latest.history : point.history;
+    p.prefix = cut;
+    // Only suffix outputs are visible to the child. Its matching draft
+    // point already contains every inherited tap, including the last row.
+    p.invalidate_output_taps();
+    return checked_add(transferred, state.bytes);
+}
+
+void TextStack::capture_live_page() {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.chunked && p.chunked->live && p.prefix && p.chunked->point.empty() &&
+            !p.live_pinned() && !p.chunked->live->staging(), "invalid live page capture");
+    auto& live = *p.chunked->live;
+    auto& page = live.page;
+    require(!page.cut, "live page still occupied");
+    p.copy_live_state(page.state, false, p.prefix);
+    page.history = p.history;
+    page.cut = p.prefix;
+}
+
+uint32_t TextStack::live_page_position() const {
+    auto& p = *impl_; p.check_thread();
+    if (!p.chunked || !p.chunked->live) return 0;
+    return p.chunked->live->page.cut;
+}
+
+void TextStack::discard_live_page() {
+    impl_->check_thread();
+    if (impl_->chunked && impl_->chunked->live) impl_->chunked->live->page.cut = 0;
+}
+
+uint32_t TextStack::restore_live_page() {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    const auto cut = live_page_position();
+    require(cut && !p.live_pinned() && !p.chunked->point.capturing && !p.chunked->live->staging(),
+            "missing or pinned live page");
+    const auto& page = p.chunked->live->page;
+    p.copy_live_state(page.state, true, cut);
+    p.publish_pairs();
+    p.prefix = cut;
+    p.history = page.history;
+    p.invalidate_prefill_point();
+    p.invalidate_output_taps();
+    return cut;
+}
+
+void TextStack::capture_live_repeat_point() {
+    auto& p = *impl_;
+    auto& point = p.point_for_capture();
+    require(p.chunked->live != nullptr, "repeat capture requires a live target lane");
+    p.copy_live_state(point.state, false);
+    point.history = p.history;
+    point.repeat_position = p.prefix;
+}
+
+uint32_t TextStack::live_repeat_point_position() const {
+    auto& p = *impl_; p.check_thread();
+    return p.chunked && p.chunked->live ? p.chunked->point.repeat_position : 0;
+}
+
+uint32_t TextStack::restore_live_repeat_point() {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.chunked && p.chunked->live, "repeat restore requires a live target lane");
+    const auto& point = p.chunked->point;
+    const auto cut = point.repeat_position;
+    require(!point.capturing && !point.position && cut && cut <= p.prefix, "missing or stale live repeat point");
+    // Commit only after the entire packed point reached the candidate buffers.
+    // No KV rows move. The previous reply's suffix becomes invisible at cut.
+    p.copy_live_state(point.state, true);
+    p.publish_pairs();
+    p.history = point.history;
+    p.prefix = cut;
+    p.invalidate_output_taps();
+    return cut;
+}
+#endif
+
+StackResult TextStack::step_known_capture(std::span<const uint32_t> tokens, std::span<const float> rows,
+        std::span<const float> memory, bool emit_logits, std::optional<CommandTiming>* timing, uint32_t cut) {
+    auto& p = *impl_; p.check_thread();
+    require(p.chunked && !p.pending_verification && cut && cut < tokens.size() && tokens.size() <=
+                p.chunked->gdn.capacity,
+            "prefill point requires an interior cut in a single fused packet");
+    auto& point = p.chunked->point;
+    require(point.state.owner && point.empty() &&
+            bool(point.hc.owner) == bool(p.final_hc_tap), "missing, occupied or incompatible prefill point");
+    struct Disarm {
+        uint32_t& rows;
+        ~Disarm() { rows = 0; }
+    } guard{point.capturing};
+    point.capturing = cut;
+    return step_known(tokens, rows, memory, emit_logits, timing);
+}
+
+uint32_t TextStack::prefill_point_position() const {
+    auto& p = *impl_; p.check_thread();
+    return p.chunked ? p.chunked->point.position : 0;
+}
+
+void TextStack::discard_prefill_point() {
+    auto& p = *impl_; p.check_thread();
+#ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
+    // Children may discard their own temporary marker. They never own the
+    // parent checkpoint or the immutable prefix that it protects.
+    if (p.chunked && p.chunked->live) {
+        auto& live = *p.chunked->live;
+        require(!live.slots[live.active].state.family.borrowers, "cannot discard a shared live point");
+    }
+#endif
+    p.invalidate_prefill_point();
+}
+
+void TextStack::capture_current_prefill_point() {
+    auto& p = *impl_;
+    auto& point = p.point_for_capture();
+    std::array<GraphCopy, 257> copies{};
+    const auto count = p.checkpoint_copies(point.state, false, copies);
+    p.g.copy(std::span(copies).first(count));
+    if (point.hc.owner)
+        p.g.write(point.hc, std::as_bytes(last_final_hc_residual()));
+    point.history = p.history;
+    point.position = p.prefix;
+}
+
+uint32_t TextStack::restore_prefill_point() {
+    auto& p = *impl_; p.check_thread(); p.check_known_policy();
+    require(p.chunked && !p.pending_verification && !p.live_pinned(), "prefill point requires an idle unshared stack");
+    auto& point = p.chunked->point;
+    const auto cut = point.position;
+    require(!point.capturing && cut && cut < p.prefix, "missing or stale prefill point");
+    std::array<GraphCopy, 257> copies{};
+    const auto count = p.checkpoint_copies(point.state, true, copies);
+    // These KV rows are still on the same lineage. Replace only the
+    // non-append-only state and hide the parent's later KV and draft taps.
+    p.g.copy(std::span(copies).first(count));
+    if (point.hc.owner) p.capture_final_hc(point.hc, 1);
+    p.publish_pairs();
+    p.history = point.history;
+    p.prefix = cut;
+    p.invalidate_prefill_point();
+    if (point.hc.owner) {
+        p.publish_final_hc(1);
+        // The packed slot may now be reused. Keep its host copy independent.
+        p.final_hc_current_gpu = {};
+        p.final_hc_gpu_valid = false;
+    }
+    p.publish_dflash_tap({}, 0);
+    return cut;
+}
+
 bool TextStack::chunked_prefill_enabled() const { impl_->check_thread(); return bool(impl_->chunked); }
 TextStack::AgentResult TextStack::greedy_agents(std::span<const std::vector<uint32_t>> suffixes,
         std::span<const uint32_t> stops, std::span<const uint32_t> frames, uint32_t limit, const AgentLookup& lookup,
@@ -2318,17 +3005,29 @@ void TextStack::read_verified_committed_logits(uint32_t committed_1based, std::s
     const uint32_t vocabulary = p.shape.vocabulary;
     require(p.sampled_verification_prepared && committed_1based >= 1 && committed_1based <= p.verification8->capacity &&
         destination.size() == vocabulary, "invalid committed verification logit row readback");
+    // A preemptible generation retains a row on every packet so another
+    // slot may immediately reuse verification scratch. Use the same full
+    // vector finite check as the verifier, including its scalar remainder.
+    const auto validate = [&](std::span<const float> row) {
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (p.chunked && p.chunked->live) {
+            require_all_finite(row, "nonfinite sampled target logits");
+            return;
+        }
+#endif
+        for (float val : row) require(std::isfinite(val), "nonfinite sampled target logits");
+    };
     auto& v = *p.verification8;
     if (p.sampled_logit_views) {
         const float* shared = p.g.host_floats(v.logits);
         const auto src = std::span<const float>(shared + uint64_t(committed_1based - 1u) * vocabulary, vocabulary);
-        for (float val : src) require(std::isfinite(val), "nonfinite sampled target logits");
+        validate(src);
         std::copy(src.begin(), src.end(), destination.begin());
     } else {
         p.g.read(p.g.slice(v.logits, uint64_t(committed_1based - 1u) * vocabulary * sizeof(float),
                            uint64_t(vocabulary) * sizeof(float)),
                  std::as_writable_bytes(destination));
-        for (float val : destination) require(std::isfinite(val), "nonfinite sampled target logits");
+        validate(destination);
     }
 }
 #endif
@@ -2611,8 +3310,44 @@ std::vector<NgramStep> TextStack::lookups(std::span<const uint32_t> tokens) cons
 StackResult TextStack::step(uint32_t token, std::span<const float> row, std::span<const float> memory) {
     return step_with_logits(token, row, memory, true);
 }
-StackResult TextStack::step_with_logits(uint32_t token, std::span<const float> row, std::span<const float> memory, bool emit_logits) {
+#ifdef TOKSPUR_PRIVATE_VERIFY_EIGHT
+StackResult TextStack::step_masked_pair(uint32_t token, std::span<const float> row, std::span<const float> memory,
+                                        std::span<const float> pad_row, std::span<const float> pad_memory) {
+    auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+    require(p.sampled_verification_prepared && !p.checkpoints && p.prefix < p.shape.attention.capacity &&
+            p.shape.attention.capacity - p.prefix >= 2, "masked verification requires a spare context row");
+#if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_QSA_SPARSE)
+    require(!p.g.qsa_route_attribution_enabled(), "masked verification refuses QSA route attribution");
+#endif
+#if defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && defined(TOKSPUR_PRIVATE_GDN_PORTED)
+    require(!p.g.gdn_route_attribution_enabled(), "masked verification refuses GDN route attribution");
+#endif
+    const auto channels = p.shape.residual.channels;
+    require(pad_row.size() == channels && pad_memory.size() == p.shape.memory.embedding,
+            "masked verification padding shape mismatch");
+    require_all_finite(pad_row, "nonfinite padding token embedding");
+    require_all_finite(pad_memory, "nonfinite padding lookup embedding");
+    // Borrow the second row of the already charged verifier. The active lane
+    // retains the ordinary step bindings, including the output and tap buffers.
+    auto& v = *p.verification8;
+    const auto width = uint64_t(p.shape.residual.branches) * channels;
+    const MaskedLane pad{{p.known_row(v.streams, width, 1), p.known_row(v.second, width, 1)},
+                         p.known_row(v.embeddings, pad_memory.size(), 1), p.known_row(v.logits, p.shape.vocabulary, 1)};
+    auto host = std::span(v.host_streams).subspan(width, width);
+    for (uint32_t b = 0; b < p.shape.residual.branches; ++b)
+        std::copy(pad_row.begin(), pad_row.end(), host.begin() + uint64_t(b) * channels);
+    p.invalidate_aliased_final_hc(v.streams, v.second);
+    p.g.write(pad.streams[0], std::as_bytes(host));
+    p.g.write(pad.embedding, std::as_bytes(pad_memory));
+    return step_with_logits(token, row, memory, true, &pad);
+}
+#endif
+StackResult TextStack::step_with_logits(uint32_t token, std::span<const float> row, std::span<const float> memory,
+                                        bool emit_logits, const MaskedLane* pad) {
     auto& p = *impl_; p.check_thread(); const auto candidate = lookup(token);
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    require(!p.chunked || !p.chunked->live || !p.chunked->live->staging(), "live suffix awaiting completion");
+#endif
     const auto kernel_policy = p.g.kernel_policy();
     require(row.size() == p.shape.residual.channels && memory.size() == p.shape.memory.embedding, "stack embedding input shape mismatch");
     require_all_finite(row, "nonfinite token embedding");
@@ -2620,7 +3355,8 @@ StackResult TextStack::step_with_logits(uint32_t token, std::span<const float> r
     for (uint32_t b = 0; b < p.shape.residual.branches; ++b) std::copy(row.begin(), row.end(), p.host_streams.begin() + uint64_t(b) * row.size());
     p.invalidate_aliased_final_hc(p.token_streams, p.second_streams);
     p.g.write(p.token_streams, std::as_bytes(std::span(p.host_streams))); p.g.write(p.embedding, std::as_bytes(memory));
-    const auto allocations = p.g.memory().allocations; const auto expected = p.expected_dispatches() - (emit_logits ? 0 : p.final_dispatches()) + p.dflash_tap_dispatches();
+    const auto allocations = p.g.memory().allocations;
+    const auto expected = (pad ? 2 : 1) * p.expected_dispatches() - (emit_logits ? 0 : p.final_dispatches()) + p.dflash_tap_dispatches();
 #if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_OPERATOR_CHECKPOINTS) && (defined(TOKSPUR_PRIVATE_QSA_SPARSE) || defined(TOKSPUR_PRIVATE_GDN_PORTED))
     const bool route_step_rollback = p.chunked && (
 #ifdef TOKSPUR_PRIVATE_QSA_SPARSE
@@ -2644,6 +3380,10 @@ StackResult TextStack::step_with_logits(uint32_t token, std::span<const float> r
             } else {
                 // Position-dependent QSA projections/cache work remains dynamic
                 // between captured runs, in this same begin/submit transaction.
+                // Neither lane reads candidate state. At this same prefix the
+                // active lane overwrites next-state scratch and the uncommitted
+                // QSA row (and any completed index block) before consuming it.
+                if (pad) p.encode_layer(i, false, pad);
                 p.encode_layer(i);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                 if (p.dflash_tap) p.encode_dflash_tap_layer(i, p.layer_output(i), p.dflash_tap->verify_gpu, 1);
@@ -2652,6 +3392,11 @@ StackResult TextStack::step_with_logits(uint32_t token, std::span<const float> r
             }
         }
         const auto streams = p.layer_output(p.weights.layers.size() - 1);
+        if (pad) {
+            encode_mixer(p.g, p.weights.mixer, p.m, pad->streams[p.weights.layers.size() % 2],
+                         p.shape.residual, p.policy.attention.rms_epsilon);
+            p.g.gemv(p.weights.output.encoding, p.weights.output.view, p.m.mixed, pad->logits, p.shape.residual.channels, p.shape.vocabulary);
+        }
         if (emit_logits) {
 #ifdef TOKSPUR_PRIVATE_TASK4_PROFILE
             p.g.set_task4_profile_tag({Task4ProfilePhase::decode_mixer, -1, p.prefix, 1});
@@ -2697,8 +3442,29 @@ StackResult TextStack::step_known(std::span<const uint32_t> tokens, std::span<co
     return step_known(tokens, rows, memory, emit_logits, nullptr);
 }
 StackResult TextStack::step_known(std::span<const uint32_t> tokens, std::span<const float> rows, std::span<const float> memory, bool emit_logits, std::optional<CommandTiming>* timing) {
+    auto result = step_known_range(tokens, rows, memory, emit_logits, timing, 0);
+    require(result.has_value(), "ordinary prefill paused");
+    return std::move(*result);
+}
+
+std::optional<StackResult> TextStack::step_known_range(std::span<const uint32_t> tokens, std::span<const float> rows,
+        std::span<const float> memory, bool emit_logits, std::optional<CommandTiming>* timing, [[maybe_unused]] uint32_t groups) {
     if (timing) timing->reset();
     auto& p = *impl_; p.check_thread();
+    bool resume = false;
+    size_t first_layer = 0, end_layer = p.weights.layers.size();
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    auto* packet = p.chunked && p.chunked->live ? &p.chunked->live->suffix : nullptr;
+    require(groups || !packet || !packet->steps, "paused live suffix owns prefill scratch");
+    if (groups) {
+        require(packet && !p.known_layer_submit, "invalid split prefill policy");
+        resume = packet->steps != 0;
+        first_layer = packet->layers;
+        // The first turn also restores both checkpoints and gathers the
+        // short suffix. Give it one layer, then spread the rest evenly.
+        end_layer = 1 + (p.weights.layers.size() - 1) * packet->completed / (groups - 1);
+    }
+#endif
 #ifdef TOKSPUR_PRIVATE_HTTP_PREFILL512
     const bool has_prefill_tap = bool(p.final_hc_tap)
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
@@ -2736,34 +3502,38 @@ StackResult TextStack::step_known(std::span<const uint32_t> tokens, std::span<co
     const auto steps = uint32_t(tokens.size());
     const auto channels = p.shape.residual.channels;
     const auto width = uint64_t(p.shape.residual.branches) * channels;
-    require(rows.size() == checked_mul(steps, channels) && memory.size() == checked_mul(steps, p.shape.memory.embedding),
-        "known-token flattened embedding input shape mismatch");
-    require_all_finite(rows, "nonfinite known-token embedding");
-    require_all_finite(memory, "nonfinite known-token lookup embedding");
+    if (!resume) {
+        require(rows.size() == checked_mul(steps, channels) && memory.size() == checked_mul(steps, p.shape.memory.embedding),
+            "known-token flattened embedding input shape mismatch");
+        require_all_finite(rows, "nonfinite known-token embedding");
+        require_all_finite(memory, "nonfinite known-token lookup embedding");
+    }
     const auto expected = p.known_dispatches(steps) - (emit_logits ? 0 : p.final_dispatches()) + p.dflash_tap_dispatches();
 #ifdef TOKSPUR_PRIVATE_TASK4_PROFILE
     require(!p.g.task4_profile_reserved() || expected <= 16384, "Task4 full-packet profile exceeds counter capacity; splitting refused");
 #endif
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
     std::array<GraphCopy, 384> cache_save{}, cache_restore{};
-    const auto cache_copies = p.chunked_cache_copies(steps, cache_save, cache_restore);
+    const auto cache_copies = p.chunked_cache_copies(steps, cache_save, cache_restore, groups != 0);
 #endif
-    std::vector<float> logits(emit_logits ? p.shape.vocabulary : 0);
-    for (uint32_t t = 0; t < steps; ++t) for (uint32_t b = 0; b < p.shape.residual.branches; ++b) {
-        const auto row = rows.subspan(uint64_t(t) * channels, channels);
-        std::copy(row.begin(), row.end(), p.known_host_streams.begin() + uint64_t(t) * width + uint64_t(b) * channels);
-    }
-    p.invalidate_aliased_final_hc(p.known_streams, p.known_second);
+    std::vector<float> logits(emit_logits && end_layer == p.weights.layers.size() ? p.shape.vocabulary : 0);
+    if (!resume) {
+        for (uint32_t t = 0; t < steps; ++t) for (uint32_t b = 0; b < p.shape.residual.branches; ++b) {
+            const auto row = rows.subspan(uint64_t(t) * channels, channels);
+            std::copy(row.begin(), row.end(), p.known_host_streams.begin() + uint64_t(t) * width + uint64_t(b) * channels);
+        }
+        p.invalidate_aliased_final_hc(p.known_streams, p.known_second);
 #ifdef TOKSPUR_PRIVATE_GROUPED_MM_F32
-    if (p.g.prefill_dense_nax() || p.g.prefill_grouped_nax()) {
-        const uint64_t stream_floats = checked_mul(uint64_t(steps), width);
-        p.g.write(p.g.slice(p.known_streams, 0, checked_mul(stream_floats, 4)), std::as_bytes(std::span(p.known_host_streams).first(stream_floats)));
-    } else
+        if (p.g.prefill_dense_nax() || p.g.prefill_grouped_nax()) {
+            const uint64_t stream_floats = checked_mul(uint64_t(steps), width);
+            p.g.write(p.g.slice(p.known_streams, 0, checked_mul(stream_floats, 4)), std::as_bytes(std::span(p.known_host_streams).first(stream_floats)));
+        } else
 #endif
-    {
-        p.g.write(p.known_streams, std::as_bytes(std::span(p.known_host_streams)));
+        {
+            p.g.write(p.known_streams, std::as_bytes(std::span(p.known_host_streams)));
+        }
+        p.g.write(p.g.slice(p.known_embeddings, 0, checked_mul(memory.size(), 4)), std::as_bytes(memory));
     }
-    p.g.write(p.g.slice(p.known_embeddings, 0, checked_mul(memory.size(), 4)), std::as_bytes(memory));
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
     if (p.known_capacity == 512
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
@@ -2773,10 +3543,13 @@ StackResult TextStack::step_known(std::span<const uint32_t> tokens, std::span<co
 #endif
     const auto allocations = p.g.memory().allocations;
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
-    if (cache_copies) p.g.copy(std::span(cache_save).first(cache_copies));
+    if (!resume && cache_copies) p.g.copy(std::span(cache_save).first(cache_copies));
 #endif
     try {
         BatchResult batch{};
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (resume) batch = packet->batch;
+#endif
 #ifdef TOKSPUR_PRIVATE_PREFILL_CHUNK
         const auto logical_started = p.known_layer_submit ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto accumulate = [&](BatchResult part) {
@@ -2786,7 +3559,10 @@ StackResult TextStack::step_known(std::span<const uint32_t> tokens, std::span<co
         };
 #endif
         p.g.begin();
-        for (size_t i = 0; i < p.weights.layers.size(); ++i) {
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (p.chunked && p.chunked->live) p.chunked->live->use_suspended_banks();
+#endif
+        for (size_t i = first_layer; i < end_layer; ++i) {
             p.encode_known_layer(i, steps);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
             if (p.dflash_tap) p.encode_dflash_tap_layer(i, i % 2 ? p.known_streams : p.known_second, p.dflash_tap->known_gpu, steps);
@@ -2798,7 +3574,32 @@ StackResult TextStack::step_known(std::span<const uint32_t> tokens, std::span<co
             }
 #endif
         }
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (end_layer != p.weights.layers.size()) {
+            accumulate(p.g.submit());
+            require(batch.dispatches < expected && !batch.capture_executes && p.g.memory().allocations == allocations,
+                    "partial live suffix invariant failed");
+            if (!resume) {
+                const auto& live = *p.chunked->live;
+                packet->slot = live.active;
+                packet->epoch = live.slots[live.active].state.borrowed_epoch;
+                packet->base = p.prefix;
+                packet->steps = steps;
+                packet->groups = groups;
+                packet->marker = p.chunked->point.capturing;
+                std::copy(tokens.begin(), tokens.end(), packet->tokens.begin());
+            }
+            packet->layers = end_layer;
+            ++packet->completed;
+            packet->batch = batch;
+            return std::nullopt;
+        }
+#endif
         const auto last_streams = p.weights.layers.size() % 2 ? p.known_second : p.known_streams;
+#ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+        if (p.chunked && p.chunked->point.capturing && p.chunked->point.hc.owner)
+            p.g.copy_words(p.known_row(last_streams, width, p.chunked->point.capturing - 1), p.chunked->point.hc);
+#endif
         if (emit_logits) {
 #ifdef TOKSPUR_PRIVATE_TASK4_PROFILE
             p.g.set_task4_profile_tag({Task4ProfilePhase::prefill_mixer, -1, p.prefix + steps - 1, 1});
@@ -2849,25 +3650,40 @@ StackResult TextStack::step_known(std::span<const uint32_t> tokens, std::span<co
             require_all_finite_dflash_tap(*p.dflash_tap, p.g.host_floats(p.dflash_tap->known_gpu), steps, "nonfinite DFlash2 tap");
         }
 #endif
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (groups) *packet = {};
+#endif
         // Every candidate is complete. No fallible operation may follow this
         // all-N publication; no partial acceptance/verification contract exists.
         const auto position = p.prefix; p.publish_pairs(); p.history = staged.back().next; p.prefix += steps;
+#ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
+        if (p.chunked && p.chunked->point.capturing) {
+            auto& point = p.chunked->point;
+            point.history = staged[point.capturing - 1].next;
+            point.position = position + point.capturing;
+        }
+#endif
         p.publish_final_hc(steps);
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
         if (p.dflash_tap) p.publish_dflash_tap(p.dflash_tap->known_gpu, steps);
 #endif
-        return {std::move(logits), batch, position, emit_logits};
+        return StackResult{std::move(logits), batch, position, emit_logits};
     } catch (...) {
         if (timing) timing->reset();
         p.clear_final_hc_candidate();
         try { p.g.abort(); } catch (const FormatError&) {}
 #ifdef TOKSPUR_PRIVATE_CHUNKED_PREFILL
         if (cache_copies) p.g.copy(std::span(cache_restore).first(cache_copies));
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (groups) *packet = {};
+#endif
 #endif
         throw;
     }
 }
-void TextStack::reset() {
+void TextStack::reset() { static_cast<void>(reset_state()); }
+uint64_t TextStack::reset_state() {
+    uint64_t transferred = 0;
     auto& p = *impl_; p.check_thread(); const auto empty = empty_ngram_history(p.spec);
     if (p.checkpoints) p.check_checkpoint_policy();
     if (p.known_capacity) p.check_known_policy();
@@ -2878,6 +3694,12 @@ void TextStack::reset() {
     const auto kernel_policy = p.g.kernel_policy();
     require(!p.replay_prepared || kernel_policy == p.kernel_policy,
         "immutable replay kernel policy changed; construct a new stack for a different policy");
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    if (p.chunked && p.chunked->live) {
+        auto& live = *p.chunked->live;
+        require(!live.slots[live.active].state.family.borrowers, "cannot replace a borrowed live root");
+    }
+#endif
     const auto clear = [&](GpuView v) { p.g.write(v, std::as_bytes(std::span(p.zero)).first(v.bytes)); };
     // Clear candidates, never accepted state. A refusal before publication
     // leaves the previous composite prefix intact. Old KV rows are ignored at 0.
@@ -2885,12 +3707,14 @@ void TextStack::reset() {
         if (const auto* r = std::get_if<RecurrentPair>(&state)) { clear(r->next.matrix); clear(r->next.convolution); }
         else clear(std::get<AttentionPair>(state).next);
     }
-    clear(p.next_memory); p.publish_pairs(); p.history = empty; p.kernel_policy = kernel_policy; p.prefix = 0;
-    if (p.final_hc_tap) p.final_hc_tap->count = 0;
-    p.final_hc_current_gpu = {}; p.final_hc_candidate_gpu = {};
-    p.final_hc_gpu_valid = false; p.final_hc_host_valid = false; p.final_hc_candidate_host_valid = false;
-    p.publish_dflash_tap({}, 0);
+    clear(p.next_memory);
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    if (p.chunked && p.chunked->live) transferred = p.bind_live_tail(true);
+#endif
+    p.invalidate_prefill_point(); p.publish_pairs(); p.history = empty; p.kernel_policy = kernel_policy; p.prefix = 0;
+    p.invalidate_output_taps();
     p.invalidate_checkpoints();
+    return transferred;
 }
 void TextStack::prepare_transient_verification(uint64_t budget) {
     auto& p = *impl_; p.check_thread();
@@ -3253,6 +4077,9 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
     StackSampledVerificationSelector selector, StackVerificationCancellation cancellation, uint32_t maximum_rows) {
     const auto started = std::chrono::steady_clock::now();
     auto& p = *impl_; p.check_thread(); p.check_verification8_policy();
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+    require(!p.chunked || !p.chunked->live || !p.chunked->live->staging(), "live suffix awaiting completion");
+#endif
     require(!tokens.empty() && tokens.size() <= maximum_rows, "sampled transaction input count exceeds its explicit entry bound");
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP_DEPTH2
     require(maximum_rows == 2 || maximum_rows == 3 || maximum_rows == 4 || maximum_rows == 8 ||
@@ -3357,6 +4184,14 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
         const auto streams = p.weights.layers.size() % 2 ? v.second : v.streams;
         BatchResult capture_parts{};
         uint64_t route_snapshot_dispatches = 0;
+        // Keep work queued while the CPU encodes the rest of a verification
+        // after a lane switch. These boundaries only submit encoded layers.
+        // They do not split verification rows or publish a partial result.
+        bool staged_verification = channels == qwen4_geometry.channels;
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        if (use_verify_nax && channels == flash_next_geometry.channels && p.chunked && p.chunked->live)
+            staged_verification = true;
+#endif
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
         uint32_t capture_first_layer = 0;
 #endif
@@ -3365,6 +4200,9 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
             VerifyNaxScopeGuard scope_guard(p.g, use_verify_nax, true);
 #endif
             p.g.begin();
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+            if (p.chunked && p.chunked->live) p.chunked->live->use_suspended_banks();
+#endif
             for (size_t i = 0; i < p.weights.layers.size(); ++i) {
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
                 p.g.set_carrier_diagnostic_layer(uint32_t(i));
@@ -3373,11 +4211,10 @@ StackSampledVerificationResult TextStack::verify_sampled_bounded(std::span<const
 #ifdef TOKSPUR_PRIVATE_NATIVE_MTP
                 if (p.dflash_tap) p.encode_dflash_tap_layer(i, i % 2 ? v.streams : v.second, p.dflash_tap->verify_gpu, steps);
 #endif
-                // The GPU starts on these layers while the host encodes the remaining ones. Same dispatches, in the same order; only the physical command boundary moves.
-                const bool qwen4_verify_splits = (channels == qwen4_geometry.channels) && (i + 1 == 8u || i + 1 == 20u);
+                const bool staged_split = staged_verification && (i + 1 == 8u || i + 1 == 20u);
                 if ((use_verify_nax || channels == qwen4_geometry.channels) &&
                     p.verify_early_commit > 0 &&
-                    (i + 1 == size_t(p.verify_early_commit) || qwen4_verify_splits) &&
+                    (i + 1 == size_t(p.verify_early_commit) || staged_split) &&
                     i + 1 < p.weights.layers.size())
                     static_cast<void>(p.g.commit_partial());
 #ifdef TOKSPUR_PRIVATE_CARRIER_DIAGNOSTIC
@@ -4081,12 +4918,13 @@ uint32_t TextStack::restore_checkpoint(StackCheckpoint checkpoint) {
 }
 void TextStack::truncate_shared_kv(uint32_t prefix) {
     auto& p = *impl_; p.check_thread();
-    require(prefix <= p.prefix, "truncate_shared_kv is ancestor-only");
+    require(prefix <= p.prefix && !p.live_pinned(), "truncate_shared_kv requires an unshared ancestor");
     if (p.checkpoints) {
         for (auto& other : p.checkpoints->slots) {
             if (other.valid && other.prefix > prefix) other.valid = false;
         }
     }
+    p.invalidate_prefill_point();
     p.prefix = prefix;
 }
 namespace {
@@ -4185,7 +5023,7 @@ bool TextStack::read_ssd_checkpoint_span(uint64_t offset, std::span<std::byte> t
             if (rows.index_bytes) copy_gpu(p.g.slice(a.cache.index_keys, rows.index_offset, rows.index_bytes));
         }
     }
-    return true;
+    return cursor == total;
 }
 bool TextStack::materialize_resident_checkpoint(uint32_t prefix, uint32_t resident,
         std::span<const std::byte> saved, std::span<std::byte> full) const {
@@ -4230,7 +5068,7 @@ bool TextStack::materialize_resident_checkpoint(uint32_t prefix, uint32_t reside
 }
 bool TextStack::write_ssd_checkpoint_span(uint32_t target_prefix, uint64_t offset, std::span<const std::byte> source, uint32_t resident) {
     auto& p = *impl_; p.check_thread();
-    if (p.pending_verification || target_prefix > p.shape.attention.capacity) return false;
+    if (p.pending_verification || p.live_pinned() || target_prefix > p.shape.attention.capacity) return false;
     if (resident > target_prefix) return false;
     const uint64_t total = ssd_checkpoint_payload_bytes(target_prefix, resident);
     if (offset > total || source.size() > total - offset) return false;
@@ -4241,6 +5079,7 @@ bool TextStack::write_ssd_checkpoint_span(uint32_t target_prefix, uint64_t offse
             std::memcpy(&check_prefix, source.data(), sizeof(uint32_t));
             if (check_prefix != target_prefix) return false;
         }
+        p.invalidate_prefill_point();
         if (p.checkpoints) {
             for (auto& other : p.checkpoints->slots) {
                 if (other.valid && other.prefix > target_prefix) other.valid = false;
@@ -4252,6 +5091,7 @@ bool TextStack::write_ssd_checkpoint_span(uint32_t target_prefix, uint64_t offse
         p.final_hc_gpu_valid = false; p.final_hc_host_valid = target_prefix > 0; p.final_hc_candidate_host_valid = false;
     }
     if (source.empty()) return true;
+    if (offset) p.invalidate_prefill_point();
     const uint64_t req_end = offset + source.size();
     uint64_t cursor = 0;
     uint32_t stored_prefix = target_prefix;

@@ -1136,6 +1136,90 @@ void test_route_discharge_and_shape_certification(const char* metallib) {
             }, "partial route span with unverified poisoned host tail must refuse", "nonfinite");
             g.abort();
         }
+
+#if defined(TOKSPUR_PRIVATE_CHUNKED_PREFILL) && defined(TOKSPUR_PRIVATE_HTTP_PREFILL512)
+        // The identity kernel writes zeros, so checking ID values alone would miss these GPU writes.
+        {
+            const auto consume = [&](GpuView ids) {
+                const auto tokens = uint32_t(ids.bytes / (selected * sizeof(uint32_t)));
+                g.planar_moe_gate_up_swiglu_m8(v_lo, v_hi, ids,
+                    {vx, tokens, channels, uint64_t(channels) * 4u},
+                    {vh, tokens * selected, hidden, uint64_t(hidden) * 4u}, experts, selected);
+            };
+            const auto unverified = [&](GpuView ids, const char* why) {
+                g.begin();
+                refuses([&] { consume(ids); }, why, "requires routes from a verified router");
+                g.abort();
+            };
+            const uint64_t bytes = v_src_gpu.bytes;
+            const auto bank = a.zeros(3 * bytes);
+            const auto middle = g.slice(bank, bytes, bytes);
+            g.begin();
+            g.activate(v_src_gpu, middle, Activation::identity);
+            refuses([&] { g.use_suspended_live_bank(bank); },
+                    "suspended bank accepted before live preparation");
+            refuses([&] { static_cast<void>(g.prepare_live_write_spans()); },
+                    "must refuse live span migration during encoding");
+            static_cast<void>(g.submit());
+            unverified(middle, "legacy tracking lost the submitted GPU write");
+            static_cast<void>(g.prepare_live_write_spans());
+            unverified(middle, "live span migration lost an earlier GPU write");
+
+            // A fresh allocation has no inherited writes, even at the same offset.
+            const auto peer = g.zeros(3 * bytes, "live span peer");
+            const auto peer_ids = g.slice(peer, bytes, bytes);
+            refuses([&] { g.use_suspended_live_bank(peer); }, "suspended bank accepted outside a batch");
+            g.begin();
+            refuses([&] { g.use_suspended_live_bank(peer_ids); }, "partial suspended bank accepted");
+            g.use_suspended_live_bank(peer);
+            g.activate(v_src_gpu, middle, Activation::identity);
+            need(g.submit().dispatches == 1, "declaring a suspended bank encoded an extra dispatch");
+            // A read-only usage hint must not taint the bank's route IDs.
+            g.begin();
+            consume(g.slice(bank, 0, bytes));
+            consume(g.slice(bank, 2 * bytes, bytes));
+            consume(peer_ids);
+            g.activate(v_src_gpu, peer_ids, Activation::identity);
+            static_cast<void>(g.submit());
+            unverified(peer_ids, "live tracking missed a new allocation's GPU write");
+            g.release(peer);
+            g.begin();
+            refuses([&] { g.use_suspended_live_bank(peer); }, "released suspended bank accepted");
+            g.abort();
+            refuses([&] { static_cast<void>(g.slice(peer, 0, bytes)); }, "released span owner remained usable");
+            unverified(middle, "releasing a peer erased an unrelated write at the same offset");
+
+            // A host overwrite splits the tracked span. Both one-word remnants must survive.
+            constexpr uint64_t word = sizeof(uint32_t);
+            const std::array<uint32_t, rows * selected - 2> clean{};
+            g.write_bytes(middle, word, std::as_bytes(std::span(clean)));
+            g.begin();
+            consume(g.slice(middle, word, bytes - 2 * word));
+            static_cast<void>(g.submit());
+            unverified(g.slice(bank, word, bytes), "host overwrite lost the left GPU remnant");
+            unverified(g.slice(bank, 2 * bytes - word, bytes), "host overwrite lost the right GPU remnant");
+            g.copy(std::array{GraphCopy{v_src_gpu, middle}});
+            g.begin();
+            consume(middle);
+            static_cast<void>(g.submit());
+
+            // Only a router may certify a GPU write. An aborted router cannot certify old host bytes.
+            g.write(middle, std::as_bytes(std::span(bad_init)));
+            g.begin();
+            g.prefill_route_batch(v_logits, middle, v_w, experts, selected, rows, RouterMode::softmax, true);
+            consume(middle);
+            g.abort();
+            g.begin();
+            refuses([&] { consume(middle); }, "aborted router left its certificate live", "route index exceeds experts");
+            g.abort();
+            g.begin();
+            g.prefill_route_batch(v_logits, middle, v_w, experts, selected, rows, RouterMode::softmax, true);
+            g.activate(v_src_gpu, middle, Activation::identity);
+            refuses([&] { consume(middle); }, "GPU overwrite retained a live route certificate",
+                    "requires routes from a verified router");
+            g.abort();
+        }
+#endif
     }
 
     // 4. Regression Test 2: ModelFiles coarse-skip bypass.

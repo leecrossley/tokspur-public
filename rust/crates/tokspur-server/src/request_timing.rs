@@ -70,6 +70,8 @@ pub fn emits_record(telemetry_stdout: bool, _outcome: Outcome) -> bool {
 /// The session's own phase stamps for the latest request, taken only when enabled.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PhaseStamps {
+    /// Actual number of IDs consumed before the assistant header.
+    pub live_prompt_cut: Option<u32>,
     /// Top of `ServeSession::complete`, before chat admission.
     pub request_start: Option<Instant>,
     pub prefill_start: Option<Instant>,
@@ -219,6 +221,7 @@ pub fn delta_kinds(event: &Json) -> DeltaKinds {
 pub struct RequestTiming {
     arrival: Instant,
     dequeued: Instant,
+    enqueued: Option<Instant>,
     stream: bool,
     first_sse_write: Option<Instant>,
     last_sse_write: Option<Instant>,
@@ -237,10 +240,16 @@ fn micros(duration: Duration) -> Json {
 }
 
 impl RequestTiming {
+    pub fn queued(mut self, enqueued: Instant) -> Self {
+        self.enqueued = Some(enqueued);
+        self
+    }
+
     pub fn new(arrival: Instant, dequeued: Instant, stream: bool) -> Self {
         Self {
             arrival,
             dequeued,
+            enqueued: None,
             stream,
             first_sse_write: None,
             last_sse_write: None,
@@ -335,6 +344,15 @@ impl RequestTiming {
             put("error_phase", Some(Json::from(phase)));
         }
         put("stream", Some(Json::Bool(self.stream)));
+        if let Some(enqueued) = self.enqueued {
+            put(
+                "queue_wait_us",
+                Some(micros(self.dequeued.saturating_duration_since(enqueued))),
+            );
+        }
+        if let Some(cut) = phases.live_prompt_cut {
+            put("live_prompt_cut", Some(Json::integer(u64::from(cut))));
+        }
         put(
             "arrival_to_dequeue_us",
             Some(micros(

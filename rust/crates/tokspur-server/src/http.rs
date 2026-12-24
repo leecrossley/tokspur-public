@@ -553,6 +553,36 @@ enum Response {
     Finished,
 }
 
+/// This header is derived from the server's capability, never from client
+/// input. Do not retain it on Connection, whose Debug is used in errors.
+#[derive(Clone, Copy)]
+pub(crate) enum ForkHeader<'a> {
+    Handle(&'a str),
+    Point(&'a str),
+}
+
+impl ForkHeader<'_> {
+    fn append_to(self, head: &mut String) -> Result<()> {
+        let (name, value) = match self {
+            Self::Handle(value) => ("X-Tokspur-Fork-Handle: ", value),
+            Self::Point(value) => ("X-Tokspur-Fork-Point: ", value),
+        };
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(HttpError::new(500, "Invalid fork capability", false));
+        }
+        debug_assert!(head.ends_with("\r\n\r\n"));
+        head.truncate(head.len() - 2);
+        head.push_str(name);
+        head.push_str(value);
+        head.push_str("\r\n\r\n");
+        Ok(())
+    }
+}
+
 /// One accepted connection; owns its descriptor.
 #[derive(Debug)]
 pub struct Connection {
@@ -868,6 +898,16 @@ impl Connection {
     }
 
     pub fn send_json(&mut self, status: i32, body: &[u8], deadline: Deadline) -> Result<()> {
+        self.send_json_with_fork(status, body, deadline, None)
+    }
+
+    pub(crate) fn send_json_with_fork(
+        &mut self,
+        status: i32,
+        body: &[u8],
+        deadline: Deadline,
+        fork: Option<ForkHeader<'_>>,
+    ) -> Result<()> {
         if self.response != Response::Idle {
             return Err(HttpError::new(500, "HTTP response already started", false));
         }
@@ -878,7 +918,12 @@ impl Connection {
                 false,
             ));
         }
-        let header = json_head(status, body.len())?;
+        let mut header = json_head(status, body.len())?;
+        if status == 200
+            && let Some(fork) = fork
+        {
+            fork.append_to(&mut header)?;
+        }
         self.response = Response::Json;
         self.write_all(header.as_bytes(), deadline)?;
         self.write_all(body, deadline)?;
@@ -913,14 +958,28 @@ impl Connection {
     }
 
     pub fn begin_sse(&mut self, deadline: Deadline) -> Result<()> {
+        self.begin_sse_with_fork(deadline, None)
+    }
+
+    pub(crate) fn begin_sse_with_fork(
+        &mut self,
+        deadline: Deadline,
+        fork: Option<ForkHeader<'_>>,
+    ) -> Result<()> {
         if self.response != Response::Idle {
             return Err(HttpError::new(500, "HTTP response already started", false));
         }
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+        let mut with_header;
+        let header = if let Some(fork) = fork {
+            with_header = HEAD.to_owned();
+            fork.append_to(&mut with_header)?;
+            &with_header
+        } else {
+            HEAD
+        };
         self.response = Response::Sse;
-        self.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",
-            deadline,
-        )
+        self.write_all(header.as_bytes(), deadline)
     }
 
     /// One HTTP chunk carrying one complete SSE event with an optional `event:` field. LF splits `data:` lines; CR and NUL are refused to prevent injection.
@@ -1174,6 +1233,59 @@ mod tests {
             r#"Request { method: "POST", path: "/v1/chat/completions", headers: 1, body_bytes: 29 }"#
         );
         assert!(!rendered.contains("private"));
+    }
+
+    #[test]
+    fn fork_headers_are_single_validated_fields_on_success_only() {
+        let cap = "ab01".repeat(16);
+        for invalid in [
+            "abc".to_string(),
+            "G".repeat(64),
+            format!("{}\r\n", &cap[..62]),
+        ] {
+            let mut head = json_head(200, 2).unwrap();
+            assert!(ForkHeader::Handle(&invalid).append_to(&mut head).is_err());
+            assert_eq!(head, json_head(200, 2).unwrap());
+        }
+        for (sse, status) in [(false, 200), (true, 200), (false, 409)] {
+            let (server, mut peer) = {
+                let _lock = crate::TEST_SUBPROCESS_LOCK.lock().unwrap();
+                std::os::unix::net::UnixStream::pair().unwrap()
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            std::io::Write::write_all(&mut peer, b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+            let mut conn = Connection::new(server.into(), Limits::default()).unwrap();
+            conn.read_request(deadline).unwrap();
+            if sse {
+                conn.begin_sse_with_fork(deadline, Some(ForkHeader::Point(&cap)))
+                    .unwrap();
+                conn.send_sse_data(b"{}", deadline).unwrap();
+                conn.finish_sse(deadline).unwrap();
+            } else {
+                conn.send_json_with_fork(status, b"{}", deadline, Some(ForkHeader::Handle(&cap)))
+                    .unwrap();
+            }
+            assert!(!format!("{conn:?}").contains(&cap));
+            drop(conn);
+            let mut wire = String::new();
+            peer.read_to_string(&mut wire).unwrap();
+            let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+            if status == 200 {
+                let key = if sse { "Point" } else { "Handle" };
+                assert!(head.ends_with(&format!("\r\nX-Tokspur-Fork-{key}: {cap}")));
+                assert_eq!(head.matches(&cap).count(), 1);
+            } else {
+                assert!(!head.contains(&cap));
+            }
+            assert!(!body.contains(&cap));
+            if sse {
+                assert!(body.contains("data: {}\n\n"));
+                assert!(body.ends_with("0\r\n\r\n"));
+            } else {
+                assert_eq!(body, "{}");
+            }
+        }
     }
 
     #[test]

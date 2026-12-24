@@ -20,6 +20,12 @@ struct ResidentRows {
         if (length <= (metal4 ? 4096u : 12288u)) return 0;
         return uint32_t((length - 1) / 2048 * 2048);
     }
+    // A RAM hit can resume at or beyond the planned boundary. In live
+    // mode the next chunk can end *after* the fork point, in a private
+    // question or assistant header. Never promote that tail to a root.
+    static bool reached(uint32_t planned, uint32_t position, bool live) {
+        return planned && (live ? position == planned : position >= planned);
+    }
     // A short final question can begin on the previous page. Keep its
     // predecessor as well, without splitting a chunk or moving the best
     // checkpoint for a sibling that shares the whole page.
@@ -70,6 +76,29 @@ struct ResidentRows {
         });
     }
     void clear() { rows = 0; }
+};
+
+// A family borrows the same physical rows until its last child drains.
+// The parent owns its checkpoint independently. A slot can borrow at most
+// once, and an old release must never retire a new family on the same bank.
+struct ResidentFamily {
+    ResidentRows root{};
+    uint32_t borrowers = 0;
+    uint64_t acquire(uint32_t slot, uint32_t cut) {
+        if (slot >= 8 || !cut || (borrowers & (1u << slot)) || (borrowers && cut != root.rows))
+            throw std::logic_error("invalid resident borrower");
+        if (!borrowers) root.begin(cut);
+        borrowers |= 1u << slot;
+        return root.epoch;
+    }
+    bool owns(uint32_t slot, uint64_t epoch) const {
+        return slot < 8 && (borrowers & (1u << slot)) && epoch == root.epoch;
+    }
+    void release(uint32_t slot, uint64_t epoch) {
+        if (!owns(slot, epoch)) throw std::logic_error("stale resident borrower");
+        borrowers &= ~(1u << slot);
+        if (!borrowers) root.clear();
+    }
 };
 
 // The disk codec always uses a complete prefix. Only the RAM restore

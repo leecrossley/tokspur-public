@@ -79,7 +79,10 @@ kernel void qsa_prefill_store_bf16(device const float* input [[buffer(0)]],devic
 }
 kernel void qsa_prefill_index_pool(device const float* raw [[buffer(0)]],device const float* accepted [[buffer(1)]],
     device float* pooled [[buffer(2)]],device float* next [[buffer(3)]],constant QsaPrefillParams& p [[buffer(6)]],
-    device atomic_uint* error [[buffer(7)]],uint i [[thread_position_in_grid]]) {
+    device atomic_uint* error [[buffer(7)]],uint lane [[thread_position_in_grid]]) {
+    // An internal checkpoint only needs the final group. Keep the original
+    // raw row offsets and the accepted sum for a partial first group.
+    const uint i=lane+(p.v[7]?p.v[5]*p.v[1]:0u);
     if(i>=(p.v[5]+1)*p.v[1])return;const uint group=i/p.v[1],c=i%p.v[1],first=p.v[2]/4;
     if(group==p.v[5] && (p.v[2]+p.v[0])%4==0){qpf_write(next,c,0,error);return;}
     const uint start=max(p.v[2],(first+group)*4),end=min(p.v[2]+p.v[0],(first+group+1)*4);
