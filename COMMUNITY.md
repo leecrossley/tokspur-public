@@ -1,8 +1,8 @@
 # Benchmark Qwen on your Mac
 
-How long does your Mac take to fix a line of Python? This test times two edits from request to final reply. It repeats each edit so you can see how much time the cache saves.
+How quickly can your Mac fix a line of Python? Ask Qwen to correct a basket total and a ticket expiry check. The script sends each request three times at temperature zero and checks all six answers.
 
-For a generation test, try [Anubis](#reproduce-the-1-anubis-qwen4-result). Our Qwen4-35B-A3B entry led all 21 matching results on 19th December 2026. Anubis measures output speed, including thinking tokens. The edit test times the full reply and checks the two edits.
+For a generation test, try [Anubis](#reproduce-the-1-anubis-qwen4-result). Our Qwen4-35B-A3B entry led all 21 matching results on 19th December 2026. Anubis measures output speed, including thinking tokens.
 
 ## Run the two-edit speed test
 
@@ -28,7 +28,9 @@ tokspur --model flash-next pull --dflash2
 tokspur --model flash-next serve --speed-preset --drafter dflash2 --shared-prefix-cache
 ```
 
-The script calls `127.0.0.1`, checks each edit against the expected Python syntax tree and reports the time to first text and the full reply. To check repeatability, keep the settings fixed, restart the server and run the same test again.
+Look for `"passed": 6` in the JSON. For each edit, compare `first` with `repeat-1` and `repeat-2`. The script measures how long you wait for the first text (`first_text_ms`) and the complete reply (`complete_ms`). It checks Python syntax trees without running the generated code.
+
+These are exact repeats of short prompts. To try [follow-up questions](README.md#get-faster-follow-ups), send the same long file twice and change the question at the end.
 
 ## Compare another local runtime
 
