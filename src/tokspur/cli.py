@@ -1706,6 +1706,7 @@ def main() -> None:
             "--worker-burst-pacing",
             "--agents",
             "--agent-batch",
+            "--live-forks",
             "--kv-mode",
         }
         for arg in sys.argv[1:]

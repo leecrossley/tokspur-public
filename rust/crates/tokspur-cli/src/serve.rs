@@ -152,7 +152,6 @@ pub struct ServeOptions {
     pub tool_enum_validation: String,
     pub tool_arg_validation: String,
     pub live_forks: bool,
-    pub qualify_live_forks: bool,
     pub private_prefix_trace: bool,
     pub prompt_lookup: bool,
     pub telemetry_stdout: bool,
@@ -243,7 +242,6 @@ impl Default for ServeOptions {
             tool_enum_validation: "strict".to_owned(),
             tool_arg_validation: "strict".to_owned(),
             live_forks: false,
-            qualify_live_forks: false,
             private_prefix_trace: false,
             prompt_lookup: false,
             telemetry_stdout: false,
@@ -347,7 +345,6 @@ impl fmt::Debug for ServeOptions {
             .field("tool_enum_validation", &self.tool_enum_validation)
             .field("tool_arg_validation", &self.tool_arg_validation)
             .field("live_forks", &self.live_forks)
-            .field("qualify_live_forks", &self.qualify_live_forks)
             .field("private_prefix_trace", &self.private_prefix_trace)
             .field("prompt_lookup", &self.prompt_lookup)
             .field("telemetry_stdout", &self.telemetry_stdout)
@@ -465,11 +462,8 @@ fn model_cli_prefix(model: crate::layout::ModelProfile) -> &'static str {
     }
 }
 
-const PRIVATE_LANES: &str = "TOKSPUR_PRIVATE_LIVE_LANES";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedPerfEnv {
-    live_lanes: bool,
     pub agents: u32,
     pub agents_to_set: Option<&'static str>,
     pub kv_mode: &'static str,
@@ -716,40 +710,19 @@ where
         ));
     }
 
-    if opts.qualify_live_forks && !opts.live_forks {
-        return Err(CliError::Validation(
-            "--private-qualify-live-forks requires --live-forks".to_owned(),
-        ));
-    }
-    if opts.live_forks {
-        // No configuration is qualified until the release evidence is recorded.
-        if !opts.qualify_live_forks || option_env!("TOKSPUR_PRIVATE_LIVE_FORKS_BUILD") != Some("1")
-        {
-            return Err(CliError::Validation(
-                "live forks are unqualified on this build".to_owned(),
-            ));
-        }
-        if agents <= 1
+    if opts.live_forks
+        && (agents != 4
+            || opts.context_length != 32_768
+            || opts.overlap_prefill
             || agent_batch != "off"
             || !opts.speed_preset
-            || opts.verify_cost_profile.is_some()
-        {
-            return Err(CliError::Validation("live forks require --agents 4 or 8, --speed-preset, no legacy batching or measured controller".to_owned()));
-        }
+            || opts.verify_cost_profile.is_some())
+    {
+        return Err(CliError::Validation(
+            "live forks require --speed-preset --drafter dflash2 --agents 4 --context-length 32768 without --overlap-prefill, batching or a measured controller".to_owned(),
+        ));
     }
-    // Keep the Phase A serial control available in the same private binary.
-    // Only the checked qualification invocation may enable the resident pool.
-    let live_lanes = match opts.live_forks.then(|| lookup(PRIVATE_LANES)).flatten() {
-        None => false,
-        Some(value) if value == "1" && agents == 4 && opts.context_length == 32_768 => true,
-        Some(_) => {
-            return Err(CliError::Validation(
-                "private live lanes require TOKSPUR_PRIVATE_LIVE_LANES=1, --agents 4 and --context-length 32768".to_owned(),
-            ));
-        }
-    };
     Ok(ResolvedPerfEnv {
-        live_lanes,
         agents,
         agents_to_set,
         kv_mode,
@@ -761,10 +734,6 @@ where
 }
 
 pub(crate) fn apply_perf_env(perf: &ResolvedPerfEnv, env: &mut BTreeMap<String, String>) {
-    env.remove(PRIVATE_LANES);
-    if perf.live_lanes {
-        env.insert(PRIVATE_LANES.to_owned(), "1".to_owned());
-    }
     if let Some(v) = perf.agents_to_set {
         env.remove("TOKSPUR_PERF_AGENTS");
         env.insert("TOKSPUR_AGENTS".to_owned(), v.to_owned());
@@ -2999,7 +2968,7 @@ pub fn serve_foreground(layout: &RuntimeLayout, opts: &ServeOptions) -> Result<i
 
     let mut carrier_flags = build_carrier_flags(opts, speculative_asset, &state)?;
     if opts.live_forks {
-        carrier_flags.extend(["--live-forks".to_owned(), "qualify".to_owned()]);
+        carrier_flags.extend(["--live-forks".to_owned(), "on".to_owned()]);
     }
 
     // Declare SignalGuard before SupervisorGuard so the handlers remain active throughout the child-group drain.
@@ -3147,7 +3116,7 @@ mod live_forks_tests {
     use super::*;
 
     #[test]
-    fn live_forks_require_explicit_private_qualification_and_compatible_agents() {
+    fn live_forks_require_explicit_opt_in_and_four_compatible_slots() {
         for flag in ["--live-forks=on", "--private-qualify-live-forks=on"] {
             assert!(crate::parse_args_with_metal4(["serve", flag], true).is_err());
         }
@@ -3165,7 +3134,8 @@ mod live_forks_tests {
                     "--agents",
                     "4",
                     "--live-forks",
-                    "--private-qualify-live-forks",
+                    "--context-length",
+                    "32768",
                 ],
                 true,
             )
@@ -3175,65 +3145,37 @@ mod live_forks_tests {
             };
             let resolve =
                 |options: &ServeOptions| resolve_perf_env_with(options, parsed.model, |_| None);
-            assert!(opts.live_forks && opts.qualify_live_forks);
+            assert!(opts.live_forks);
             let mut ordinary = opts.clone();
             ordinary.live_forks = false;
-            ordinary.qualify_live_forks = false;
             assert!(resolve(&ordinary).is_ok());
-            let lanes = |options: &ServeOptions, value: &str| {
-                resolve_perf_env_with(options, parsed.model, |k| {
-                    (k == PRIVATE_LANES).then(|| OsString::from(value))
-                })
-            };
-            let mut env = BTreeMap::from([(PRIVATE_LANES.to_owned(), "1".to_owned())]);
-            apply_perf_env(&lanes(&ordinary, "1").unwrap(), &mut env);
-            assert!(!env.contains_key(PRIVATE_LANES));
-            ordinary.qualify_live_forks = true;
-            assert!(
-                resolve(&ordinary)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("requires --live-forks")
+            let perf = resolve(&opts).unwrap();
+            assert_eq!(
+                (perf.agents, perf.kv_mode, perf.agent_batch),
+                (4, "share", "off")
             );
-            let mut live_only = opts.clone();
-            live_only.qualify_live_forks = false;
-            assert!(
-                resolve(&live_only)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("unqualified")
-            );
-
-            if option_env!("TOKSPUR_PRIVATE_LIVE_FORKS_BUILD") != Some("1") {
-                assert!(
-                    resolve(&opts)
-                        .unwrap_err()
-                        .to_string()
-                        .contains("unqualified")
-                );
-                continue;
+            let mut eight = opts.clone();
+            eight.agents = Some(8);
+            assert!(resolve(&eight).is_err());
+            eight.live_forks = false;
+            assert!(resolve(&eight).is_ok());
+            for length in [8192, 65536] {
+                let mut changed = opts.clone();
+                changed.context_length = length;
+                assert!(resolve(&changed).is_err());
             }
-            let mut pool = opts.clone();
-            pool.context_length = 32_768;
-            assert!(!resolve(&pool).unwrap().live_lanes);
-            apply_perf_env(&lanes(&pool, "1").unwrap(), &mut env);
-            assert_eq!(env[PRIVATE_LANES], "1");
-            assert!(lanes(&pool, "0").is_err());
-            pool.agents = Some(8);
-            assert!(lanes(&pool, "1").is_err());
-            pool.agents = Some(4);
-            pool.context_length = 65_536;
-            assert!(lanes(&pool, "1").is_err());
-
-            for agents in [4, 8] {
-                let mut config = opts.clone();
-                config.agents = Some(agents);
-                let perf = resolve(&config).unwrap();
-                assert_eq!(
-                    (perf.agents, perf.kv_mode, perf.agent_batch),
-                    (agents, "share", "off")
-                );
-            }
+            let mut ssd = opts.clone();
+            ssd.checkpoint_cap_gib = Some(8.0);
+            assert!(resolve(&ssd).is_err());
+            let mut cache = opts.clone();
+            cache.shared_prefix_cache = Some(false);
+            assert!(resolve(&cache).is_err());
+            let mut draft = opts.clone();
+            draft.drafter = "off".to_owned();
+            assert!(resolve(&draft).is_err());
+            let mut overlap = opts.clone();
+            overlap.overlap_prefill = true;
+            assert!(resolve(&overlap).is_err());
             let mut solo = opts.clone();
             solo.agents = Some(1);
             assert!(resolve(&solo).is_err());
