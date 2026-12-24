@@ -598,6 +598,9 @@ options:
   --checkpoint-policy {recompute-cost,lru}    Eviction priority policy (default: recompute-cost; needs a capacity above 0)
   --overlap-prefill                           Enable 16-token overlap background prefill with boundary protection
   --agents {1,4,8}                            Cooperative multi-agent slots (4 or 8 defaults TOKSPUR_KV_MODE=share)
+  --live-forks                               Share an in-progress prompt with up to three other chats (off by default)
+                                             Requires --speed-preset --drafter dflash2 --agents 4 --context-length 32768
+                                             Chat completions only, temperature 0, thinking off, no tools or custom stops
   --agent-batch {off,on,lookup}               Batched multi-agent decode (on or lookup requires 4 or 8 cooperative agents)
   --kv-mode {auto,off,verify,share}           Explicit KV sharing and transient verification mode
   --drain-timeouts-ms <ms,ms,ms,ms>           Graceful drain timeouts in milliseconds
@@ -654,7 +657,7 @@ impl HelpTopic {
             Self::VerifyBuild => VERIFY_BUILD_HELP_TEXT,
             Self::Serve => SERVE_HELP_TEXT,
             Self::ServeQwen4 => {
-                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072|262144|524288|1048576] [--native-memory-gib 24..96] [--checkpoint-cap-gib 0..32] [--checkpoint-dir <dir>] [--checkpoint-floor-gib 0..100] [--checkpoint-policy recompute-cost|lru] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prefill-swizzle|--no-prefill-swizzle] [--qsa-prefill-fused|--no-qsa-prefill-fused] [--agents 1|4|8] [--agent-batch off|on|lookup] [--kv-mode auto|off|verify|share] [--private-prefix-trace] [--diagnostic-errors|--no-diagnostic-errors] [--repetition-guard|--no-repetition-guard] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n"
+                "usage: tokspur --model qwen4 serve [model-dir] [--speed-preset] [--port PORT] [--raw-gguf] [--pack-v3] [--derived-pack PATH] [--derived-pack-trust-mode full|local-seal] [--context-length 8192|32768|65536|131072|262144|524288|1048576] [--native-memory-gib 24..96] [--checkpoint-cap-gib 0..32] [--checkpoint-dir <dir>] [--checkpoint-floor-gib 0..100] [--checkpoint-policy recompute-cost|lru] [--native-q8-tile64-cache off|on] [--native-verify-early-commit 0|2|4|8] [--drafter off|mtp|dflash2] [--dflash2-variant japanese|default] [--mtp-depth 1|2|3] [--dflash2-max-drafts 1..7] [--dflash2-vocab-gather qwen4-32k|qwen4-98k|cjk80k|<spec>] [--dflash2-vocab-slice 0|<n>] [--native-dflash2-ane off|prime-only|full] [--prefill-swizzle|--no-prefill-swizzle] [--qsa-prefill-fused|--no-qsa-prefill-fused] [--agents 1|4|8] [--live-forks] [--agent-batch off|on|lookup] [--kv-mode auto|off|verify|share] [--private-prefix-trace] [--diagnostic-errors|--no-diagnostic-errors] [--repetition-guard|--no-repetition-guard] [--prompt-lookup] [--telemetry-stdout]\n\nServe the three pinned Q4_K target shards (or an adopted/built Planar Pack v3). Use --model qwen4 pull --mtp or --dflash2 to download and verify the selected drafter (pull --dflash2-variant japanese for the drafter trained on Japanese, then serve with the same option); --speed-preset enables DFlash2 with the lossless qwen4-98k draft vocabulary and shared prefix cache (add --dflash2-vocab-gather cjk80k for CJK prompts or --dflash2-vocab-slice 0 for the full draft vocabulary, and keep parked lanes enabled so multi-packet prompts reuse shared prefixes).\n\nUse --live-forks with --speed-preset --drafter dflash2 --agents 4 --context-length 32768 for chat completions at temperature 0 with thinking off and no tools or custom stops.\n"
             }
             Self::Review => REVIEW_HELP_TEXT,
             Self::Mcp => MCP_HELP_TEXT,
@@ -1250,7 +1253,6 @@ where
                             | "--tool-enum-validation"
                             | "--tool-arg-validation"
                             | "--live-forks"
-                            | "--private-qualify-live-forks"
                             | "--private-prefix-trace"
                             | "--telemetry-stdout"
                             | "--diagnostic-errors"
@@ -1944,10 +1946,6 @@ where
                     "--live-forks" => {
                         forbid_val(flag, inline_val)?;
                         opts.live_forks = true;
-                    }
-                    "--private-qualify-live-forks" => {
-                        forbid_val(flag, inline_val)?;
-                        opts.qualify_live_forks = true;
                     }
                     "--private-prefix-trace" => {
                         forbid_val(flag, inline_val)?;
@@ -6201,6 +6199,7 @@ mod tests {
             let text = topic.text();
             assert!(text.contains("--agents"), "{text}");
             assert!(text.contains("--agent-batch"), "{text}");
+            assert!(text.contains("--live-forks"), "{text}");
             assert!(text.contains("--kv-mode"), "{text}");
         }
 

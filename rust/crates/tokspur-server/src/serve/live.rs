@@ -1749,11 +1749,10 @@ mod tests {
     }
 
     #[test]
-    fn private_lanes_require_the_explicit_four_slot_configuration() {
+    fn live_forks_require_the_explicit_four_slot_configuration() {
         use super::super::{
-            AgentBatchMode, KvMode, PerfEnvConfig, WorkerOptions, private_live_lanes,
+            AgentBatchMode, KvMode, PerfEnvConfig, WorkerOptions, validate_live_forks,
         };
-        let enabled = Some(std::ffi::OsStr::new("1"));
         let mut worker = WorkerOptions {
             context_length: 32_768,
             ..WorkerOptions::default()
@@ -1765,20 +1764,13 @@ mod tests {
             agent_batch_explicit: false,
             qsa_range: None,
         };
-        assert!(matches!(
-            private_live_lanes(true, enabled, &worker, perf),
-            Ok(true)
-        ));
-        assert!(matches!(
-            private_live_lanes(false, enabled, &worker, perf),
-            Ok(false)
-        ));
-        for off in [None, Some(std::ffi::OsStr::new("on"))] {
-            assert!(matches!(
-                private_live_lanes(true, off, &worker, perf),
-                Ok(false)
-            ));
-        }
+        assert!(validate_live_forks(&worker, perf).is_ok());
+        worker.overlap_prefill = true;
+        assert!(validate_live_forks(&worker, perf).is_err());
+        worker.overlap_prefill = false;
+        worker.verify_cost_profile = Some("profile".into());
+        assert!(validate_live_forks(&worker, perf).is_err());
+        worker.verify_cost_profile = None;
         for invalid in [
             PerfEnvConfig { agents: 8, ..perf },
             PerfEnvConfig {
@@ -1790,13 +1782,13 @@ mod tests {
                 ..perf
             },
         ] {
-            assert!(private_live_lanes(true, enabled, &worker, invalid).is_err());
+            assert!(validate_live_forks(&worker, invalid).is_err());
         }
         worker.checkpoint_ssd = true;
-        assert!(private_live_lanes(true, enabled, &worker, perf).is_err());
+        assert!(validate_live_forks(&worker, perf).is_err());
         worker.checkpoint_ssd = false;
         worker.context_length = 65_536;
-        assert!(private_live_lanes(true, enabled, &worker, perf).is_err());
+        assert!(validate_live_forks(&worker, perf).is_err());
     }
 
     fn run(schedule: &mut Schedule, now: Instant, slot: usize, packet: Packet, ms: u64) -> bool {

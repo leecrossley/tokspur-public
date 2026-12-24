@@ -1156,11 +1156,7 @@ fn options(args: &[OsString]) -> Result<Options> {
                 allow = true;
             }
             "--live-forks" => {
-                require(
-                    value == "qualify"
-                        && option_env!("TOKSPUR_PRIVATE_LIVE_FORKS_BUILD") == Some("1"),
-                    "live forks require a private qualification build",
-                )?;
+                require(value == "on", "live forks require an explicit on value")?;
                 out.live_forks = true;
             }
             "--private-prefix-trace" => {
@@ -2025,24 +2021,19 @@ struct PerfEnvConfig {
     qsa_range: Option<u8>,
 }
 
-fn private_live_lanes(
-    live_forks: bool,
-    opt_in: Option<&std::ffi::OsStr>,
-    worker: &WorkerOptions,
-    perf: PerfEnvConfig,
-) -> Result<bool> {
-    if !live_forks || opt_in != Some(std::ffi::OsStr::new("1")) {
-        return Ok(false);
-    }
+fn validate_live_forks(worker: &WorkerOptions, perf: PerfEnvConfig) -> Result<()> {
+    // validate_perf_env_with has already checked the DFlash2 and RAM parking
+    // requirements for shared KV. A live server must always run all four lanes.
     require(
         worker.context_length == 32_768
             && perf.agents == LIVE_SLOTS
             && perf.kv_mode == KvMode::Share
             && !worker.checkpoint_ssd
+            && !worker.overlap_prefill
+            && worker.verify_cost_profile.is_none()
             && perf.agent_batch == AgentBatchMode::Off,
-        "private live lanes require 32K context, four agents and shared KV without SSD or batching",
-    )?;
-    Ok(true)
+        "live forks require 32K context, four agents and shared KV without SSD, overlap prefill, batching or a measured controller",
+    )
 }
 
 fn read_aliased_env<F>(
@@ -2332,17 +2323,8 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         "sampled prompt retry requires Qwen4 with parked lanes",
     )?;
     let perf_env = validate_perf_env_with(&config.worker, is_qwen4, |name| std::env::var_os(name))?;
-    let live_preemption = private_live_lanes(
-        config.live_forks,
-        std::env::var_os("TOKSPUR_PRIVATE_LIVE_LANES").as_deref(),
-        &config.worker,
-        perf_env,
-    )?;
     if config.live_forks {
-        require(
-            perf_env.agents > 1 && perf_env.agent_batch == AgentBatchMode::Off,
-            "live forks require cooperative agent slots without legacy batching",
-        )?;
+        validate_live_forks(&config.worker, perf_env)?;
         config.worker.live_prompt_marker = Some(admission.im_start);
     }
     let requested_pack = config.worker.derived_pack.is_some();
@@ -2441,12 +2423,12 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         context_length,
         repetition_guard: config.repetition_guard,
     };
-    let count = if live_preemption { LIVE_SLOTS } else { 1 };
+    let count = if config.live_forks { LIVE_SLOTS } else { 1 };
     let mut sessions = Vec::with_capacity(count);
     for _ in 0..count {
         let mut session = ServeSession::new(make_codec(), session_options.clone())?;
         session.set_live_forks(config.live_forks);
-        if live_preemption {
+        if config.live_forks {
             session.set_live_preemption(true);
         }
         session.sampled_prompt_retry = config.sampled_prompt_retry;
@@ -2456,7 +2438,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     let available = AtomicBool::new(true);
     validate_perf_ready(&perf_env, &ready_value)?;
     let registry = Arc::new(Mutex::new(forks::Registry::new()));
-    if live_preemption {
+    if config.live_forks {
         require(
             ready_value.find("live_prompt_forks_v1")? == Some(&Json::Bool(true)),
             "live fork worker does not support prompt inheritance",
@@ -2499,8 +2481,10 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
         diagnostic_errors,
         count_prompt_tokens: Some(&count_prompt),
         admission,
-        encode_live_prompt: live_preemption.then_some(&encode_prompt as EncodePromptFn<'_>),
-        forks: live_preemption.then(|| Arc::clone(&registry)),
+        encode_live_prompt: config
+            .live_forks
+            .then_some(&encode_prompt as EncodePromptFn<'_>),
+        forks: config.live_forks.then(|| Arc::clone(&registry)),
         request_seconds: config.request_seconds,
         occupied: std::sync::atomic::AtomicU64::new(target_bytes + draft_bytes),
         repetition_guard: config.repetition_guard,
@@ -2514,7 +2498,7 @@ pub fn server_cli(args: &[OsString]) -> Result<()> {
     let prefix_trace = config.prefix_trace;
     let failure = std::thread::scope(|scope| {
         let generation = scope.spawn(|| {
-            if live_preemption {
+            if config.live_forks {
                 return live::generation_loop(
                     worker_ref,
                     &mut sessions,
@@ -5113,26 +5097,13 @@ mod tests {
         assert!(!defaults.diagnostic_errors);
         assert!(!defaults.live_forks);
         assert_eq!(defaults.worker.live_prompt_marker, None);
-        assert!(options(&base(&["--live-forks", "on"])).is_err());
-        assert!(
-            options(&base(&[
-                "--live-forks",
-                "qualify",
-                "--live-forks",
-                "qualify"
-            ]))
-            .is_err()
-        );
+        assert!(options(&base(&["--live-forks", "qualify"])).is_err());
+        assert!(options(&base(&["--live-forks", "on", "--live-forks", "on"])).is_err());
         // Only the server may derive the worker token from the active tokenizer.
         assert!(options(&base(&["--live-prompt-marker", "123"])).is_err());
-        let live = options(&base(&["--live-forks", "qualify"]));
-        if option_env!("TOKSPUR_PRIVATE_LIVE_FORKS_BUILD") == Some("1") {
-            let live = live.unwrap();
-            assert!(live.live_forks);
-            assert_eq!(live.worker.live_prompt_marker, None);
-        } else {
-            assert!(live.is_err());
-        }
+        let live = options(&base(&["--live-forks", "on"])).unwrap();
+        assert!(live.live_forks);
+        assert_eq!(live.worker.live_prompt_marker, None);
 
         let enabled = options(&base(&[
             "--repetition-guard",
